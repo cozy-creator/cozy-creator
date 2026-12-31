@@ -3751,9 +3751,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let init_spec = RequestSpec::new(1, OperationId::new("test", "parent"), budget);
         let mut sess = AuthorSession::new(engine, init_spec.clone());
@@ -4026,16 +4024,12 @@ mod tests {
         let base = HardwareBudget {
             usable_vram_bytes: 20 * GIB,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 16.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let caller_capped = HardwareBudget {
             usable_vram_bytes: 5 * GIB,
             vram_cap_bytes: Some(6 * GIB),
-            pcie_h2d_gbps: 16.0,
             steps: 10,
-            block_compute_ms_hint: 1.0,
         };
 
         // 1. Cross-device caller leaves TE budget, cap, oom_limit, and headroom untouched.

@@ -47,7 +47,7 @@ fn text_picture_and_sound_are_the_originals() {
         let named = SafetensorsMountOptions::new().with_key_map(move |key| Some(key.strip_prefix(slot)?.strip_prefix('.')?.to_owned()));
         store.mount_safetensors_files(slot, [data("ltx-tiny.safetensors")], named).unwrap();
     }
-    let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+    let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, steps: 1 };
     let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), RequestSpec::new(1, OperationId::new("ltx-2.5", "originals"), budget));
     session.rebind_weights(Arc::clone(&store));
     let mut host = SessionRequestHost::new(&mut session).with_resolver(store.as_ref());

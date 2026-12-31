@@ -283,9 +283,7 @@ fn resolve_budget(engine: &Engine, is_cuda: bool, cap_gib: Option<f64>) -> Hardw
     HardwareBudget {
         usable_vram_bytes: cap.unwrap_or(8 << 30),
         vram_cap_bytes: cap,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     }
 }
 

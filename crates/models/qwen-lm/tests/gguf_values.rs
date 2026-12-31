@@ -389,9 +389,7 @@ fn logits(mount: impl FnOnce(&CheckpointWeightStore) -> Result<MountedNativeLlm>
     let budget = HardwareBudget {
         usable_vram_bytes: 1 << 30,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     let spec = RequestSpec::new(1, OperationId::new("qwen-lm", "gguf-values"), budget);
     let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);

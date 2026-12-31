@@ -525,9 +525,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 6 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         for (batch, frames) in [(1, CLIP_LENGTH), (cfg.tile_batch_size, 1)] {
             let x = TensorDesc::contiguous(vec![batch, 3, frames, TILE_SIZE, TILE_SIZE], DType::Fp16);

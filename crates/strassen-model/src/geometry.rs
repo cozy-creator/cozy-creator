@@ -619,7 +619,7 @@ mod tests {
         use strassen::author::facade::{SessionRequestHost, with_request};
         use strassen::author::{AuthorSession, OperationId, RequestSpec};
         let (w, h) = (256u32, 192u32);
-        let budget = strassen::exec::HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 0.1 };
+        let budget = strassen::exec::HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, steps: 1 };
         let scene: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, if i / 16 % 2 == i / (16 * w) % 2 { 60 } else { 180 }]).collect();
         let source = SourceImage::rgb8(w as usize, h as usize, scene.clone()).unwrap();
         let brighter: Vec<u8> = scene.iter().map(|v| v.saturating_add(12)).collect();

@@ -588,7 +588,7 @@ mod tests {
         let manifest = derive_manifest_from_author_forward(&cfg).unwrap();
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
+            steps: 1,
         };
         for encoding in [WeightEncoding::Bf16, WeightEncoding::Int8, WeightEncoding::W4a8] {
             let mut r = MemoryWeightResolver::new();
@@ -618,7 +618,7 @@ mod tests {
         }
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 30, vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 10.0,
+            steps: 4,
         };
         let streamed = [[1024, 512, 0], [4096, 512, 0], [1024, 512, 1024], [4096, 512, 1024]].map(|tokens| {
             let g = record_graph(&cfg, &r, tokens).unwrap();
@@ -643,7 +643,7 @@ mod tests {
         }
         // The merged norms of every plan within `usable`, and the least any of them needs.
         let plans = |graph: &OpGraph, tight, usable| {
-            let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 10.0 };
+            let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, steps: 4 };
             let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
             let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(1 << 20)).unwrap();
             let merged = |plan: &strassen::exec::planner::CompiledPlan| {
@@ -678,7 +678,7 @@ mod tests {
             r.insert_shaped("model", &t.key, shape, enc).unwrap();
         }
         let step = record_graph(&cfg, &r, [16_384, 512, 5 * 4_096]).unwrap();
-        let budget = HardwareBudget { usable_vram_bytes: 64 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 10.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 64 << 30, vram_cap_bytes: None, steps: 4 };
         let ladder = compile_plan_ladder_prepared(&step, ExecTarget::Sm89, &budget, |_, _| Ok(1 << 20)).unwrap();
         let plans = ladder.plans().unwrap();
         let merged = plans.iter().map(|plan| plan.segment_opts.iter().map(|segment| segment.plan.fused_mod_quant.len()).sum::<usize>()).collect::<Vec<_>>();
@@ -747,7 +747,7 @@ mod tests {
             .unwrap()
         };
         let plans = |graph: &OpGraph, tight| {
-            let budget = HardwareBudget { usable_vram_bytes: 64 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 4, block_compute_ms_hint: 10.0 };
+            let budget = HardwareBudget { usable_vram_bytes: 64 << 30, vram_cap_bytes: None, steps: 4 };
             let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
             compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(1 << 20)).unwrap()
         };

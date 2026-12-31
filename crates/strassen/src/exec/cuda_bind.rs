@@ -2775,9 +2775,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         // The real workspace queries need a GPU; any resolved size exercises binding.
         compile_plan_ladder_prepared(graph, target, &budget, |_, _| Ok(1 << 20))
@@ -3732,9 +3730,7 @@ mod tests {
         let zero_ws_budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let zero_plan =
             compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &zero_ws_budget, |_, _| Ok(0))
@@ -3810,9 +3806,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
 

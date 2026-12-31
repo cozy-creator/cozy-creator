@@ -321,9 +321,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 128 * MIB,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         let ladder = compile_plan_ladder(&graph, backend.target(), &budget).unwrap();
         let plan = ladder.primary().unwrap();
@@ -494,9 +492,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 4 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         let plan = |g: &crate::exec::OpGraph| {
             compile_plan_ladder(g, crate::exec::ExecTarget::CpuRef, &budget)

@@ -44,7 +44,7 @@ fn step(c: &TransformerConfig, weights: &dyn WeightResolver, [frames, rows, colu
 fn a_card_takes_a_step_whole_and_in_parts_and_with_a_guide() {
     let (video, audio) = (Stream { heads: 8, head_dim: 128 }, Stream { heads: 8, head_dim: 64 });
     let c = TransformerConfig { video, audio, layers: 2, eps: 1e-6, rope_theta: 1e4, longest: [20.0, 2048.0, 2048.0] };
-    let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+    let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
     for (behind, stripes) in [(0, 1), (0, 8), (96, 1), (96, 8)] {
         let shapes = derive_manifest_from_graph(&step(&c, &ProbeWeightResolver, [8, 8, 12], behind, stripes), |key| key.starts_with("transformer_blocks") && key.ends_with(".weight") && !key.contains("norm")).unwrap();
         let mut weights = MemoryWeightResolver::new();
@@ -87,7 +87,7 @@ fn a_step_fits_wherever_it_is_let_in() {
     for (what, latents) in [("720p, 5 s", [16, 22, 40]), ("720p, 20 s", [61, 22, 40]), ("4:1 at 720p, 20 s", [61, 16, 64]), ("3.85:1 at 1080p, 12 s", [37, 24, 92])] {
         let counted = least_step_bytes(latents.iter().product());
         for usable in [counted + block, 6 * GIB, 9 * GIB, 12 * GIB, 16 * GIB] {
-            let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 3, block_compute_ms_hint: 100.0 };
+            let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, steps: 3 };
             let parts = recommend_ffn_row_stripes(&budget, latents.iter().product(), 4 * video.width());
             let policy = PlanSearchPolicy { tight: true, ..PlanSearchPolicy::default() };
             let graph = step(&c, &InEightBits, latents, 0, parts);

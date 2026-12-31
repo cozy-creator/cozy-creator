@@ -200,7 +200,7 @@ mod tests {
     }
 
     fn plan(graph: &OpGraph) -> CompiledPlan {
-        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
         compile_plan_ladder(graph, ExecTarget::CpuRef, &budget).unwrap().primary().unwrap().clone()
     }
 

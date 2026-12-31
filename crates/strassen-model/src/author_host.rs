@@ -45,8 +45,7 @@ use crate::error::{ModelError, Result};
 #[doc(hidden)]
 pub use crate::exec_core::build_engine_budget;
 use crate::exec_core::{
-    CPU_TEST_DEFAULT_BUDGET_BYTES, ExecHostCore, UNMEASURED_BLOCK_COMPUTE_MS,
-    UNMEASURED_PCIE_H2D_GBPS, build_budget_with_grant, initial_request_spec, map_author_error,
+    CPU_TEST_DEFAULT_BUDGET_BYTES, ExecHostCore, build_budget_with_grant, initial_request_spec, map_author_error,
     stage_entrypoint_media_into_store,
 };
 use crate::native_llm::{
@@ -776,9 +775,7 @@ impl HostAuthorSession {
         let budget = HardwareBudget {
             usable_vram_bytes: usable,
             vram_cap_bytes: cap,
-            pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
             steps: 1,
-            block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
         };
         let spec = initial_request_spec("strassen", "cpu_test", budget);
         let core = ExecHostCore::open_with_store(

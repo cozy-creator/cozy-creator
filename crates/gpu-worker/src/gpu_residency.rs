@@ -725,9 +725,7 @@ impl GpuDeviceResidency {
         let hardware_budget = strassen::exec::HardwareBudget {
             usable_vram_bytes: available_bytes,
             vram_cap_bytes: snap.software_cap_bytes.map(|c| c.min(available_bytes)),
-            pcie_h2d_gbps: 25.0,
             steps: spec.steps.max(1),
-            block_compute_ms_hint: 5.0,
         };
 
         let lookahead = strassen::exec::planner::select_lookahead_residency_mode(

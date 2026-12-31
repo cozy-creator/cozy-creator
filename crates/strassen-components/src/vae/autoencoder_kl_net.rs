@@ -1468,7 +1468,7 @@ mod tests {
         use strassen::exec::planner::{PlanSearchPolicy, compile_plan_ladder_prepared_with_policy};
         let cfg = AutoencoderKlConfig::flux2();
         let r = populate_tiny_vae(&cfg, WeightEncoding::F16);
-        let budget = HardwareBudget { usable_vram_bytes: 200 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 200 << 30, vram_cap_bytes: None, steps: 1 };
         let (h, w) = (1664, 2496);
         let needs = |graph: &OpGraph, over_operands: bool| {
             let policy = PlanSearchPolicy { tight: over_operands, over_operands, ..PlanSearchPolicy::default() };
@@ -1514,9 +1514,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         for (enc, act_dt, expect_conv_kernel) in [
             (WeightEncoding::F16, DType::Fp16, "cudnn_conv2d_f16_ex"),
@@ -1791,7 +1789,7 @@ mod tests {
         let resolver = populate_tiny_vae(&cfg, WeightEncoding::F16);
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
+            steps: 1,
         };
         let check_sm120 = |g: &strassen::OpGraph, expect: &[usize]| {
             assert_eq!(g.value_desc(g.outputs[0]).unwrap().shape, expect);
@@ -1834,7 +1832,7 @@ mod tests {
             let log = tempfile::NamedTempFile::new().unwrap();
             let to_log = tracing_subscriber::fmt().with_writer(std::sync::Mutex::new(log.reopen().unwrap())).with_ansi(false).finish();
             let made = tracing::subscriber::with_default(to_log, || {
-                let budget = HardwareBudget { usable_vram_bytes: 1 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 0.1 };
+                let budget = HardwareBudget { usable_vram_bytes: 1 << 20, vram_cap_bytes: None, steps: 1 };
                 let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), RequestSpec::new(1, OperationId::new("test", "no room"), budget));
                 session.rebind_weights(Arc::clone(&store));
                 let mut host = SessionRequestHost::new(&mut session);
@@ -1920,9 +1918,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 256 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 0.1,
         };
         let mut session = AuthorSession::new(
             Engine::cpu(SmArch::Sm120),

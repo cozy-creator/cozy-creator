@@ -124,9 +124,7 @@ fn sm89_and_sm120_plan_and_bind_covers_wan_and_flash_na3d_and_bicubic() {
     let budget = HardwareBudget {
         usable_vram_bytes: 1 << 30,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
         let ladder = compile_plan_ladder_prepared(&g, target, &budget, |_, _| Ok(4 << 20))
@@ -754,9 +752,7 @@ fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120
     let budget = HardwareBudget {
         usable_vram_bytes: 1 << 30,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     for (label, g) in [("wan_static_fp32", &g_static), ("wan_step_fp32", &g_step)] {
         for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
