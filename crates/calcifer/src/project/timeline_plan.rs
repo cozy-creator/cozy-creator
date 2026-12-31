@@ -115,7 +115,7 @@ pub(super) fn parameters() -> Value {
                         "seconds": {"type": "number", "description": "How long it is"},
                         "follows": {"type": "string", "enum": ["goes_on", "last_picture", "meets", "same_place", "new_place"], "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: begins on its last picture. meets: that one ends on this one's `picture`, so they meet there whichever is made anew. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"},
                         "after": {"type": "string", "description": "That other shot. Left out: the one before"},
-                        "picture": {"type": "string", "description": "Only where that very moment has to be right: an image box, made before with write_box, that it begins on. With goes_on or last_picture it ends on it"},
+                        "picture": {"type": "string", "description": "The picture it begins on, made before with write_box: that of its camera angle. With goes_on or last_picture it ends on it"},
                     },
                 },
             },

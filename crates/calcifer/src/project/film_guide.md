@@ -8,12 +8,13 @@ List it for yourself: people, places, things, the look, what happens in which or
 
 ## 2. The storyboard
 
-It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make each as a picture with write_box, kind image, and name in its prompt the ones it's made from. Leave out what's there already. As many as there are such things: a film in one kitchen needs three or four.
+It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make each as a picture with write_box, kind image, and name in its prompt the ones it's made from. Leave out what's there already. 
 
 - **Each person:** alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour, what they carry.
 - **Each place:** nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
-- **Who sits and stands where** in a scene with several people, such as `Kitchen_dinner` from `<Kitchen>`, `<Mara>` and `<Tom>`: who's left and who's right, what's on the table. Seen wide.
 - **A thing** that comes back or changes in the story: alone, seen close.
+- **Each scene:** one picture with everybody in place, such as `Dinner` from `<Kitchen>`, `<Mara>` and `<Tom>`: who sits and stands where, who's left and who's right, what's on the table. Seen wide.
+- **Each camera angle of a scene:** a picture made from the scene's, such as `Dinner_over_Toms_shoulder`: "The same scene as in <Dinner>, everybody and everything in the same place, seen over Tom's shoulder: ...". One for each angle and not for each shot: a dinner filmed from three sides has four pictures, one filmed from a single side has one.
 - **The look,** a sentence and no picture: photographed or drawn, colours, light, weather. It stands word for word in every prompt, of the pictures and of the shots.
 
 Render the storyboard before the shots, look at it, show it to the person and wait for their word, unless they've said to just do it all.
@@ -29,10 +30,10 @@ Each shot names those of the storyboard that are in it, and is otherwise written
 - **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
 - **last_picture:** it begins on the last picture of an earlier shot.
 - **meets:** the shot before ends on this one's `picture`, and this one begins on it. It holds however often either is made anew. The movement begins afresh there, so let it come to rest in that moment.
-- **same_place:** a cut to another angle. Its words name the same `<Place>` and people, or the picture of who sits where.
+- **same_place:** a cut to another angle. Its `picture` is that angle's, and its words name the same `<Place>` and people.
 - **new_place:** the story goes somewhere else.
 
-A shot can have a `picture` of its own, made from the storyboard: where that very moment has to be right, such as an exact ending or where two shots meet. Most need none.
+A shot begins on its angle's picture, given as its `picture`, or goes on from the shot before. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that.
 
 One scene that runs on for two minutes is mostly goes_on, with a meets where it can come to rest, and a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
 
