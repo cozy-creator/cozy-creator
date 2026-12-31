@@ -100,6 +100,10 @@ fn input(tokens: usize, dim: usize) -> Vec<u8> {
     (0..tokens * dim).flat_map(|_| ((((noise(&mut seed) % 2001) as f32 / 1000.0 - 1.0).to_bits() >> 16) as u16).to_le_bytes()).collect()
 }
 
+fn dry() -> bool {
+    std::env::var_os("CARD_DRY").is_some()
+}
+
 fn budget(room: u64) -> HardwareBudget {
     HardwareBudget { usable_vram_bytes: room, vram_cap_bytes: Some(room), steps: 8 }
 }
@@ -128,14 +132,18 @@ fn parity(card: &Arc<Engine>) -> bool {
                     be.bind_weight_source(store.clone());
                     let plan = compile_plan_for(&g, &be, &budget(6 << 30)).unwrap().primary().unwrap().clone();
                     let outs: Vec<Vec<u8>> = (0..times).map(|_| be.execute_plan_with_graph_capture(&g, &plan, &x).unwrap().outputs.remove(&g.outputs[0]).unwrap()).collect();
-                    (outs, be.stats().cuda_graphlet_replays + be.stats().cuda_graph_replays)
+                    let s = be.stats();
+                    if engine.is_cuda() {
+                        println!("GRAPHS {} recorded, {} replayed, {} in parts, {} declined", s.cuda_graph_captures, s.cuda_graph_replays, s.cuda_graphlet_replays, s.cuda_graph_fallbacks);
+                    }
+                    (outs, s.cuda_graphlet_replays + s.cuda_graph_replays)
                 };
                 let want = values(&run(&cpu, 1).0[0]);
                 let (outs, graphs) = run(card, 4);
                 let (off, all) = values(&outs[0]).iter().zip(&want).fold((0.0_f64, 0.0_f64), |(d, n), (&a, &b)| (d + f64::from(a - b).powi(2), n + f64::from(b).powi(2)));
                 let error = (off / all).sqrt();
                 let replay = outs[1..].iter().flat_map(|o| values(o).into_iter().zip(values(&outs[0]))).fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
-                let ok = error < 0.02 && replay == 0.0 && graphs > 0;
+                let ok = error < 0.02 && replay == 0.0 && (graphs > 0 || dry());
                 good &= ok;
                 println!(
                     "PARITY {}, {encoding}, {tokens} tokens: {:.3} % from the reference, graph_max_abs_diff = {replay:?} in 3 more runs, {graphs} replays {}",
@@ -156,12 +164,13 @@ fn speed(card: &Arc<Engine>) {
         for encoding in [WeightEncoding::Int8, WeightEncoding::W4a8] {
             let store = store(head, encoding, 3);
             for &tokens in counts {
+                let rows = if dry() { 9 } else { tokens };
                 let run = |layers: usize| -> Result<(f64, f64), String> {
-                    let g = graph(&store, head, tokens, layers, 8);
+                    let g = graph(&store, head, rows, layers, 8);
                     let mut be = LiveExecBackend::new(Arc::clone(card));
                     be.bind_weight_source(store.clone());
                     let plan = compile_plan_for(&g, &be, &budget(28 << 30)).map_err(|e| e.to_string())?.primary().map_err(|e| e.to_string())?.clone();
-                    let inputs = BTreeMap::from([(g.inputs[0], input(tokens, head.dim))]);
+                    let inputs = BTreeMap::from([(g.inputs[0], input(rows, head.dim))]);
                     let mut took = Vec::new();
                     for _ in 0..12 {
                         let begun = Instant::now();
@@ -193,12 +202,13 @@ fn stages(card: &Arc<Engine>) {
         (Head { name: "Preview", experts: 256, dim: 256, wide: 1280, picks: 6 }, 117_333),
     ];
     for (head, tokens) in &heads {
+        let rows = if dry() { 9 } else { *tokens };
         let store = store(head, WeightEncoding::W4a8, 1);
-        let g = graph(&store, head, *tokens, 1, 8);
+        let g = graph(&store, head, rows, 1, 8);
         let mut be = LiveExecBackend::new(Arc::clone(card));
         be.bind_weight_source(store.clone());
         let plan = compile_plan_for(&g, &be, &budget(28 << 30)).unwrap().primary().unwrap().clone();
-        let inputs = BTreeMap::from([(g.inputs[0], input(*tokens, head.dim))]);
+        let inputs = BTreeMap::from([(g.inputs[0], input(rows, head.dim))]);
         for i in 0..13 {
             if i == 3 {
                 LAPS.lock().unwrap().clear();
@@ -207,12 +217,16 @@ fn stages(card: &Arc<Engine>) {
         }
         let laps = LAPS.lock().unwrap().clone();
         println!("STAGES {} w4a8, {tokens} tokens: {:.2} ms in all", head.name, laps.iter().map(|l| l.1).sum::<f64>() / 10.0);
+        if dry() {
+            println!("STAGES   gate and up: none without a card");
+        }
         laps.iter().for_each(|(name, ms)| println!("STAGES   {name}: {:.2} ms", ms / 10.0));
     }
 }
 
 fn main() {
-    let card = Engine::cuda(EngineConfig::default()).expect("a card with its kernels");
+    // CARD_DRY=1: a walk through the program without a card.
+    let card = if dry() { Engine::cpu(SmArch::Sm120) } else { Engine::cuda(EngineConfig::default()).expect("a card with its kernels") };
     match std::env::args().nth(1).as_deref() {
         Some("parity") => {
             let good = parity(&card);
