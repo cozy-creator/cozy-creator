@@ -46,6 +46,15 @@ pub(super) async fn ended(host: &Host, project: &Project, chat: &str, run: &RunI
     ended.await
 }
 
+/// Lets go for those of `boxes` that are chats: their next ask doesn't go now, and what it waits for, a render or a machine, may be what the
+/// GPU is kept from.
+pub(super) fn let_go<'a>(project: &Project, boxes: impl Iterator<Item = &'a str>) {
+    let mut holds = project.holds.lock().expect("holds lock");
+    if !holds.is_empty() {
+        boxes.for_each(|name| drop(holds.remove(&name_key(name))));
+    }
+}
+
 /// Lets go for each chat of which nothing goes on by itself any more: it's through, or waits for its person or a render.
 pub(super) fn settle(project: &Project) {
     let mut holds = project.holds.lock().expect("holds lock");

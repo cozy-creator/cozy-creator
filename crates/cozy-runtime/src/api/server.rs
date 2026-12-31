@@ -479,6 +479,7 @@ fn keepalive(stream: &tokio::net::TcpStream) {
     let _ = set_tcp_keepintvl(stream, LIVENESS);
     let _ = set_tcp_keepcnt(stream, PROBES);
     // Nothing is probed while something sent waits to be acknowledged, as an open stream's comments do. Linux then goes on for 15 minutes.
+    // It also ends a connection whose other end is alive and reads nothing for that long.
     #[cfg(target_os = "linux")]
     let _ = rustix::net::sockopt::set_tcp_user_timeout(stream, (LIVENESS * (1 + PROBES)).as_millis() as u32);
 }

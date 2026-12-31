@@ -2369,3 +2369,26 @@ fn a_gpu_is_kept_only_while_a_message_goes_on_by_itself() {
         chat.api.down().await.unwrap();
     });
 }
+
+/// A chat that names a box with no take yet asks once that's made: meanwhile no GPU is kept from the render.
+#[test]
+fn a_question_that_waits_for_a_render_keeps_no_gpu_from_it() {
+    deep(async {
+        let chat = Chat::new().await;
+        chat.edits("chat", json!({"fields": {"system": "You know <shot_1>."}})).await;
+        // Nothing has its turn until all of it is there.
+        *chat.project.walking.lock().unwrap() = true;
+        for asked in [json!({"names": ["shot_1"], "on": ["rental"]}), json!({"names": ["chat"], "on": ["rental"], "question": "Is it dawn?"})] {
+            let (status, said) = chat.asks(reqwest::Method::POST, "runs", asked).await;
+            assert_eq!(status, 202, "{said}");
+        }
+        chat.project.holds.lock().unwrap().insert("chat".into(), ("rental".into(), chat.api.calcifer.hold(&api::ids::RunId::mint([1; 12]))));
+        let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+        *chat.project.walking.lock().unwrap() = false;
+        super::take_up(&chat.api, &store).unwrap();
+        chat.till(|chat| !chat.project.holds.lock().unwrap().contains_key("chat")).await;
+        let walk = chat.project.folder.walk_now().unwrap().walk;
+        assert!(walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.asset == "chat"), "it waits");
+        chat.api.down().await.unwrap();
+    });
+}

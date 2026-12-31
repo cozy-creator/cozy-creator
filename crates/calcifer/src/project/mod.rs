@@ -8214,6 +8214,11 @@ impl Walk {
                     };
                 }
             }
+            let held = acts.iter().filter_map(|act| match act {
+                Act::Held { id } => Some(&*walker.graph.jobs[*id].asset),
+                _ => None,
+            });
+            chat_hold::let_go(&self.project, waits.iter().map(|(_, asset)| &**asset).chain(held));
             // What none of its machines can run was said before this one was asked for (cl-1676).
             waits.iter().flat_map(|(key, asset)| walker.held_back(key).into_iter().filter(move |(job, _)| job.key != *key).map(move |(job, line)| Told::Warning {
                 message: format!("{asset} waits for {}: {line} {}", job.asset, elsewhere(&job.asset)),

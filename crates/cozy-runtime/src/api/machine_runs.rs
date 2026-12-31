@@ -27,12 +27,14 @@ fn visible(grant: &Grant, event: &mut v1::RunEvent) -> bool {
     }
 }
 
-/// Says nothing and never ends by itself: the hold on run `id`'s GPU lasts as long as somebody has this open (`path::HOLD`).
+/// Says nothing: the hold on run `id`'s GPU lasts as long as somebody has this open (`path::HOLD`). It ends at once if there's none to hold.
 pub(crate) async fn hold<T>(runs: Arc<Runs>, actor: VerifiedActor, id: String) -> Result<impl futures_util::Stream<Item = T> + Send + 'static, Error> {
     let hold = blocking(&runs, move |runs| runs.hold(actor, &id)).await?;
     Ok(futures_util::stream::poll_fn(move |_| {
-        let _held = &hold;
-        std::task::Poll::Pending
+        match &hold {
+            Some(_) => std::task::Poll::Pending,
+            None => std::task::Poll::Ready(None),
+        }
     }))
 }
 
