@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_TOOL, waitForCanvasReady } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, still, VIDEO_MODEL, VIDEO_TOOL, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
 const OTHER_IMAGE_MODEL = "qwen-image-2"
@@ -1084,3 +1084,111 @@ test("one more of an older take is asked for with its own words, a double click 
   }
 })
 
+
+test("a video's Focus: its line sets how long it gets, what it begins and ends with, which part is changed and from where it goes on", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("video-frame", info)
+  const scratch = createScratchProject("video_frame")
+  try {
+    const film = filed(scratch, "film", "video", "testsrc2=size=640x360:rate=24").split("takes:\n")[1]
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Dusk", "image", "color=c=orange:size=640x360")}ferry:\n  kind: video\n  ${VIDEO_MODEL}:\n    prompt: The ferry comes in.\n${AS_WRITTEN}  takes:\n${film}`)
+    await page.goto(`${scratch.url}/nodes/ferry`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="ferry"]')
+    const words = focus.locator(".in-frame .mention-text")
+    const line = focus.locator(".fl-line")
+    const held = () => runCozy(["get", "ferry", "--json"], scratch.projectDir)
+    const size = async () => { const { width, height } = (await focus.locator(".focus-frame").boundingBox())!; return [width, height].map(Math.round) }
+    const pull = async (handle: ReturnType<Page["locator"]>, by: number) => {
+      const { x, y, width, height } = (await handle.boundingBox())!
+      await page.mouse.move(x + width / 2, y + height / 2)
+      await page.mouse.down()
+      await page.mouse.move(x + width / 2 + by, y + height / 2, { steps: 8 })
+      await page.mouse.up()
+    }
+    const act = async (name: string) => {
+      await focus.locator('.take[data-take="1"]').click()
+      await focus.locator(".focus-frame").hover()
+      await focus.getByRole("button", { name, exact: true }).click()
+      await expect(words).toBeVisible()
+    }
+    await focus.locator('.take[data-take="1"]').click()
+    await expect(focus.locator(".focus-below .tl-transport")).toBeVisible()
+    await expect(focus.locator(".focus-below .tl-time")).toHaveText("0:00 / 0:05")
+    const one = await size()
+    await shots.snap(page, "take")
+
+    // Its length: pulled, kept, and longer than its model makes in one go it has parts.
+    await focus.getByRole("button", { name: "New Take" }).click()
+    const end = focus.getByRole("slider", { name: "Length" })
+    await expect(line).toHaveAttribute("data-seconds", "5")
+    expect(await size(), "as large as the take").toEqual(one)
+    await pull(end, 120)
+    await expect(line).toHaveAttribute("data-seconds", "20")
+    await expect(line.locator(".fl-part")).toHaveCount(2)
+    await expect.poll(held).toMatch(/"duration_s": ?20\b/)
+    await end.press("ArrowLeft")
+    await expect.poll(held).toMatch(/"duration_s": ?19\b/)
+
+    // The last frame, picked at the line's end, is said in the words, and taken off again.
+    const last = line.locator('[data-place="last_frame"]')
+    await last.getByRole("button", { name: /^Last frame/ }).click()
+    await page.locator('[data-slot-option="Dusk"]').click()
+    await expect.poll(held).toContain("<LastFrame:Dusk> The ferry comes in.")
+    await expect(last.locator("img")).toBeVisible()
+    await shots.snap(page, "draft")
+    await last.hover()
+    await last.getByRole("button", { name: "Take the last frame off" }).click()
+    await expect.poll(held).not.toContain("LastFrame:Dusk")
+
+    // Going on from it, the take stays up to where its end is pulled to.
+    await act("Go on")
+    await expect(line.locator(".fl-kept")).toContainText("v1, stays")
+    await page.keyboard.type("It casts off again.")
+    await expect(words).toHaveText("It casts off again.")
+    await pull(focus.getByRole("slider", { name: "Where it goes on" }), -120)
+    const from = () => Number(held().match(/"out_frame": ?(\d+)/)?.[1])
+    await expect.poll(from).toBeLessThan(110)
+    const at = from()
+    expect(at).toBeGreaterThan(22)
+    expect(held()).toMatch(/"take": ?"<ferry\.1>"/)
+    await expect(focus.locator(`[data-goes-on="${at}"] video`)).toBeVisible()
+    expect(await size()).toEqual(one)
+    await shots.snap(page, "go_on")
+    await page.reload()
+    await focus.locator(".take-draft").first().click()
+    await expect(focus.locator(`[data-goes-on="${at}"]`)).toBeVisible()
+
+    // Changed, only a part of it is.
+    await act("Change")
+    await expect(focus.locator(".fs-part .clip-range")).toBeVisible()
+    await pull(focus.locator(".fs-part .clip-handle").first(), 150)
+    await expect(words.locator("[data-mention], .mention").first()).toContainText(/Edit/)
+    await expect.poll(held).toMatch(/<edit:self\.1:\d+->/i)
+    expect(held(), "it's changed, not gone on from").not.toContain("out_frame")
+    expect(await size()).toEqual(one)
+    await shots.snap(page, "change")
+
+    // From its tile's menu too. Is the take gone, that's said where it stood, and taken off there.
+    const menu = async (does: string) => {
+      await focus.locator('.take[data-take="1"]').click({ button: "right" })
+      await page.getByRole("menuitem", { name: does, exact: true }).click()
+    }
+    await menu("Go on from this take")
+    await expect(line.locator(".fl-kept")).toContainText("v1, stays")
+    await line.locator(".fl-kept").hover()
+    await line.getByRole("button", { name: "Don't go on from v1" }).click()
+    await expect(line.locator(".fl-kept")).toHaveCount(0)
+    await expect(last).toBeVisible()
+    await undo(page).click()
+    await expect(line.locator(".fl-kept")).toBeVisible()
+    await menu("Delete this take")
+    await expect(line.locator(".fl-gone")).toContainText("v1 is gone")
+    await shots.snap(page, "gone")
+    await line.getByRole("button", { name: "Don't go on from v1" }).click()
+    await expect(line.locator(".fl-gone")).toHaveCount(0)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})

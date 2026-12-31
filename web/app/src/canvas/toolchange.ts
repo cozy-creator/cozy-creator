@@ -309,6 +309,7 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   lost.push(...gone)
   const send: Fields = { ...initial, ...hiddenFieldsClearedOnSwitch(fields, from, tool), node_kind: tool.makes }
   for (const field of Object.keys(fields)) {
+    if (field === "pickup" && tool.pickup) continue
     if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null
   }
   Object.assign(send, migratePromptField(fields, from, tool))

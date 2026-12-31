@@ -139,7 +139,7 @@ export function FocusedViewport({ name, dropping, veil, ways, onClose, onCopyVer
   // On the timeline no words of the box itself are written. As Undo or another model takes the timeline away, the box's own page is back as it opens.
   const timeline = onTimeline(view)
   const edits = isEdit(view?.asset)
-  const framed = (isFramed(view?.asset) || edits) && !store.chatOf(name)
+  const framed = ((isFramed(view?.asset) && !timeline) || edits) && !store.chatOf(name)
   const planned = hasTimeline(view)
   const before = useRef({ name, timeline })
   useLayoutEffect(() => {
@@ -208,7 +208,7 @@ export function FocusedViewport({ name, dropping, veil, ways, onClose, onCopyVer
     store.cancelName(name)
     requestAnimationFrame(() => nameButton.current?.focus({ preventScroll: true }))
   }
-  const runFace = !store.chatOf(name) && view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)
+  const runFace = !store.chatOf(name) && (view.asset?.rendering == null || (framed && view.asset.kind === "video")) && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)
   return (
     <section ref={element} {...dropping} className={`focus-viewport ${framed ? "framed" : ""}`} aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
       onContextMenu={(event) => {

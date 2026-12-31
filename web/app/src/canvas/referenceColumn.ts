@@ -110,6 +110,7 @@ const NON_REFERENCE_TAKE_KEYS = new Set<string>([
   "lora",
   "loras",
   "seed",
+  "pickup",
   "rewriter",
   "aspect_ratio",
   "megapixels",

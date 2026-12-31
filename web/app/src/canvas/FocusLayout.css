@@ -265,8 +265,10 @@
   height: 10px;
   box-shadow: none;
 }
-.framed .here-side.media-history .media-version-entry > .take {
+.framed .focus-card > .here-side.media-history .media-version-entry > .take:nth-child(n) {
   box-sizing: border-box;
+  max-height: none;
+  min-height: 0;
   width: 100%;
   height: auto;
   margin: 0;
@@ -336,7 +338,7 @@
   border-radius: 10px;
   background: var(--panel);
 }
-.framed .edit-target-source img {
+.framed .edit-target-source :is(img, video) {
   opacity: 0.27;
   filter: saturate(0.65);
 }
@@ -387,6 +389,9 @@
   right: 18px;
   width: auto;
   height: 27px;
+}
+.focus-below:has(.fl-line, .fs-part) .focus-below-end > .enhanced-drawer > .enhanced-drawer-toggle {
+  top: 47px;
 }
 .focus-below-end:has(.enhanced-drawer-toggle[aria-expanded="false"]) {
   min-height: 0;
@@ -448,6 +453,16 @@
   border: 2px dashed var(--line2);
   border-radius: 12px;
   background: var(--panel);
+}
+/* A video's preview has the whole of it, and the words are the line below. */
+.framed .focus-frame .media:has(> .latent-preview) > .making:has(~ .latent-preview) {
+  display: none;
+}
+.framed .focus-frame .media:has(> .latent-preview):has(> .making) {
+  border: 0;
+}
+.framed .focus-frame .making ~ .latent-preview img {
+  opacity: 1;
 }
 .framed .focus-frame .making-pictures {
   border-radius: 10px;

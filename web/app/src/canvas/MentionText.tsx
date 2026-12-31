@@ -1,5 +1,6 @@
 import { type ClipboardEvent, type KeyboardEvent, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { useFocusLayer } from "./FocusFrame"
 import type { Tool, ToolField, Unused } from "../api/calcifer"
 import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
@@ -1691,6 +1692,9 @@ export function MentionText({
 function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string; asset: string; unused: Unused[]; pictures: boolean; onRange(old: string, now: string): void }) {
   const store = useCanvasStore()
   const said = store.mentionOf(name, asset)
+  // The line of the frame is the clip's that's changed; another's stands with the words.
+  const line = useFocusLayer()?.part
+  const part = isEditMention(name) ? line : undefined
   useElement(said?.name ?? baseOf(name))
   const shown = store.fileOf(name, asset)
   // Words go in as words (xs-204): no picture of them.
@@ -1701,11 +1705,12 @@ function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string
     const fps = shown.fps ?? FPS
     const frames = framesIn(shown, fps)
     const range = rangeOf(name)
-    return (
+    const clip = (
       <span className="mention-clip" title={name}>
         <ClipRange sha256={shown.sha256} frames={frames} fps={fps} from={range?.from ?? 0} to={range?.to ?? frames} width={240} label={baseOf(name)} onSet={(from, to) => onRange(name, ranged(rawBaseOf(name), from, to, frames))} />
       </span>
     )
+    return part ? createPortal(clip, part) : clip
   }
   if (!pictures) return null
   return (
