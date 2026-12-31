@@ -835,22 +835,21 @@
   transition:
     transform 0.18s ease-out,
     width 0.18s ease-out;
-  animation: tl-in 0.22s cubic-bezier(0.2, 1.5, 0.4, 1);
+  animation: tl-in 0.18s ease-out;
 }
 @keyframes tl-in {
   from {
     opacity: 0;
-    scale: 0.85;
   }
 }
 .tl-clips.pulling .tl-clip {
   transition: none;
 }
+/* It isn't drawn larger: that would move it from under the hand, the further along the line the more. */
 .tl-clip.lifted {
   z-index: 5;
-  scale: 1.04;
   cursor: grabbing;
-  transition: scale 0.12s;
+  transition: none;
   box-shadow: 0 10px 24px var(--shadow);
 }
 /* Its edge and, selected, its ring, drawn over its frames. */

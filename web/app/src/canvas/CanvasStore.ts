@@ -6259,6 +6259,13 @@ export class CanvasStore {
     return this.step(words, names, edit, scope, nodeId, touchesAsset)
   }
 
+  /** A step of box `name`'s page that changes `others` too, or them alone: Undo there takes it back. */
+  stepOn(name: string, others: string[], words: string): string {
+    const edit = this.step(words, [name, ...others], undefined, this.nodeScopeFor(name), this.idOf(name), true)
+    this.history.stepOf({ edit })!.apart = true
+    return edit
+  }
+
   joinStep(edit: string, names: string[]) {
     const before = this.history.stepOf({ edit })?.before ?? this.early.get(edit) ?? []
     if (!this.history.stepOf({ edit })) this.early.set(edit, before)

@@ -90,6 +90,16 @@ for (const [width, height] of [[1440, 900], [1280, 720]]) {
         await undo.click()
         await expect.poll(() => clipsOf(scratch)[1].in ?? 0).toBe(0)
 
+        // Undo goes back past what was done to the film, to the pull of a shot before it.
+        await pull("Plan", "out", 2)
+        await expect.poll(length).toBe(12)
+        await pull("count", "out", -1)
+        await expect.poll(() => clipsOf(scratch)[1].out).toBeLessThan(60)
+        await undo.click()
+        await expect.poll(() => clipsOf(scratch)[1].out).toBeGreaterThan(60)
+        await undo.click()
+        await expect.poll(length).toBe(10)
+
         // A picture stands for as long as it's pulled.
         await pull("pier", "out", 4)
         await expect.poll(() => clipsOf(scratch)[3].frames).toBeGreaterThan(150)

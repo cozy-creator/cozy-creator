@@ -622,7 +622,7 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     (clips: ClipNow[], index: number, side: "in" | "out", field: string, seconds: number) => {
       const film = resolveName()
       const shot = boxOf(clips[index])
-      const edit = film && store.newStep(`Made ${shot} ${seconds} s long`, [shot, film], undefined, store.nodeScopeFor(film), store.idOf(film))
+      const edit = film && store.stepOn(film, [shot], `Made ${shot} ${seconds} s long`)
       const next = resized(clips, fps, index, side, asPlanned(clips[index], Math.round(seconds * fps)))
       if (!sameCut(next, clips)) commit(next, {}, edit)
       void store.setField(shot, field, seconds, edit)

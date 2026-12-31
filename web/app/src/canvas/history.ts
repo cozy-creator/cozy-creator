@@ -22,6 +22,8 @@ export interface Step<S> {
   onCanvas?: boolean
   /** Whether optimistic undo/redo should touch existing asset fields (true for node-scoped steps, merge, reshape-with-width). */
   touchesAsset?: boolean
+  /** Done on this scope's page to another box too, or to that alone: Calcifer files it there, and what it lists of this scope says nothing of it. */
+  apart?: boolean
   words: string
   before: S
   /** What it showed after, once undone: Redo shows it again. */
@@ -210,7 +212,7 @@ export class PageHistory<S> {
             const step = this.steps.find((held) => held.edit === edit)
             if (step) {
               step.entry = entry.id
-              if (entry.scope) step.scope = entry.scope
+              if (entry.scope && !step.apart) step.scope = entry.scope
             }
           }
           // What this page asked, the history says now.
@@ -225,6 +227,7 @@ export class PageHistory<S> {
           (step, at) =>
             step.scope !== scope ||
             at >= lastInScope ||
+            step.apart ||
             step.entry !== undefined ||
             listed.has(step.edit) ||
             owed.has(step.edit),
@@ -247,6 +250,8 @@ export class PageHistory<S> {
   private drop(entry: HistoryEntry, scope: string) {
     const names = (target: Target) => target.entry === entry.id || Boolean(target.edit && entry.edits?.includes(target.edit))
     this.observed.delete(entry.id)
+    // It's listed elsewhere by now, as it came to change another box.
+    if (this.stepOf({ entry: entry.id, edit: entry.edits?.[0] })?.apart) return
     this.steps = this.steps.filter((step) => !names(step))
     const left = (this.redos.get(scope) ?? []).filter((target) => !names(target))
     if (left.length) this.redos.set(scope, left)
