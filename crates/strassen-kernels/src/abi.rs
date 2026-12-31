@@ -252,8 +252,8 @@ include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
-const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 225);
-const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 225);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 221);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 221);
 const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
