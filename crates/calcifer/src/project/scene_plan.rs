@@ -84,7 +84,7 @@ pub(super) fn rows() -> Vec<Row> {
         ("change", "Somebody sits down, stands up, lies down or turns to somebody, where they are.", json!({"who": text("Who"), "pose": pose(), "facing": facing(), "story": story()}), &["who", "story"]),
         ("take", "Somebody takes a thing into their hand, also out of somebody else's.", json!({"who": text("Who"), "thing": text("What"), "story": story()}), &["who", "thing", "story"]),
         ("lay", "Somebody puts down what they hold.", json!({"who": text("Who"), "thing": text("What"), "where": one(&["on", "in", "at", "in front of", "left of", "right of"], "How it lies to of"), "of": of(), "story": story()}), &["who", "thing", "where", "of", "story"]),
-        ("leave", "Somebody goes out of this place.", json!({"who": text("Who"), "by": text("The door or thing they leave by"), "story": story()}), &["who", "story"]),
+        ("leave", "Somebody walks to the door and goes out of this place.", json!({"who": text("Who"), "by": text("The door or thing they leave by"), "story": story()}), &["who", "story"]),
         ("camera", "The camera moves on to another view, in this shot.", json!({"shows": names("Whom and what it shows then"), "size": size(), "view": one(&views, "How we see the first of them")}), &["shows", "size", "view"]),
         ("who_is_where", "Says where everybody is now and what they hold.", json!({}), &[]),
         ("take_back", "Takes back the last thing done in the last shot, or that shot if nothing is done in it.", json!({}), &[]),

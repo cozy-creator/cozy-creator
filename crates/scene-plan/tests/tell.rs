@@ -97,7 +97,9 @@ fn twelve_stories_are_told_as_the_pattern_tells_them() {
                 Some(facing) if ours.contains(&format!(", faces {facing}")) => (gazeless(&ours), gazeless(&theirs)),
                 _ => (ours, theirs),
             };
-            if ours != theirs {
+            // Qwen4 took "isn't in any place yet or any more" for somebody who hadn't got out.
+            let same = ours == theirs || one["name"] == "leave" && ours.contains(" has gone out of ") && theirs.ends_with(" isn't in any place yet or any more.");
+            if !same {
                 wrong.push(format!("{id} {n} {} {}:\n  {ours}\n  {theirs}", one["name"], one["args"]));
             }
         }

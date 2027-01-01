@@ -588,7 +588,7 @@ impl Teller {
         self.act(Deed::Done { acts, story: story.clone(), lasts })?;
         if matches!(call, Call::Leave { .. }) {
             self.act(Deed::Done { acts: vec![Act::Person(name.clone(), Go { to: Some(To::Outside), ..Go::default() })], story: String::new(), lasts: 0.3 })?;
-            return Ok(format!("{name} isn't in any place yet or any more."));
+            return Ok(format!("{name} has gone out of {here}, and is in no place until go brings them in again."));
         }
         let facing = match call {
             Call::Go { facing, .. } | Call::Change { facing, .. } => facing.as_ref(),
