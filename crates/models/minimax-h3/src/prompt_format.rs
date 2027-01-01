@@ -1129,7 +1129,9 @@ fn build_numbering(references: &[PromptReference]) -> BTreeMap<(&'static str, us
 /// What each of `used` is called by kind. Names of one file share its number: it's attached once.
 fn numbers_of(used: &[PromptReference]) -> BTreeMap<(String, &'static str), usize> {
     let firsts: Vec<usize> = (0..used.len()).filter(|&at| first_of(used, at) == at).collect();
-    let attached: Vec<PromptReference> = firsts.iter().map(|&at| used[at].clone()).collect();
+    // A clip whose sound is asked for under one of its names has it under each.
+    let sounds = |first: usize| (0..used.len()).any(|at| first_of(used, at) == first && used[at].use_audio);
+    let attached: Vec<PromptReference> = firsts.iter().map(|&at| PromptReference { use_audio: sounds(at), ..used[at].clone() }).collect();
     let mut numbers = BTreeMap::new();
     for ((kind, number), place) in build_numbering(&attached) {
         for at in (0..used.len()).filter(|&at| first_of(used, at) == firsts[place]) {
