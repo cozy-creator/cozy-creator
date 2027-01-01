@@ -3,7 +3,7 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 
 pub(crate) use needs::labels::name_key;
 use serde_json::Value;
-pub(crate) use strassen_media::mention::{Mention, MentionRole, Span, bracketed, is_name, malformed_role, mention, slot_field_key, strip_role};
+pub(crate) use strassen_media::mention::{AFTER, Mention, MentionRole, Span, bracketed, is_name, malformed_role, mention, slot_field_key, strip_role};
 
 /// What a box calls itself in its own text: `<self.2>`, a version of it.
 pub(crate) const SELF: &str = "self";

@@ -899,7 +899,7 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
-            if binder.declared_slot(&slot_key).is_some() || binder.picks_up(&slot_key) {
+            if mention.comes_after() || binder.declared_slot(&slot_key).is_some() || binder.picks_up(&slot_key) {
                 return PromptAction::Strip;
             }
         }
@@ -1659,6 +1659,9 @@ impl<'a> Binder<'a> {
         }
         if mention.role.is_face() && self.declared_slot("face").is_none() {
             self.character_error.get_or_insert_with(|| format!("<{inner}> needs a Character with an approved Look."));
+            return PromptAction::Strip;
+        }
+        if mention.comes_after() {
             return PromptAction::Strip;
         }
         // Count the edit before assigning this mention to the required video input.

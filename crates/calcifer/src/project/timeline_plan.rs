@@ -276,17 +276,19 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
 
 /// `now`, a shot's words, as they say that it follows `source` (its words and its name). Only by what holds however often that's made anew: its end. `takes`: which slots its model has.
 fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, takes: impl Fn(&str) -> bool, is_box: &dyn Fn(&str) -> bool) -> Result<String, String> {
-    let words = without(now, &FOLLOWING);
+    let words = without(now, &[FOLLOWING[0], FOLLOWING[1], graph::AFTER]);
     let words = words.as_str();
-    let Some((theirs, of)) = source.filter(|_| follows != Follows::NewPlace) else { return Ok(words.to_owned()) };
+    let Some((theirs, of)) = source else { return Ok(words.to_owned()) };
+    // After a cut, what the shot before showed still counts.
+    let cut = || format!("<{}:{of}> {words}", graph::AFTER);
     Ok(match follows {
         Follows::GoesOn if !takes("pickup") => return Err(format!("its model can't go on from {of}.")),
         Follows::LastPicture if !takes("first_frame") => return Err(format!("its model can't begin on a picture of {of}.")),
         // `draft` writes both of them.
-        Follows::Meets => words.to_owned(),
+        Follows::Meets | Follows::NewPlace => cut(),
         Follows::GoesOn => slotted(words, of, &format!("<pickup:{of}>")),
         Follows::LastPicture => slotted(words, of, &format!("<first-frame:{of}:last>")),
-        _ if shown_in(words, is_box).iter().any(|name| name_key(name) == name_key(of) || shown_in(theirs, is_box).iter().any(|other| name_key(other) == name_key(name))) => words.to_owned(),
+        _ if shown_in(words, is_box).iter().any(|name| name_key(name) == name_key(of) || shown_in(theirs, is_box).iter().any(|other| name_key(other) == name_key(name))) => cut(),
         _ => return Err(format!("it names no box that {of} names too, so nothing keeps the place and the people the same. Name their boxes in both.")),
     })
 }
@@ -297,6 +299,9 @@ fn without(words: &str, slots: &[&str]) -> String {
     let named = graph::mentions(words).into_iter().filter_map(|inner| Some((inner, graph::mention(inner)?))).filter(|(_, read)| read.slot_key().is_some_and(|slot| slots.contains(&slot.as_str())));
     named.fold(words.trim().to_owned(), |words, (inner, read)| {
         let said = format!("<{inner}>");
+        if read.comes_after() {
+            return words.replace(&format!("{said} "), "").replace(&said, "");
+        }
         let before = words.strip_prefix(&said).map(str::trim_start).filter(|rest| rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '<' | '"' | '[')));
         match before {
             Some(rest) => rest.to_owned(),
@@ -316,6 +321,7 @@ fn with_slots(words: &str, was: &str) -> String {
     let slot = |inner: &str| match graph::mention(inner)?.slot_key()?.as_str() {
         "pickup" | "first_frame" => Some("start"),
         "last_frame" => Some("end"),
+        graph::AFTER => Some("after"),
         _ => None,
     };
     let says: Vec<&str> = graph::mentions(words).into_iter().filter_map(slot).collect();
@@ -607,7 +613,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let mut block = Map::new();
         let said = there.and_then(|held| held.get(&words.field)?.as_str()).filter(|said| !said.trim().is_empty());
         // Given again as they were first written, they lack only what this function has put into them since.
-        let plain = |words: &str| without(words, &["pickup", "first_frame", "last_frame"]);
+        let plain = |words: &str| without(words, &["pickup", "first_frame", "last_frame", graph::AFTER]);
         if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty() && said.is_none_or(|said| plain(said) != plain(prompt))) {
             // Other words, and still what it goes on from, begins on and ends on.
             block.insert(words.field.clone(), with_slots(prompt, said.unwrap_or_default()).into());

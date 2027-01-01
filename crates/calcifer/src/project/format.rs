@@ -1266,6 +1266,12 @@ impl Doc {
                             reads[i].push(Reading { asset: j, number: Some(number), said: mention });
                         }
                     }
+                    // It waits for that shot where both are made, and is given nothing of it.
+                    Some((j, None)) if graph::mention(&mention).is_some_and(|read| read.comes_after()) => {
+                        if j != i && !upstream[i].contains(&j) {
+                            upstream[i].push(j);
+                        }
+                    }
                     // Left by a cycle of text assets. What has no tool sends its words nowhere, so it reads nothing by them.
                     // A Character's unpinned raw photos track their source boxes as reads without creating upstream render edges.
                     Some((j, None)) if self.assets[j].text.is_some() => {}
@@ -1429,7 +1435,7 @@ impl Doc {
             PRIMARY_PROMPT_FIELDS.iter().find_map(|field| typed.get(*field)?.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned))
         };
         let (asset, own) = (&self.assets[i], words(&self.assets[i])?);
-        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none_or(|slot| slot != "pickup" && read.span.is_none())));
+        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none_or(|slot| slot != "pickup" && !read.comes_after() && read.span.is_none())));
         let shown: BTreeMap<String, Value> = shown.filter_map(|inner| self.mentioned(i, inner)).map(|(j, _)| {
             let other = &self.assets[j];
             (other.name.clone(), words(other).map_or_else(|| json!([other.description, other.text]), Value::from))

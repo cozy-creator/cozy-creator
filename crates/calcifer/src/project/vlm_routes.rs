@@ -216,6 +216,9 @@ pub(super) fn collect_context_from_prompts(
                 };
                 m
             };
+            if parsed.comes_after() {
+                continue;
+            }
             let role = if parsed.is_edit() {
                 "edit".to_owned()
             } else if let Some(slot) = parsed.slot_key() {
