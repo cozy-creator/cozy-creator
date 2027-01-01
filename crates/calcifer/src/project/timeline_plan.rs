@@ -905,7 +905,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let shot = |name: &str| nodes.contains_key(name) || written.get(name).is_some_and(|held| held.get("tool").is_some() && kind_of(held, lock, folder) == "video");
         let left: Vec<&str> = played.iter().map(String::as_str).filter(|name| shot(name) && !full(name)).collect();
         if !left.is_empty() {
-            notes.push(format!("Still without `expanded`: {}. Give each its full text, one call for each.", left.join(", ")));
+            notes.push(format!("Still without `expanded`: {}. Give each its full text with plan_timeline, as its `expanded` beside the `shot` and nothing else, one call for each.", left.join(", ")));
         }
     }
     // The full text is what its model gets: whom it doesn't name comes out as somebody else.

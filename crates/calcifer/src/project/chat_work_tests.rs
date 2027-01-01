@@ -2530,7 +2530,7 @@ fn a_shot_says_how_it_follows() {
             "Lost: a cut, nothing from the shots before", "Roof: a cut, nothing from the shots before",
         ]), "{read}");
         assert!(read["notes"].to_string().contains("Lost: it names no box that Quay names too") && read["notes"].to_string().contains("Walk is 14 s"), "{read}");
-        assert!(read["notes"].to_string().contains("Still without `expanded`: Walk, Face, Back, Lost, Roof. Give each"), "{read}");
+        assert!(read["notes"].to_string().contains("Still without `expanded`: Walk, Face, Back, Lost, Roof. Give each its full text with plan_timeline"), "{read}");
         assert_eq!(chat.field("Face", "prompt"), "<first-frame:Quay:last> Her face.");
         // What was written in full beside it is what a render sends, until the short words or those of a box in it change.
         let full = |chat: &Chat, name: &str| {
