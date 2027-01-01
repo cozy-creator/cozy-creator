@@ -81,16 +81,17 @@ impl<'g> Part<'g, '_> {
         let said = self.weighted(self.outer, b, "mhc_norm", flat, of)?;
         let said = b.scale(b.reshape(said, [rows, 2 * STREAMS + STREAMS * STREAMS])?, 1.0 / (all as f32).sqrt())?;
         // Each in its own strength and from its own start.
-        let line = |what: &str, from: usize, count: usize| {
+        let line = |what: &str, from: usize, shape: &[usize]| {
+            let count = shape.iter().product();
             let strength = b.weight_tensor(&format!("mhc_alpha_{what}_{}", self.name), &[1], DType::F32)?;
-            let start = b.weight_tensor(&format!("mhc_bias_{what}_{}", self.name), &[count], DType::F32)?;
+            let start = b.weight_tensor(&format!("mhc_bias_{what}_{}", self.name), shape, DType::F32)?;
             let start = b.expand(b.reshape(start, [1, count])?, &[rows, count])?;
             b.add(b.scale_by(b.slice(said, 1, from, count)?, strength)?, start)
         };
         Ok(Read {
-            x: b.gated_stream_sum(streams, line("pre", 0, STREAMS)?, 1.0)?,
-            gate: line("post", STREAMS, STREAMS)?,
-            mix: b.reshape(line("res", 2 * STREAMS, STREAMS * STREAMS)?, [rows, STREAMS, STREAMS])?,
+            x: b.gated_stream_sum(streams, line("pre", 0, &[STREAMS])?, 1.0)?,
+            gate: line("post", STREAMS, &[STREAMS])?,
+            mix: b.reshape(line("res", 2 * STREAMS, &[STREAMS, STREAMS])?, [rows, STREAMS, STREAMS])?,
         })
     }
 
