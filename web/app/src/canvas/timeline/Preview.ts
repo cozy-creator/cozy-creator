@@ -121,8 +121,7 @@ export class Preview {
     else this.audioOff.set(video, bindPlayerAudio(video))
     video.onseeked = () => this.seeked(video)
     video.onloadeddata = () => {
-      // A browser that has the sound's format and not the picture's plays on without one, and calls it no error.
-      if (video === this.video && !video.videoWidth && this.light.has(this.loaded ?? "")) this.cant()
+      this.blind(video)
       this.seeked(video)
     }
     video.onplaying = () => {
@@ -142,6 +141,11 @@ export class Preview {
     }
     holder.append(video)
     return video
+  }
+
+  /** A browser that has the sound's format and not the picture's plays on without one, and calls it no error. */
+  private blind(video: HTMLVideoElement) {
+    if (video === this.video && !video.videoWidth && this.light.has(this.loaded ?? "")) this.cant()
   }
 
   private cant() {
@@ -397,7 +401,11 @@ export class Preview {
       }
       this.playback = opened
     }
-    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) return true
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      // Open already, and played or moved again: what was said of it was taken back.
+      this.blind(video)
+      return true
+    }
     return new Promise((done) => {
       const settle = (ready: boolean) => {
         video.removeEventListener("loadedmetadata", yes)
