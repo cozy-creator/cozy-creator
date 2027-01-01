@@ -2487,7 +2487,7 @@ impl<'a> Binder<'a> {
         let asset_type = asset.asset_type.clone();
         // The frame of how the shot before ended says where everything stands. It isn't what the box itself is described as.
         let (description, asset_type) = match mention.part {
-            Some(super::kept::ENDED) => (String::new(), Some("world_state".to_owned())),
+            Some(super::kept::ENDED) => (String::new(), Some("environment".to_owned())),
             Some(super::kept::BEST) => (String::new(), Some("prop".to_owned())),
             _ => (asset.description.clone(), asset_type),
         };

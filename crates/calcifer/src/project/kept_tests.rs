@@ -171,7 +171,7 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
         // How it ended, and the thing at its best.
         let both = [&still, &best].map(|frame| json!(folder::hash(frame).unwrap()));
         assert_eq!(files(&sent), both, "{sent}");
-        assert!(sent["prompt"]["references"][0]["asset_type"] == "world_state" && sent["prompt"]["references"][1]["asset_type"] == "prop" && !sent["prompt"].to_string().contains("after:"), "{sent}");
+        assert!(sent["prompt"]["references"][0]["asset_type"] == "environment" && sent["prompt"]["references"][1]["asset_type"] == "prop" && !sent["prompt"].to_string().contains("after:"), "{sent}");
         // The notes are for who writes the shot out, and not for its model.
         let told = |film: &Film, name: &str| {
             let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
@@ -180,6 +180,15 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
         assert!(told(&film, "Pier").unwrap().starts_with("Quay: <Ines> stands at the left end") && !sent.to_string().contains("red scarf"), "{sent}");
         film.makes(5).await;
         film.is_over().await;
+        // One that begins on a picture of its own gets no frame, which would pull it back. Its writer has the notes all the same.
+        film.asks(Method::PATCH, "assets/Pier", json!({"fields": {"prompt": "<first-frame:Dawn> <after:Quay> She walks along a pier."}})).await;
+        {
+            let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
+            let (stand, pier) = (doc.stand(&lock), doc.find("Pier").unwrap());
+            assert_eq!(super::kept::with_frames(&doc, &lock, &stand, Some(pier), "<first-frame:Dawn> <after:Quay> She walks."), "<first-frame:Dawn> She walks.");
+        }
+        assert!(told(&film, "Pier").is_some());
+        film.asks(Method::PATCH, "assets/Pier", json!({"fields": {"prompt": "<after:Quay> She walks along a pier."}})).await;
         // Another shot after it: nobody looks again.
         renders(&film, "Boat").await;
         assert_eq!(files(&film.sent(6).await), both);

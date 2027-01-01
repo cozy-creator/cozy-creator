@@ -35,20 +35,22 @@ const MATTERS: &str = "The moment that best shows the thing that matters most fo
 const ASKS: &str = "You keep the continuity notes of a film. The next shot is made from your notes by somebody who hasn't seen this one. Write down what the pictures show, \
     not what the words ask for, and be concrete: numbers, colours, materials, positions. Leave out what can't be seen. \
     Place: what kind of place, what stands where in it. Light: time of day, weather, where the light comes from, colours. \
-    People: each by the name that the words give in angle brackets: where they are at the end and beside what, which way body and face point, each piece of clothing with its colour, \
+    People: each by the name that the words give in angle brackets: only where they stand as the shot ends, in the last picture: left, middle or right of it, in front or behind, and beside what; \
+    which way their body and face point there; each piece of clothing with its colour, \
     what they hold, what is different on them from the beginning, how they seem. Things: those that matter for the story, at most three, each with shape, material, colours and marks, \
     so that it could be drawn again, and where it is at the end. Ground, sea, walls and furniture belong to the place. Others: how many people without a name, where, what they do. \
     As it ends: who and what is where in the last picture, in two sentences.";
 
 /// `text` with each `<after:Quay>` spelled out as the frames kept of Quay's take, `<Quay.as_it_ended> <Quay.at_its_best>`. Where nothing is kept yet, as
-/// Quay isn't made or nobody has looked, it's gone.
+/// Quay isn't made or nobody has looked, it's gone; and where the shot begins on a picture of its own, which those frames would pull it away from.
 pub(crate) fn with_frames<'t>(doc: &Doc, lock: &Lock, stand: &[Standing], own: Option<usize>, text: &'t str) -> Cow<'t, str> {
     let after: Vec<&str> = graph::mentions(text).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.comes_after())).collect();
+    let begun = graph::mentions(text).into_iter().filter_map(graph::mention).any(|read| read.slot_key().as_deref() == Some("first_frame"));
     after.into_iter().fold(Cow::Borrowed(text), |text, inner| {
         let of = own.and_then(|i| doc.mentioned(i, inner)).and_then(|(j, number)| Some((&doc.assets[j].name, number, take(doc, lock, stand, j, number)?.1)));
         let frames = of.into_iter().flat_map(|(name, number, version)| {
             let number = number.map_or_else(String::new, |number| format!(".{number}"));
-            [ENDED, BEST].into_iter().filter(|called| version.picture(called).is_some()).map(move |called| format!("<{name}{number}.{called}> "))
+            [ENDED, BEST].into_iter().filter(|called| !begun && version.picture(called).is_some()).map(move |called| format!("<{name}{number}.{called}> "))
         }).collect::<String>();
         let said = format!("<{inner}>");
         Cow::Owned(text.replace(&format!("{said} "), &frames).replace(&said, frames.trim_end()))
