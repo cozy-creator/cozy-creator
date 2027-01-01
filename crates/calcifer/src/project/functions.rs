@@ -1602,7 +1602,8 @@ async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot, expanded: 
     let mut notes = [answer.warnings.as_slice(), &answer.notes, &answer.kept].iter().filter(|said| !said.is_empty()).map(|said| format!("\n{}", lines(said))).collect::<String>();
     notes += &unnamed;
     let as_it_was = !made && answer.nodes.first().is_none_or(|node| node.did == "unchanged");
-    if as_it_was && expanded.is_none() {
+    let has_it = |full: &str| Ok::<_, Error>(full_of(at.api, folder, &name)?.is_some_and(|(has, holds)| holds && has.trim() == full.trim()));
+    if as_it_was && expanded.as_ref().map_or(Ok(true), |(_, full)| has_it(full))? {
         return Ok(Doing::read(format!("{name} is like that already, so nothing changed.{notes}"), format!("Left {name} as it was")));
     }
     let (output, said) = match made {

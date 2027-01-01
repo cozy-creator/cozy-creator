@@ -2662,8 +2662,8 @@ fn a_full_prompt_is_kept_beside_a_short_one_that_stays() {
             assert_eq!(doc.enhanced_in_force(i, &stand).and_then(|held| held.prompt.clone()).as_deref(), Some(full));
             assert_eq!(chat.field("Pier", "prompt"), "A pier at dawn.");
         }
-        let did = chat.does("Again", &[write(json!({"prompt": "A pier at dawn."}))]).await;
-        assert!(did[0].output.contains("is like that already"), "{}", did[0].output);
+        let did = chat.does("Again", &[write(json!({"prompt": "A pier at dawn."})), write(json!({"prompt": "A pier at dawn.", "expanded": "The image is a tall photograph of a pier."}))]).await;
+        assert!(did.iter().all(|did| did.output.contains("is like that already")), "{did:?}");
         chat.api.down().await.unwrap();
     });
 }
