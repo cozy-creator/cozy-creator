@@ -2724,7 +2724,7 @@ fn a_shot_says_how_it_follows() {
         // Given in its model's own form where the short words belong, it's the full text all the same.
         let formed = chat.does("In full, in the wrong place", &[gate("summary:\nShe waits on the quay, <shot_1>.", json!({})), ("read_box", json!({"name": "Low"}))]).await;
         assert!(formed[0].output.contains("so it's kept as its full text"), "{formed:?}");
-        assert_eq!((chat.field("Low", "prompt"), full(&chat, "Low").as_deref()), (json!("<first-frame:shot_2> A quay in the sun."), Some("summary:\nShe waits on the quay, <shot_1>.")));
+        assert_eq!((chat.field("Low", "prompt"), full(&chat, "Low").as_deref()), (json!("<first-frame:shot_2> A quay in the sun. <shot_1>"), Some("summary:\nShe waits on the quay, <shot_1>.")));
         // A shot that's added to a film as long as asked for keeps its time, and what's too much is said.
         let as_long = serde_json::from_str::<Value>(&other[0].output).unwrap()["length_s"].clone();
         let added = chat.does("And the sea once more", &[("plan_timeline", json!({"name": "Fifty", "length_s": as_long, "shots": [made("Sea_again", "The sea, later.", json!({"seconds": 5}))]}))]).await;
