@@ -1561,8 +1561,7 @@ async fn execute_director_loop(
                     )),
                     director_loop::RENDER_SHOT_TOOL
                     | director_loop::WATCH_SHOT_TOOL
-                    | director_loop::ACCEPT_SHOT_TOOL
-                    | director_loop::EXTRACT_ANCHOR_TOOL => Ok(Did::failed(
+                    | director_loop::ACCEPT_SHOT_TOOL => Ok(Did::failed(
                         if loop_enabled {
                             format!(
                                 "Tool `{}` requires an explicitly approved director loop grant. Call `{}` first so the user can review it and click Start.",

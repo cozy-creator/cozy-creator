@@ -120,6 +120,7 @@ impl Clips {
         fn say(notes: &mut Vec<Note>, message: String) {
             notes.push(Note { level: NoteLevel::Info, message });
         }
+        if self.dir.as_os_str().is_empty() { return Err(invalid("Only a project's own films are cut, and this run is in none.".into())); }
         let key = key(source, range, fps).ok_or_else(|| {
             Error::new(
                 Kind::NotFound,
@@ -189,7 +190,7 @@ fn encode(ffmpeg: &crate::tools::Ffmpeg, source: &Path, range: Range, fps: f64, 
             format!("{}: {e}", dir.display()),
         )
     };
-    fs::create_dir_all(dir).map_err(failed)?;
+    let _place = crate::private_io::place(dir)?;
     sweep(dir);
     let suffix = clip.extension().map_or_else(String::new, |extension| format!(".{}", extension.to_string_lossy()));
     let part = tempfile::Builder::new()

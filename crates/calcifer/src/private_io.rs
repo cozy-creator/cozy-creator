@@ -43,11 +43,46 @@ pub(crate) const OWN: &str = ".vault-calcifer";
 /// Revalidate the live view before any cache hit; a locked project never falls back.
 pub(crate) fn cache(scope: Option<&Scope>, ordinary: PathBuf, name: &str) -> Result<PathBuf, Error> {
     let Some(scope) = scope else { return Ok(ordinary) };
-    crate::project::vault::require_path(&scope.storage.view_root)?;
-    let dir = scope.storage.view_root.join(OWN).join(name);
-    fs::create_dir_all(&dir).map_err(|_| error("cannot open private code staging"))?;
+    in_project(scope, name).map(|place| place.to_path_buf())
+}
+
+/// Where the clips, frames and plates are that were cut from the films of `scope`'s project: in the project itself, encrypted or not, so they
+/// are encrypted, moved and deleted with it. Nobody else has any.
+pub(crate) fn clips(scope: Option<&Scope>) -> Result<Place, Error> {
+    in_project(scope.ok_or_else(|| error("Only a project's own films are cut, and this is in none."))?, "clips")
+}
+
+fn in_project(scope: &Scope, name: &str) -> Result<Place, Error> {
+    let root = &scope.storage.view_root;
+    crate::project::vault::require_path(root)?;
+    let dir = root.join(OWN).join(name);
+    let dir = place(&dir)?;
     platform::durable::set_mode(&dir, 0o700).map_err(|_| error("cannot protect private code staging"))?;
     Ok(dir)
+}
+
+/// A folder that is in no project, or where its project is now: as long as this is held, the project's storage doesn't change.
+#[must_use]
+pub(crate) struct Place { dir: PathBuf, _read: Option<crate::project::vault::Read> }
+
+impl std::ops::Deref for Place {
+    type Target = Path;
+    fn deref(&self) -> &Path { &self.dir }
+}
+impl AsRef<Path> for Place {
+    fn as_ref(&self) -> &Path { &self.dir }
+}
+
+/// `dir`, made if it isn't there. Whoever writes a project's files asks here as it writes them, and holds the answer until they're written:
+/// the folder it knew may be from before the project was encrypted, and then nothing is written there any more.
+pub(crate) fn place(dir: &Path) -> Result<Place, Error> {
+    use crate::project::vault;
+    // The nearest project, one whose storage is changing too: one may lie in another's folder.
+    let project = || dir.ancestors().find(|at| vault::keeps_index(at));
+    let read = project().map(|at| vault::read_for_writer(&vault::logical(at))).transpose()?.flatten();
+    if project().is_some_and(vault::encrypted) { return Err(moved_away("This project's storage has changed. Try again.")); }
+    fs::create_dir_all(dir).map_err(|why| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't make {}: {why}.", dir.display())))?;
+    Ok(Place { dir: dir.to_owned(), _read: read })
 }
 
 /// Calcifer's log says `what` happened to a project, never which one. `detail`, which may name something of it, goes to its own log.
@@ -394,18 +429,6 @@ pub(crate) fn of_output(out_dir: &Path) -> Result<Option<Scope>, Error> {
     };
     SCOPES.lock().unwrap().insert(logical, scope.clone());
     Ok(Some(scope))
-}
-
-/// Ordinary staging is unchanged. Private input copies/parts never reach the global CAS.
-pub(crate) fn input_root(out_dir: &Path, ordinary: &Path) -> Result<PathBuf, Error> {
-    let Some(scope) = of_output(out_dir)? else {
-        return Ok(ordinary.to_owned());
-    };
-    let path = scope.storage.view_root.join(crate::runs::files::STAGED);
-    fs::create_dir_all(&path).map_err(|_| error("cannot open private input staging"))?;
-    platform::durable::set_mode(&path, 0o700)
-        .map_err(|_| error("cannot protect private input staging"))?;
-    Ok(path)
 }
 
 /// Root calls this before unmount, without holding the vault-session mutex; the server

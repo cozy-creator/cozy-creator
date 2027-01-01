@@ -1,5 +1,5 @@
 //! What a person writes while their chat still answers (cl-1743): messages in line, each asked by itself once the answer before it is
-//! done, or waits for a yes (cl-1946, `chat_work::asking_yes`). They're in the walk's record (`Owed::messages`), so no page need be open,
+//! done, or rests while takes of its own are on their way (cl-1947). They're in the walk's record (`Owed::messages`), so no page need be open,
 //! and a restart goes on with them. Only a message's words are kept: what they mention is read as it's asked, as of one sent then. The write
 //! that asks it takes it out of the line, so it's asked once, and never lost between the two.
 //!
@@ -71,7 +71,7 @@ pub(crate) struct Message {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Goes {
-    /// Once the turn before it is answered, and all that answer called for is done or waits for a yes.
+    /// Once the turn before it is answered, and all that answer called for is done.
     #[default]
     Next,
     /// Once its person says so.
@@ -155,7 +155,7 @@ enum Before {
 
 /// The turn a chat `name` has come to from turn `from`, whoever asked those after it. `named`: its person named `from`, so only what an
 /// answer called for goes on from there, by itself or by what a person said it returned, and nothing past the last answer.
-fn come_to(lock: &Lock, name: &str, from: &str, named: bool) -> String {
+pub(super) fn come_to(lock: &Lock, name: &str, from: &str, named: bool) -> String {
     let (mut at, mut seen) = (from.to_owned(), BTreeSet::new());
     while seen.insert(at.clone()) {
         let after = |asks: bool, after: Option<&String>| after == Some(&at) && !(named && asks);
@@ -180,7 +180,7 @@ pub(super) fn going(lock: &Lock, id: &str) -> bool {
 /// None: it opens a conversation.
 fn before(lock: &Lock, name: &str, message: &Message) -> Option<Before> {
     let at = come_to(lock, name, message.after.as_deref()?, message.goes == Goes::Now);
-    if going(lock, &at) && !chat_work::asking_yes(lock, &at) {
+    if going(lock, &at) && !chat_work::rests_at(lock, &at) {
         return Some(Before::Going);
     }
     let Some(version) = lock.asset(name).and_then(|held| held.by_id(&at)) else { return Some(Before::Over(None)) };

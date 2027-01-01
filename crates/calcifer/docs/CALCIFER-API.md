@@ -224,8 +224,8 @@ a spec.
   - An omitted integer `seed` derives from the key, so a retried key rebuilds the same request. The same key
     again answers the recorded run without binding anything; another request under it is `409`.
   - A value over a limit is no refusal: Runtime clamps a number and cuts text or a list, each in the run's
-    `adjustments`, and a list of files is cut here, before they go, with a warning.
-  - `notes` are what binding said, in order (`info`: a clip cut; `warning`: fields dropped, a list of files cut,
+    `adjustments`. A list of files is: `too_many_files`, or `request_payload_invalid`, says how many it takes, before a file goes.
+  - `notes` are what binding said, in order (`info`: a clip cut; `warning`: fields dropped,
     a machine with no GPU). `preparing`: the run is local package preparation; follow it, then send the same request under the same key.
   - A prompt that is rewritten (`rewriter`, else Settings) is rewritten after the answer, which says so in `notes`: the run is recorded with the words as asked and stays queued, `waiting` says so once its machine takes runs, and it's sent when they are rewritten (cl-1578). Its log says by whom, or warns why it goes as asked.
   - A package of one public function runs it when the request gives it something to run with. Refusals name

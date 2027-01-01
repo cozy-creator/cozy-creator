@@ -372,8 +372,6 @@ export function humanizeDirectorCall(call: { readonly name: string; readonly did
       return "Watched rendered shot"
     case "accept_shot":
       return "Accepted shot take"
-    case "extract_subject_anchor":
-      return "Extracted subject reference"
     default:
       return call.name
         .replace(/[_-]+/g, " ")
