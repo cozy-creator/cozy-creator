@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          R=$(cat walk/run-id); for w in new old; do gh run download $R -n programs-$w -D walk/$w; gh run download $R -n kernels-$w -D walk/k; cp $(find walk/k -name '*.so') walk/$w/; mv walk/k walk/k-$w; done; find walk/new walk/old -type f | xargs ls -la
+          R=53064130648; gh run download 53064820898 -n programs-new -D walk/new; gh run download $R -n programs-old -D walk/old; for w in new old; do gh run download $R -n kernels-$w -D walk/k; cp $(find walk/k -name '*.so') walk/$w/; mv walk/k walk/k-$w; done; find walk/new walk/old -type f | xargs ls -la
           sudo mkdir -p /usr/local/lib/cozy/strassen /home/guest; sudo chown -R $USER /home/guest; sudo touch /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so /usr/local/lib/cozy/strassen/libother.so
           sudo bash walk/there.sh 1500; ls -la /home/guest/out; tail -5 walk/venv.log; for f in /home/guest/out/*.err; do echo "== $f"; tail -3 $f | cut -c1-300; done; ls -la walk/t
-          sed 's/if std::env::var_os("CARD")//' /dev/null; cd walk; ./new/toy t | tail -6
+          cd walk; ./new/toy t | tail -6
