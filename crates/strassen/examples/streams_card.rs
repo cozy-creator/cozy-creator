@@ -57,11 +57,11 @@ fn values(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).collect()
 }
 
-fn run(engine: &Arc<Engine>, store: &CheckpointWeightStore, g: &OpGraph, x: &BTreeMap<ValId, Vec<u8>>, times: usize) -> (Vec<Vec<Vec<u8>>>, Vec<f64>, u64) {
+fn run(engine: &Arc<Engine>, store: &Arc<CheckpointWeightStore>, g: &OpGraph, x: &BTreeMap<ValId, Vec<u8>>, times: usize) -> (Vec<Vec<Vec<u8>>>, Vec<f64>, u64) {
     let budget = HardwareBudget { usable_vram_bytes: 28 << 30, vram_cap_bytes: Some(28 << 30), steps: 8 };
     let config = LiveBackendConfig { enable_cuda_graphs: engine.is_cuda(), ..LiveBackendConfig::default() };
     let mut be = LiveExecBackend::with_config(Arc::clone(engine), config);
-    be.bind_weight_source(Arc::new(store.clone()));
+    be.bind_weight_source(Arc::clone(store));
     let plan = compile_plan_for(g, &be, &budget).unwrap().primary().unwrap().clone();
     println!("KERNEL {:?}", plan.arena.kernel_choices.iter().map(|k| k.kernel_id).collect::<Vec<_>>());
     let (mut outs, mut took) = (Vec::new(), Vec::new());
@@ -81,7 +81,7 @@ fn main() {
     // CARD_DRY=1: a walk through the program without a card.
     let dry = std::env::var_os("CARD_DRY").is_some();
     let card = if dry { Engine::cpu(SmArch::Sm120) } else { Engine::cuda(EngineConfig::default()).expect("a card with its kernels") };
-    let store = CheckpointWeightStore::new();
+    let store = Arc::new(CheckpointWeightStore::new());
     if std::env::args().nth(1).as_deref() == Some("parity") {
         let mut good = true;
         for rows in if dry { vec![3] } else { vec![1, 77, 1500] } {
@@ -102,7 +102,7 @@ fn main() {
         std::process::exit(i32::from(!good));
     }
     let rows = if dry { 3 } else { 60_000 };
-    let mut time = |writes: usize| {
+    let time = |writes: usize| {
         let g = graph(&store, rows, writes);
         let (_, mut took, _) = run(&card, &store, &g, &feed(&g, rows), if dry { 2 } else { 6 });
         took.remove(0);
