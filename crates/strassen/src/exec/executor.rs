@@ -1877,12 +1877,13 @@ fn read_elem_f32(buf: &[u8], base: usize, idx: usize, dtype: DType) -> Result<f3
     }
 }
 
-/// CPU reference of [`OpKind::GatedStreamSum`]: `at` is the arena offset of x, gate and output.
+/// CPU reference of [`OpKind::GatedStreamSum`]: `at` is the arena offset of x, gate and output, `dtypes` x's and the gate's.
 pub(super) fn gated_stream_sum_ref(
     arena: &mut [u8],
     [x, gate, out]: [usize; 3],
     shape: &[usize],
-    dtype: DType,
+    [dtype, gate_dtype]: [DType; 2],
+    gate_a_stream: bool,
     scale: f32,
 ) -> Result<(), ExecError> {
     let (streams, dim) = (shape[1], shape[2]);
@@ -1891,8 +1892,8 @@ pub(super) fn gated_stream_sum_ref(
             let mut sum = 0.0_f32;
             for s in 0..streams {
                 let i = (t * streams + s) * dim + c;
-                sum += read_elem_f32(arena, x, i, dtype)?
-                    * crate::exec::delta_net::sigmoid_f32(read_elem_f32(arena, gate, i, dtype)?);
+                let g = if gate_a_stream { t * streams + s } else { i };
+                sum += read_elem_f32(arena, x, i, dtype)? * crate::exec::delta_net::sigmoid_f32(read_elem_f32(arena, gate, g, gate_dtype)?);
             }
             write_elem_f32(arena, out, t * dim + c, dtype, scale * sum)?;
         }
@@ -1900,33 +1901,55 @@ pub(super) fn gated_stream_sum_ref(
     Ok(())
 }
 
-/// CPU reference of [`OpKind::GatedStreamAdd`]: `at` is the arena offset of x, y, gate and output.
+/// CPU reference of [`OpKind::GatedStreamAdd`]: `at` is the arena offset of x, y, gate and output, `dtypes` x's and the gate's, `mix` the
+/// offset of the mixing matrices' logits and the iterations.
 pub(super) fn gated_stream_add_ref(
     arena: &mut [u8],
     [x, y, gate, out]: [usize; 4],
     shape: &[usize],
-    dtype: DType,
+    [dtype, gate_dtype]: [DType; 2],
     scale: f32,
+    mix: Option<(usize, u32)>,
 ) -> Result<(), ExecError> {
     let (streams, dim) = (shape[1], shape[2]);
     for t in 0..shape[0] {
-        for s in 0..streams {
-            let g = scale
-                * crate::exec::delta_net::sigmoid_f32(read_elem_f32(
-                    arena,
-                    gate,
-                    t * streams + s,
-                    dtype,
-                )?);
-            for c in 0..dim {
-                let i = (t * streams + s) * dim + c;
-                let v = read_elem_f32(arena, y, t * dim + c, dtype)? * g
-                    + read_elem_f32(arena, x, i, dtype)?;
-                write_elem_f32(arena, out, i, dtype, v)?;
+        let matrix = match mix {
+            Some((at, iterations)) => {
+                let logits = (0..streams * streams).map(|i| read_elem_f32(arena, at, t * streams * streams + i, DType::F32)).collect::<Result<Vec<_>, _>>()?;
+                Some(doubly_stochastic(&logits, streams, iterations))
+            }
+            None => None,
+        };
+        let gates = (0..streams)
+            .map(|s| Ok(scale * crate::exec::delta_net::sigmoid_f32(read_elem_f32(arena, gate, t * streams + s, gate_dtype)?)))
+            .collect::<Result<Vec<_>, ExecError>>()?;
+        for c in 0..dim {
+            let own = (0..streams).map(|s| read_elem_f32(arena, x, (t * streams + s) * dim + c, dtype)).collect::<Result<Vec<_>, _>>()?;
+            let add = read_elem_f32(arena, y, t * dim + c, dtype)?;
+            for s in 0..streams {
+                let kept = matrix.as_ref().map_or(own[s], |m| m[s * streams..][..streams].iter().zip(&own).map(|(m, x)| m * x).sum());
+                write_elem_f32(arena, out, (t * streams + s) * dim + c, dtype, add * gates[s] + kept)?;
             }
         }
     }
     Ok(())
+}
+
+/// Sinkhorn-Knopp from `exp(logits)`, an `n` by `n` matrix: its columns are brought to sum 1, then its rows, so many times.
+fn doubly_stochastic(logits: &[f32], n: usize, iterations: u32) -> Vec<f32> {
+    let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut m: Vec<f32> = logits.iter().map(|v| (v - top).exp()).collect();
+    for _ in 0..iterations {
+        for c in 0..n {
+            let sum = (0..n).map(|r| m[r * n + c]).sum::<f32>() + 1e-12;
+            (0..n).for_each(|r| m[r * n + c] /= sum);
+        }
+        for row in m.chunks_exact_mut(n) {
+            let sum = row.iter().sum::<f32>() + 1e-12;
+            row.iter_mut().for_each(|v| *v /= sum);
+        }
+    }
+    m
 }
 
 fn write_elem_f32(
@@ -2457,7 +2480,7 @@ impl ExecBackend for CpuRefBackend {
                 }
                 Ok(())
             }
-            OpKind::SwiGluPacked { gate_first } => {
+            OpKind::SwiGluPacked { gate_first, clamped } => {
                 let in_desc = input_descs[0];
                 let in_off = input_slices[0].1.offset as usize;
                 let out_desc = output_descs[0];
@@ -2475,8 +2498,8 @@ impl ExecBackend for CpuRefBackend {
                         let a = read_elem_f32(&self.arena, in_off, in_row + c, in_desc.dtype)?;
                         let b = read_elem_f32(&self.arena, in_off, in_row + dim + c, in_desc.dtype)?;
                         let (g, u) = if *gate_first { (a, b) } else { (b, a) };
-                        let silu_g = g / (1.0_f32 + (-g).exp());
-                        write_elem_f32(&mut self.arena, out_off, out_row + c, out_desc.dtype, silu_g * u)?;
+                        let act = if *clamped { crate::exec::graph::FfnAct::SwiGlu7 } else { crate::exec::graph::FfnAct::SwiGlu };
+                        write_elem_f32(&mut self.arena, out_off, out_row + c, out_desc.dtype, crate::exec::moe_ref::activation(act, g, u))?;
                     }
                 }
                 Ok(())
@@ -2747,21 +2770,15 @@ impl ExecBackend for CpuRefBackend {
                 Ok(())
             }
             OpKind::GatedStreamSum { scale } => {
-                let desc = input_descs[0];
-                let at = [&input_slices[0], &input_slices[1], &output_slices[0]]
-                    .map(|s| s.1.offset as usize);
-                gated_stream_sum_ref(&mut self.arena, at, &desc.shape, desc.dtype, scale.to_f32())
+                let (desc, gate) = (input_descs[0], input_descs[1]);
+                let at = [&input_slices[0], &input_slices[1], &output_slices[0]].map(|s| s.1.offset as usize);
+                gated_stream_sum_ref(&mut self.arena, at, &desc.shape, [desc.dtype, gate.dtype], gate.shape.len() == 2, scale.to_f32())
             }
-            OpKind::GatedStreamAdd { scale } => {
-                let desc = input_descs[0];
-                let at = [
-                    &input_slices[0],
-                    &input_slices[1],
-                    &input_slices[2],
-                    &output_slices[0],
-                ]
-                .map(|s| s.1.offset as usize);
-                gated_stream_add_ref(&mut self.arena, at, &desc.shape, desc.dtype, scale.to_f32())
+            OpKind::GatedStreamAdd { scale, mix_iterations } => {
+                let (desc, gate) = (input_descs[0], input_descs[2]);
+                let at = [&input_slices[0], &input_slices[1], &input_slices[2], &output_slices[0]].map(|s| s.1.offset as usize);
+                let mix = mix_iterations.map(|n| (input_slices[3].1.offset as usize, n));
+                gated_stream_add_ref(&mut self.arena, at, &desc.shape, [desc.dtype, gate.dtype], scale.to_f32(), mix)
             }
             OpKind::PleGateValue => {
                 let k_desc = input_descs[0];

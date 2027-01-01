@@ -1940,9 +1940,11 @@ pub enum OpKind {
     /// Explicit fused composite: `silu(gate) * up` (SwiGLU / gated MLP activation).
     SiluMul,
     /// Fused packed SwiGLU on `[..., 2 * D] -> [..., D]` without materializing split copies:
-    /// `gate_first = true` computes `silu(x[..D]) * x[D..]`; `false` computes `silu(x[D..]) * x[..D]`.
+    /// `gate_first = true` computes `silu(x[..D]) * x[D..]`; `false` computes `silu(x[D..]) * x[..D]`. `clamped` is [`FfnAct::SwiGlu7`].
     SwiGluPacked {
         gate_first: bool,
+        #[serde(default)]
+        clamped: bool,
     },
     /// Fused packed SwiGLU + linear (`[..., 2 * K] -> [..., N]`) directly feeding
     /// `CozyInt8Prologue::ACT_SWIGLU` -> `rotate_quantize_prologue` + `gemm_int8_mma` /
@@ -2274,14 +2276,18 @@ pub enum OpKind {
     /// `out[t,h,c] = value[t,c] * gate` (`inputs = [key, query, value]`, `outputs = [out]`).
     PleGateValue,
     /// `out[t] = scale * sum_s(x[t, s] * sigmoid(gate[t, s]))` over `inputs = [x, gate]`, both
-    /// `[T, S, D]`; summed in F32 and rounded once.
+    /// `[T, S, D]`, or `gate: [T, S]` in F32; summed in F32 and rounded once.
     GatedStreamSum {
         scale: CanonicalF32,
     },
     /// `out[t, s] = x[t, s] + scale * sigmoid(gate[t, s]) * y[t]` over `inputs = [x: [T, S, D],
     /// y: [T, D], gate: [T, S]]`; added in F32 and rounded once.
+    /// With `mix_iterations`, `x[t, s]` is `sum_j(M[t, s, j] * x[t, j])`, where `M` comes from a fourth input `[T, S, S]`, its logits,
+    /// by so many Sinkhorn iterations; gate and logits are F32 then.
     GatedStreamAdd {
         scale: CanonicalF32,
+        #[serde(default)]
+        mix_iterations: Option<u32>,
     },
     /// Qwen4Exp QSA sparse lightning-indexer cache update + compact `[seq_q, top_k_blocks + 2]`
     /// `I32` block-index builder (sorted ascending pool IDs + `[n_valid, query_pos]`).
@@ -2714,6 +2720,7 @@ impl OpKind {
             Self::GroupNorm { .. }
             | Self::GateResidual { .. }
             | Self::WriteSlice { .. }
+            | Self::GatedStreamAdd { mix_iterations: Some(_), .. }
             | Self::Elementwise(ElementwiseOp::Silu | ElementwiseOp::Add | ElementwiseOp::Mul) => &[0],
             _ => &[],
         }
@@ -3251,8 +3258,8 @@ impl CanonicalHasher {
                 });
             }
             OpKind::SiluMul => {}
-            OpKind::SwiGluPacked { gate_first } => {
-                self.write_u8(u8::from(*gate_first));
+            OpKind::SwiGluPacked { gate_first, clamped } => {
+                self.write_u8(u8::from(*gate_first) | u8::from(*clamped) << 1);
             }
             OpKind::SwiGluLinear {
                 in_features,
@@ -3773,8 +3780,10 @@ impl CanonicalHasher {
                 self.write_weight_ref(dt_bias);
             }
             OpKind::PleGateValue => {}
-            OpKind::GatedStreamSum { scale } | OpKind::GatedStreamAdd { scale } => {
+            OpKind::GatedStreamSum { scale } => self.write_u32(scale.to_bits()),
+            OpKind::GatedStreamAdd { scale, mix_iterations } => {
                 self.write_u32(scale.to_bits());
+                self.write_u32(mix_iterations.unwrap_or(0));
             }
             OpKind::QsaIndexBlocks {
                 n_idx_heads,

@@ -34,7 +34,8 @@ __global__ void swiglu_kernel(
     int inner_dim,
     int64_t in_row_stride,
     int64_t out_row_stride,
-    int gate_first) {
+    int gate_first,
+    int clamped) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t total = rows * inner_dim;
     if (idx >= total) {
@@ -60,6 +61,13 @@ __global__ void swiglu_kernel(
             u = bf16_to_f32(gate_up[row_base + col]);
             g = bf16_to_f32(gate_up[row_base + inner_dim + col]);
         }
+    }
+    if (clamped != 0) {
+        // MAGI-2's `swiglu7`: min(g, 7) * sigmoid(1.702 * min(g, 7)) * (clamp(u, -7, 7) + 1).
+        g = fminf(g, 7.0f);
+        u = fminf(fmaxf(u, -7.0f), 7.0f) + 1.0f;
+        out[row * out_row_stride + col] = f32_to_bf16(g * exact_sigmoid_f32(1.702f * g) * u);
+        return;
     }
     // Round silu(g) through bf16 before multiplying by u to match eager PyTorch / rotate.cu.
     const float silu_g = bf16_to_f32(f32_to_bf16(__fdiv_rn(g, 1.0f + expf(-g))));
@@ -303,6 +311,7 @@ STRASSEN_EXPORT int swiglu_bf16(
     int64_t in_row_stride,
     int64_t out_row_stride,
     int gate_first,
+    int clamped,
     cudaStream_t stream) {
     if (rows <= 0 || inner_dim <= 0) {
         return static_cast<int>(cudaSuccess);
@@ -321,7 +330,8 @@ STRASSEN_EXPORT int swiglu_bf16(
         inner_dim,
         eff_in,
         eff_out,
-        gate_first);
+        gate_first,
+        clamped);
     return static_cast<int>(cudaGetLastError());
 }
 
