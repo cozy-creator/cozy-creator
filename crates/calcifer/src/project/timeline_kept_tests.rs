@@ -346,9 +346,9 @@ fn a_shots_film_keeps_what_was_sent() {
         let on_its_way: Vec<_> = film.project.folder.walk_now().unwrap().pending.values().filter_map(|sent| sent.version.request.clone()).collect();
         assert_eq!(json!(on_its_way), json!([first]));
         film.makes(1).await;
+        let second = film.sent(2).await;
         film.makes(2).await;
         film.lands(1).await;
-        let second = film.sent(2).await;
         assert!(first["prompt"].to_string().contains("A ferry leaves the quay.") && second["prompt"].to_string().contains("sha256:"), "{first} {second}");
         for (shot, sent) in [("s1", first), ("s2", second)] {
             let id = &film.films(shot)[0];
