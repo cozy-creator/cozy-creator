@@ -728,7 +728,7 @@ mod tests {
             assert_eq!(cropped.width, 20);
             assert_eq!(cropped.height, 16);
 
-                        let (decoded, out_w, out_h) = decode_webp_lossless_rgba(&cropped.bytes).unwrap();
+            let (decoded, out_w, out_h) = decode_webp_lossless_rgba(&cropped.bytes).unwrap();
             assert_eq!((out_w, out_h), (20, 16));
             let expected = crop_rgba(&src_rgba, src_w, src_h, 10, 8, 20, 16);
             assert_eq!(
@@ -835,7 +835,7 @@ mod tests {
         )
         .expect("EXIF-rotated JPEG crop should succeed");
         assert_eq!((cropped.width, cropped.height), (4, 16));
-                let (rgba, w, h) = decode_webp_lossless_rgba(&cropped.bytes).unwrap();
+        let (rgba, w, h) = decode_webp_lossless_rgba(&cropped.bytes).unwrap();
         assert_eq!((w, h), (4, 16));
         let center = (8 * 4 + 2) * 4;
         assert!(

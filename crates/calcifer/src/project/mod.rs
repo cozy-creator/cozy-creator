@@ -11099,11 +11099,13 @@ impl Walk {
         let early = at.map(|at| (at - 1.0 / 48.0).max(0.0));
         let access = vault::admit_work(&self.project).await?;
         // The abandoned result must drop its temporary frame before releasing the view.
-        let (grabbed, _access) = tokio::task::spawn_blocking(move || {
+        let (grabbed, access) = tokio::task::spawn_blocking(move || {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let access = access.here();
             (tools::frame(&ffmpeg, &path, early, &dir), access)
         }).await.map_err(|e| unfinished(&e, "frame"))?;
+        // This task's from here on: what it asks of the project is granted beside it.
+        let _access = access.here();
         let (frame, past) = grabbed?;
         if let (true, Some(at)) = (past, at) {
             self.say(Told::Warning { message: format!("{name}: the video ends before {at:.2}s, so Cozy used its last frame instead."), name: None });

@@ -3869,6 +3869,7 @@ impl Folder {
     /// Words a tool answered, kept as `keep` keeps a file it saved: a box of words' version (xs-204).
     pub(crate) fn keep_words(&self, words: &str) -> Result<String, Error> {
         use std::io::Write as _;
+        let _place = self.files()?;
         let mut part = tempfile::Builder::new().suffix(".txt").tempfile_in(&self.dir).map_err(|e| io_at(&self.dir, e))?;
         part.write_all(words.as_bytes()).map_err(|e| io_at(part.path(), e))?;
         self.keep(part.path())
@@ -4110,21 +4111,13 @@ impl Folder {
             // What came goes with its file under way (`NamedTempFile`).
             () = stopped => return Err(None),
         };
-        let folder = Self {
-            dir: self.dir.clone(),
-            tools: self.tools.clone(),
-            shared: self.shared.clone(),
-            unsaved: Mutex::default(),
-        };
-        tokio::task::spawn_blocking(move || {
+        crate::store::blocking(|| {
             let sha256 = match fetched.rehash {
                 false => fetched.sha256,
                 true => hash(fetched.temp.path()).map_err(|e| e.into_message())?,
             };
-            folder.take_staged(fetched.temp, sha256)
+            self.take_staged(fetched.temp, sha256)
         })
-        .await
-        .map_err(|e| e.to_string())?
         .map_err(Some)
     }
 

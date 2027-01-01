@@ -431,18 +431,6 @@ pub(crate) fn of_output(out_dir: &Path) -> Result<Option<Scope>, Error> {
     Ok(Some(scope))
 }
 
-/// Ordinary staging is unchanged. Private input copies/parts never reach the global CAS.
-pub(crate) fn input_root(out_dir: &Path, ordinary: &Path) -> Result<PathBuf, Error> {
-    let Some(scope) = of_output(out_dir)? else {
-        return Ok(ordinary.to_owned());
-    };
-    let path = scope.storage.view_root.join(crate::runs::files::STAGED);
-    drop(place(&path)?);
-    platform::durable::set_mode(&path, 0o700)
-        .map_err(|_| error("cannot protect private input staging"))?;
-    Ok(path)
-}
-
 /// Root calls this before unmount, without holding the vault-session mutex; the server
 /// finishes any custody it still owes this project, refuses live work and reaps only this
 /// namespace's idle executors before releasing private store handles. A project with worker
