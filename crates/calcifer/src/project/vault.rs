@@ -2271,6 +2271,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, times:
     // copy brought move out also where it can't open beside its original.
     if held(root).is_none() { retire_orphaned_views(root)?; }
     let _mounting = Mounting::of(root);
+    super::thumbs::clear_outside(root);
     refuse_beside_original(api, root, &keybag.info().project_id)?;
     let runtime = project_runtime(api, root)?;
     let view = view_path(&runtime)?;

@@ -17,6 +17,7 @@
 //! 12. A run that needs no GPU (`echo.wat`): locked right after it, nothing it said is on disk, and it reads the same once unlocked.
 //! 13. Locked with a run still going: the lock ends the run, and the project runs again.
 //! 14. The power goes in the middle of its last save: the project opens with every save before it, and says what happened (Linux).
+//! 15. A project full of pictures is encrypted while their thumbnails are drawn: all of them end up in its store, and only there.
 use serde_json::{Value, json};
 
 use crate::harness::{
@@ -175,7 +176,57 @@ fn as_a_power_loss_leaves_it(scratch: &ScratchProject, view: &std::path::Path, c
     Ok(())
 }
 
+/// What lies in `root` outside its encrypted store that starts as a picture or a video does.
+fn pictures_outside(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>, JourneyError> {
+    let (mut found, mut folders) = (vec![], vec![root.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let (entry, mut head) = (entry?, vec![]);
+            if entry.path() == root.join("project.vault.data") { continue; }
+            if entry.file_type()?.is_dir() { folders.push(entry.path()); continue; }
+            std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(entry.path())?, 12), &mut head)?;
+            let is = |at: usize, sign: &[u8]| head.get(at..).is_some_and(|rest| rest.starts_with(sign));
+            if is(0, b"\x89PNG") || is(0, b"\xff\xd8\xff") || is(8, b"WEBP") || is(4, b"ftyp") { found.push(entry.path()); }
+        }
+    }
+    Ok(found)
+}
+
+/// A project full of pictures is encrypted while Cozy still draws their thumbnails: it goes through, they're drawn inside its store, and none
+/// lies outside. A thumbnail that lies there goes as the project is opened, and nothing else does.
+fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
+    const PICTURES: usize = 120;
+    let mut scratch = ScratchProject::allocate("j1_pictures", runner.env().clone(), config.keep_on_failure)?;
+    let (at, pass) = (scratch.path.to_string_lossy().into_owned(), scratch.write_support_file("pass.txt", &random_hex(16))?.to_string_lossy().into_owned());
+    runner.run_json("new, unencrypted", &["new", &at, "--unencrypted", "--no-open", "--json"], &scratch.support_dir)?;
+    let drawn = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=4000x3000", "-frames:v", &PICTURES.to_string()]).arg(scratch.support_dir.join("p%03d.png")).status()?;
+    if !drawn.success() { return Err(JourneyError::Assertion("ffmpeg made no pictures".into())); }
+    let boxes: String = (1..=PICTURES).map(|n| format!("p{n}:\n  kind: image\n  takes:\n    - file: {}\n", scratch.support_dir.join(format!("p{n:03}.png")).display())).collect();
+    runner.run_ok_stdin("bring in many pictures", &["apply", "-f", "-", "--json"], &scratch.path, &boxes)?;
+    let outside = pictures_outside(&scratch.path)?.iter().filter(|path| path.starts_with(scratch.path.join(".thumbs"))).count();
+    if outside >= PICTURES { return Err(JourneyError::Assertion("all thumbnails were there before the project was encrypted: this proves nothing".into())); }
+    let changed = runner.run_json("encrypt it", &["vault", "encrypt", "--passphrase-file", &pass, "--json"], &scratch.path)?;
+    let status = runner.run_json("where it's open", &["vault", "status", "--json"], &scratch.path)?;
+    let view = std::path::PathBuf::from(status["view"].as_str().ok_or_else(|| JourneyError::Assertion(format!("no view: {status}, {changed}")))?);
+    super::j8_rental_disk::until("all thumbnails, in the store", || {
+        // Asked for as a page does: what a change of storage broke off is drawn then.
+        Ok(std::fs::read_dir(view.join(".thumbs")).into_iter().flatten().flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).count() >= PICTURES)
+    })?;
+    let found = pictures_outside(&scratch.path)?;
+    if !found.is_empty() { return Err(JourneyError::Assertion(format!("{} pictures lie outside the project's store: {:?}", found.len(), &found[..found.len().min(3)]))); }
+
+    runner.run_json("lock it", &["lock", "--json"], &scratch.path)?;
+    let (store, thumb) = (scratch.path.join(".thumbs"), format!("{}-512-0.webp", random_hex(32)));
+    std::fs::create_dir(&store)?;
+    for name in [&thumb, "mine.png"] { std::fs::copy(scratch.support_dir.join("p001.png"), store.join(name))?; }
+    runner.run_json("open it again", &["vault", "unlock", "--passphrase-file", &pass, "--json"], &scratch.path)?;
+    if store.join(&thumb).exists() || !store.join("mine.png").exists() { return Err(JourneyError::Assertion("only the thumbnail should have gone as the project was opened".into())); }
+    scratch.mark_succeeded();
+    Ok(())
+}
+
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
+    encrypted_among_thumbnails(config, runner)?;
     let mut scratch = ScratchProject::allocate("j1_vault", runner.env().clone(), config.keep_on_failure)?;
     let proj_str = scratch.path.to_string_lossy().into_owned();
     let pass1_text = format!("cozy-j1-pass1-{}", random_hex(8));
