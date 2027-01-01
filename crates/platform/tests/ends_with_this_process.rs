@@ -34,21 +34,21 @@ fn main() {
     // What the supervisor leaves behind becomes this process's child.
     become_subreaper().unwrap();
     for (how, signal) in [("supervisor", Signal::TERM), ("tied", Signal::KILL)] {
-    let mut supervisor = Command::new(std::env::current_exe().unwrap()).arg(how).stdout(std::process::Stdio::piped()).spawn().unwrap();
-    let mut line = String::new();
-    std::io::BufReader::new(supervisor.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let served: u32 = line.trim().parse().unwrap();
-    let left = Exact::open(&Birth::of(served).unwrap()).unwrap().unwrap();
-    assert!(!left.wait_for(Duration::from_millis(200)).unwrap(), "it ended before its supervisor");
-    supervisor.kill().unwrap();
-    supervisor.wait().unwrap();
-    let ended = left.wait_for(Duration::from_secs(10)).unwrap();
-    let served = Pid::from_raw(served as i32).unwrap();
-    if !ended {
-        kill_process(served, Signal::KILL).unwrap();
-    }
-    let (_, status) = waitpid(Some(served), WaitOptions::empty()).unwrap().unwrap();
-    assert_eq!(status.terminating_signal(), Some(signal.as_raw()), "{how}");
+        let mut supervisor = Command::new(std::env::current_exe().unwrap()).arg(how).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(supervisor.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let served: u32 = line.trim().parse().unwrap();
+        let left = Exact::open(&Birth::of(served).unwrap()).unwrap().unwrap();
+        assert!(!left.wait_for(Duration::from_millis(200)).unwrap(), "it ended before its supervisor");
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+        let ended = left.wait_for(Duration::from_secs(10)).unwrap();
+        let served = Pid::from_raw(served as i32).unwrap();
+        if !ended {
+            kill_process(served, Signal::KILL).unwrap();
+        }
+        let (_, status) = waitpid(Some(served), WaitOptions::empty()).unwrap().unwrap();
+        assert_eq!(status.terminating_signal(), Some(signal.as_raw()), "{how}");
     }
 }
 #[cfg(not(target_os = "linux"))]
