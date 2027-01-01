@@ -771,7 +771,7 @@ impl<'a> Args<'a> {
     }
 
     /// Words as they were written.
-    pub(super) fn words(&self, key: &str) -> Option<&str> {
+    fn words(&self, key: &str) -> Option<&str> {
         self.given.get(key).and_then(Value::as_str)
     }
 
@@ -1076,7 +1076,8 @@ async fn find(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 async fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
     let read = folder.node_snapshot()?;
-    let (name, number) = nodes::named(&read.written, args.name("name")?)?;
+    let asked = args.name("name")?;
+    let (name, number) = nodes::named(&read.written, asked).or_else(|unknown| scene_plan::with_shot(&read, asked).map(|(name, number)| (name, Some(number))).ok_or(unknown))?;
     let boxed = read.written.get(&name).expect("a box just named");
     if let Some(scene) = boxed.get(scene_plan::FIELD).filter(|scene| !scene.is_null()) {
         let (output, sha256) = scene_plan::drawn(at.project, &name, scene, args.count("take").or(number)).await?;

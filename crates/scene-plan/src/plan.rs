@@ -239,6 +239,11 @@ impl Plan {
         words
     }
 
+    /// Which shot is called `name`, counted from 1.
+    pub fn number_of(&self, name: &str) -> Option<usize> {
+        self.in_order().iter().position(|(shot, _)| shot.eq_ignore_ascii_case(name)).map(|i| i + 1)
+    }
+
     /// Its shots in the order they follow each other.
     pub fn in_order(&self) -> Vec<(&String, &Shot)> {
         let mut shots: Vec<_> = self.shots.iter().collect();
@@ -487,7 +492,15 @@ impl Plan {
         if !is_thing && self.things.contains_key(&known) {
             return Err(format!("{name} is a thing: use put_thing."));
         }
-        let spot = Spot { nth: self.next_nth(), ..spot };
+        let mut spot = Spot { nth: self.next_nth(), ..spot };
+        // Named as the place, a thing means the place it's in, and that it's there.
+        let places: Vec<(String, ())> = self.places.keys().map(|name| (name.clone(), ())).collect();
+        if let Some(thing) = spot.place.as_deref().filter(|place| pick(&places, place).is_none()).map(|place| self.known(place))
+            && let Some(there) = self.now().teller.place_of(&thing)
+        {
+            spot.place = Some(there);
+            spot.of.get_or_insert(thing);
+        }
         let is_new = !self.things.contains_key(&known) && !self.people.contains_key(&known);
         let was_somewhere = |plan: &Self| {
             let film = plan.now();

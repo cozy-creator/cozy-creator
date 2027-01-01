@@ -570,8 +570,29 @@
        "description": "How long the film is to be, as it was asked for"
       },
       "story": {
-       "type": "string",
-       "description": "The whole film first, as a list of shots, a line each: where, who, what happens, how many seconds. Each lasts 4 to 15, together they last as long as the film, and nothing happens twice"
+       "type": "array",
+       "minItems": 1,
+       "description": "The whole film first, as a list of shots in their order. Together they last as long as the film, and nothing happens twice",
+       "items": {
+        "type": "object",
+        "properties": {
+         "what": {
+          "type": "string",
+          "description": "Where, who and what happens"
+         },
+         "seconds": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 15,
+          "description": "How long"
+         }
+        },
+        "required": [
+         "what",
+         "seconds"
+        ],
+        "additionalProperties": false
+       }
       }
      },
      "required": [

@@ -75,7 +75,7 @@ pub(super) fn rows() -> Vec<Row> {
     let names = |about: &str| json!({"type": "array", "items": {"type": "string"}, "description": about});
     let seconds = |about: &str| json!({"type": "integer", "minimum": 4, "maximum": 15, "description": about});
     vec![
-        (BEGIN, "Begins a Scene: a film planned as a crude 3D play before anything is rendered, when several shots share a place and it matters who is where. Answers how it's told.", json!({"name": text("A name for it, as a box"), "seconds": {"type": "integer", "minimum": 5, "maximum": 600, "description": "How long the film is to be, as it was asked for"}, "story": text("The whole film first, as a list of shots, a line each: where, who, what happens, how many seconds. Each lasts 4 to 15, together they last as long as the film, and nothing happens twice")}), &["name", "seconds", "story"]),
+        (BEGIN, "Begins a Scene: a film planned as a crude 3D play before anything is rendered, when several shots share a place and it matters who is where. Answers how it's told.", json!({"name": text("A name for it, as a box"), "seconds": {"type": "integer", "minimum": 5, "maximum": 600, "description": "How long the film is to be, as it was asked for"}, "story": {"type": "array", "minItems": 1, "description": "The whole film first, as a list of shots in their order. Together they last as long as the film, and nothing happens twice", "items": {"type": "object", "properties": {"what": text("Where, who and what happens"), "seconds": seconds("How long")}, "required": ["what", "seconds"], "additionalProperties": false}}}), &["name", "seconds", "story"]),
         ("new_place", "Makes a place of the film, empty.", json!({"name": text("Its name"), "kind": one(&places, "How large"), "light": text("Its light, in a sentence")}), &["name", "kind", "light"]),
         ("put_thing", "Puts a thing somewhere, without anybody doing it: it's there from the beginning.", json!({"name": text("Its name"), "kind": one(&things, "What it is, or what comes nearest in size"), "place": text("The place"), "where": one(&kinds::WHERE, "How it stands to of. held by: somebody has it in their hand. in: it's in a bag or box, out of sight"), "of": of()}), &["name", "kind", "place", "where"]),
         ("put_person", "Puts a person somewhere, without their walking there: where they are at the beginning, or in a new shot. Whoever comes in later isn't put: they come with go.", json!({"name": text("Their name"), "place": text("The place"), "where": one(&stands, "How they stand to of"), "of": of(), "pose": pose(), "facing": facing(), "colour": colour()}), &["name", "place", "where", "pose"]),
@@ -112,6 +112,21 @@ fn about(read: &NodeSnapshot, named: Option<&str>) -> Result<String, Error> {
     }
 }
 
+/// How long the story's shots are together, and what to do if that isn't the film's length.
+fn comes_to(story: &[Value], seconds: Option<u32>) -> String {
+    let all: u64 = story.iter().filter_map(|shot| shot["seconds"].as_u64()).sum();
+    let asked = u64::from(seconds.unwrap_or_default());
+    match all.abs_diff(asked) * 10 > asked {
+        true => format!(" The shots of your list last {all} seconds together. Before anything else call {BEGIN} again with a list that lasts {asked}: give shots more seconds, or tell more of the story where it belongs."),
+        false => String::new(),
+    }
+}
+
+/// The Scene that has a shot called `shot`, and the shot's number.
+pub(super) fn with_shot(read: &NodeSnapshot, shot: &str) -> Option<(String, u32)> {
+    read.written.boxes.iter().filter(|held| is_scene(held)).find_map(|held| Some((held.name.clone(), plan::read(held.get(FIELD)?).ok()?.number_of(shot)? as u32)))
+}
+
 /// What a call of one of them comes to, nothing of it written yet.
 pub(super) async fn call(at: &At<'_>, args: &Args<'_>, function: &str) -> Result<Wrote, Error> {
     let read = at.project.folder.node_snapshot()?;
@@ -132,14 +147,23 @@ pub(super) async fn call(at: &At<'_>, args: &Args<'_>, function: &str) -> Result
         Some(scene) => plan::read(scene).map_err(|wrongs| wrong(format!("{name} can't be changed as it stands: {}", wrongs.into_iter().map(|(at, why)| format!("{at}: {why}")).collect::<Vec<_>>().join(" "))))?,
     };
     let (next, said) = was.call(if begins { "begin" } else { function }, &given).map_err(wrong)?;
-    let output = if begins { format!("{said}\n\n{GUIDE}") } else { said };
+    if let Some((_, why)) = next.wrong().into_iter().next() {
+        return Err(wrong(why));
+    }
+    let story = if begins { given.get("story").and_then(Value::as_array).cloned().unwrap_or_default() } else { vec![] };
+    let output = match (begins, held) {
+        (false, _) => said,
+        (true, None) => format!("{said}{}\n\n{GUIDE}", comes_to(&story, next.seconds)),
+        (true, Some(_)) => format!("{said}{}", comes_to(&story, next.seconds)),
+    };
     if next == was && held.is_some() {
         return Ok(Wrote { name, output, said: "Read the Scene".into(), worked: None });
     }
     let mut node = Map::from_iter([("kind".to_owned(), json!(FIELD)), (FIELD.to_owned(), json!(next))]);
     // A person reads the story on the box, and so does the chat later on.
-    if let Some(story) = args.words("story").filter(|_| begins) {
-        node.insert("description".into(), story.into());
+    if begins {
+        let lines = story.iter().enumerate().map(|(i, shot)| format!("{}. {}, {} s", i + 1, shot["what"].as_str().unwrap_or_default().trim_end_matches('.'), shot["seconds"]));
+        node.insert("description".into(), lines.collect::<Vec<_>>().join("\n").into());
     }
     if held.is_some() {
         node.insert("rev".into(), node::rev_of(&read.heads).into());

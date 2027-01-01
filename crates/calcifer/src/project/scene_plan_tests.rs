@@ -154,7 +154,7 @@ async fn a_scene_is_told_through_the_functions() {
     };
     let held = |name: &str| project.folder.written().unwrap().get(name).and_then(|held| held.get("scene").cloned());
     assert_eq!(call("who_is_where", json!({})).await.unwrap_err(), "There's no Scene yet. Call begin_scene first.");
-    let begun = call("begin_scene", json!({"name": "Morning", "seconds": 14, "story": "1. Kiosk, Bastian brings an umbrella back, 10 s"})).await.unwrap();
+    let begun = call("begin_scene", json!({"name": "Morning", "seconds": 14, "story": [{"what": "Kiosk: Bastian brings an umbrella back.", "seconds": 10}, {"what": "He leaves", "seconds": 4}]})).await.unwrap();
     assert!(begun.starts_with("The film is to be 14 seconds long.") && begun.contains("You plan a film as a crude 3D play"), "{begun}");
     let calls = [
         ("new_place", json!({"name": "Kiosk", "kind": "small_room", "light": "grey morning"}), "Kiosk is there, empty."),
@@ -176,7 +176,7 @@ async fn a_scene_is_told_through_the_functions() {
 
     // Read again later, in another conversation.
     let read = call("read_box", json!({"name": "Morning"})).await.unwrap();
-    assert!(read.contains("brings an umbrella back"), "{read}");
+    assert!(read.contains("1. Kiosk: Bastian brings an umbrella back, 10 s\\n2. He leaves, 4 s"), "{read}");
     assert!(read.ends_with("10 of 14 seconds\nPlaces: Kiosk (grey morning)\nPeople: Bastian, Orla\nThings: counter, umbrella\n1. He comes, in Kiosk, 10 s: Bastian comes in; He lays the umbrella down"), "{read}");
 
     // What it looks like from above, as a file of the project's.
@@ -184,10 +184,14 @@ async fn a_scene_is_told_through_the_functions() {
     assert!(looked.output.starts_with("Morning, shot 1 \"He comes\" in Kiosk, from above as it ends."), "{}", looked.output);
     let picture = std::fs::read(project.folder.dir.join(looked.file.unwrap().path)).unwrap();
     assert_eq!(strassen_media::image::try_decode_png(&picture, false).map(|(width, height, _)| (width, height)), Some((1280, 720)));
+    assert!(call("look_at", json!({"name": "he comes"})).await.unwrap().starts_with("Morning, shot 1"), "by the shot's name");
+    // On the counter, though that's no place.
+    assert_eq!(call("put_thing", json!({"name": "cup", "kind": "cup", "place": "counter", "where": "on"})).await.as_deref(), Ok("cup is on counter in Kiosk. It's so from the beginning of shot He comes, which goes on."));
     assert_eq!(call("look_at", json!({"name": "Morning", "take": 4})).await.unwrap_err(), "Morning: It has no shot 4, only 1.");
 
     // A second one: from then on a call says which.
-    call("begin_scene", json!({"name": "Evening", "seconds": 20, "story": "1. Dusk, 20 s"})).await.unwrap();
+    let begun = call("begin_scene", json!({"name": "Evening", "seconds": 20, "story": [{"what": "Dusk", "seconds": 5}]})).await.unwrap();
+    assert!(begun.contains("The shots of your list last 5 seconds together. Before anything else call begin_scene again with a list that lasts 20"), "{begun}");
     assert_eq!(call("finish", json!({})).await.unwrap_err(), "Say which Scene in `scene`. There are: Morning, Evening.");
     assert_eq!(call("finish", json!({"scene": "Morning"})).await.as_deref(), Ok("The film is 10 of 14 seconds long."));
     api.down().await.unwrap();

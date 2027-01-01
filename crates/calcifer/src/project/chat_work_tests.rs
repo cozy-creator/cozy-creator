@@ -2937,7 +2937,7 @@ fn a_chat_tells_a_scene_in_as_many_calls_as_it_takes() {
     deep(async {
         let mut chat = Chat::new().await;
         let put = |n: usize| ("put_thing", json!({"name": format!("crate {n}"), "kind": "small_box", "place": "Quay", "where": "in the middle"}));
-        let begins = [("begin_scene", json!({"name": "Harbour", "seconds": 120, "story": "Crates arrive."})), ("new_place", json!({"name": "Quay", "kind": "outdoors", "light": "fog"}))];
+        let begins = [("begin_scene", json!({"name": "Harbour", "seconds": 120, "story": [{"what": "Crates arrive", "seconds": 15}]})), ("new_place", json!({"name": "Quay", "kind": "outdoors", "light": "fog"}))];
         let calls: Vec<_> = begins.into_iter().chain((1..=55).map(put)).collect();
         let did = chat.does("Plan it as a Scene.", &calls).await;
         assert!(did.iter().all(|did| !did.failed), "{did:?}");

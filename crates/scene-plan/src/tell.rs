@@ -181,6 +181,11 @@ impl Teller {
         })
     }
 
+    /// Where somebody or something is now.
+    pub(crate) fn place_of(&self, name: &str) -> Option<String> {
+        self.now().place_of(name).map(str::to_owned)
+    }
+
     /// Whether `name`, a person, is in any place now.
     pub(crate) fn is_somewhere(&self, name: &str) -> bool {
         found(&self.now().people, name).is_some_and(|person| person.place.is_some())
@@ -434,12 +439,6 @@ impl Teller {
             _ => unreachable!("only what's put"),
         };
         let is_thing = matches!(call, Call::PutThing { .. });
-        // Named as the place, a thing means the place it's in, and that it's there.
-        let (mut place, mut to) = (place.clone(), to.clone());
-        if pick(&self.places, &place).is_none() && let Some(thing) = pick(&self.state.things, &place).map(str::to_owned) && let Some(there) = self.state.place_of(&thing) {
-            place = there.to_owned();
-            to.of.get_or_insert(thing);
-        }
         if is_thing && pick(&self.state.people, name).is_some() {
             return Err(format!("{name} is a person: use put_person."));
         }
