@@ -54,6 +54,7 @@ export interface ModelSpecMeta {
 export type ModelTarget =
   | "birefnet/remove_background"
   | "character/crop"
+  | "character/find_frame"
   | "character/find_in_video"
   | "character/frames"
   | "character/look"
@@ -115,6 +116,7 @@ export const MODEL_TARGETS = {
   },
   character: {
     crop: "character/crop",
+    find_frame: "character/find_frame",
     find_in_video: "character/find_in_video",
     frames: "character/frames",
     look: "character/look",
@@ -222,6 +224,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     runtime: "strassen",
     output: "image",
     internal: true,
+    aliases: [],
+  },
+  "character/find_frame": {
+    target: "character/find_frame",
+    package: "character",
+    function: "find_frame",
+    title: "Character",
+    summary: "Ask for a moment of a video in plain words and get a whole frame that shows it, or nothing: \"the last moment where everybody can be seen\", \"she laughs\", \"the robot, seen best\".",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
     aliases: [],
   },
   "character/find_in_video": {
@@ -816,6 +829,17 @@ export interface CharacterCropRequest {
   side?: number | null;
 }
 
+/** Request payload for `character/find_frame`: Ask for a moment of a video in plain words and get a whole frame that shows it, or nothing: "the last moment where everybody can be seen", "she laughs", "the robot, seen best". */
+export interface CharacterFindFrameRequest {
+  video: ModelMediaInput;
+  /** Each is answered by itself, all in one look. */
+  queries: string[];
+  /** A question about the video that is answered in words, in the same look. */
+  also?: string | null;
+  /** Look only from this second on. Less than 0 counts from the end: -2 is the last two seconds. */
+  from_s?: number | null;
+}
+
 /** Request payload for `character/find_in_video`: Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it. */
 export interface CharacterFindInVideoRequest {
   video: ModelMediaInput;
@@ -826,6 +850,10 @@ export interface CharacterFindInVideoRequest {
 export interface CharacterFramesRequest {
   video: ModelMediaInput;
   at_s: number[];
+  /** Their longer side, scaled down to this. */
+  side?: number | null;
+  /** Whether each has its number in its upper left corner, from 1. */
+  numbered?: boolean | null;
 }
 
 /** Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit. */
@@ -1519,6 +1547,7 @@ export interface Seedvr2UpscaleImageRequest {
 export interface ModelRequestMap {
   "birefnet/remove_background": BirefnetRemoveBackgroundRequest;
   "character/crop": CharacterCropRequest;
+  "character/find_frame": CharacterFindFrameRequest;
   "character/find_in_video": CharacterFindInVideoRequest;
   "character/frames": CharacterFramesRequest;
   "character/look": CharacterLookRequest;
@@ -1617,6 +1646,7 @@ export interface CozyModels {
   };
   readonly character: {
     readonly crop: <TJson = JsonValue>(input: CharacterCropRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly find_frame: <TJson = JsonValue>(input: CharacterFindFrameRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly find_in_video: <TJson = JsonValue>(input: CharacterFindInVideoRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly frames: <TJson = JsonValue>(input: CharacterFramesRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly look: <TJson = JsonValue>(input: CharacterLookRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1710,6 +1740,7 @@ export function createModels(client: CozyClient): CozyModels {
     },
     character: {
       crop: <TJson = JsonValue>(input: CharacterCropRequest, options?: ModelCallOptions) => client.run<TJson>("character/crop", { ...options, input: toRawInput(input) }),
+      find_frame: <TJson = JsonValue>(input: CharacterFindFrameRequest, options?: ModelCallOptions) => client.run<TJson>("character/find_frame", { ...options, input: toRawInput(input) }),
       find_in_video: <TJson = JsonValue>(input: CharacterFindInVideoRequest, options?: ModelCallOptions) => client.run<TJson>("character/find_in_video", { ...options, input: toRawInput(input) }),
       frames: <TJson = JsonValue>(input: CharacterFramesRequest, options?: ModelCallOptions) => client.run<TJson>("character/frames", { ...options, input: toRawInput(input) }),
       look: <TJson = JsonValue>(input: CharacterLookRequest, options?: ModelCallOptions) => client.run<TJson>("character/look", { ...options, input: toRawInput(input) }),

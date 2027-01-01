@@ -35,7 +35,7 @@ use serde_json::{Map, Value};
 
 use super::{
     Project, canvas, db,
-    folder::{Folder, Lock, Made},
+    folder::{Folder, Lock, Made, TOMBSTONE},
     graph::{self, name_key},
     now_ms, project_id,
     written::{Boxed, Written, rename_field_mentions},
@@ -632,9 +632,9 @@ pub(super) fn past_files(folder: &Folder, id: &str, name: &str) -> BTreeSet<Stri
     entries.iter().flat_map(|entry| entry.changes.iter().filter(move |change| its.whole(entry) || its.has(change))).flat_map(super::media_refs::of_change).collect()
 }
 
-/// What's named by an edit, a box, a draft or one of `takes`, as it was made with it, but for all that is of the deleted boxes `gone`, each by its id and
-/// name. None, as [`named`].
-pub(super) fn named_beside<'a>(folder: &Folder, gone: &[(String, String)], takes: impl Iterator<Item = &'a super::folder::Version>) -> Result<Option<Named>, Error> {
+/// What's named by an edit, a box, a draft or one of `takes`, as it was made with it, but for all that is of the deleted boxes `gone`.
+/// None, as [`named`].
+pub(super) fn named_beside<'a>(folder: &Folder, gone: &[Its], takes: impl Iterator<Item = &'a super::folder::Version>) -> Result<Option<Named>, Error> {
     if folder.ops_unread()? {
         return Ok(None);
     }
@@ -648,13 +648,12 @@ pub(super) fn named_beside<'a>(folder: &Folder, gone: &[(String, String)], takes
 }
 
 /// What the edits `rows` of a project with the boxes `written` name, but for those of the deleted boxes `gone`. None: one can't be read.
-pub(super) fn named_in(rows: Vec<db::OpRow>, written: &Written, gone: &[(String, String)]) -> Option<Named> {
-    let its: Vec<Its> = gone.iter().map(|(id, name)| Its::of_box(id, name)).collect();
+pub(super) fn named_in(rows: Vec<db::OpRow>, written: &Written, gone: &[Its]) -> Option<Named> {
     let mut entries: Vec<Entry> = rows.iter().cloned().map(Entry::of).collect::<Option<_>>()?;
     normalize_scopes(&mut entries, Some(written));
-    named_by(rows.into_iter().zip(entries).filter(|(_, entry)| !its.iter().any(|its| its.whole(entry))).map(|(row, mut entry)| {
+    named_by(rows.into_iter().zip(entries).filter(|(_, entry)| !gone.iter().any(|its| its.whole(entry))).map(|(row, mut entry)| {
         let was = entry.changes.len();
-        entry.changes.retain(|change| !its.iter().any(|its| its.has(change)));
+        entry.changes.retain(|change| !gone.iter().any(|its| its.has(change)));
         if entry.changes.len() == was { row } else { entry.row() }
     }))
 }
@@ -759,16 +758,29 @@ pub(super) fn documented(folder: &Folder, back: Boxed) -> Result<Boxed, Error> {
 }
 
 /// What in the history is of one box or one take.
-struct Its {
+pub(super) struct Its {
     of_box: Option<String>,
     of_take: Option<String>,
+    /// The takes of the box. What was said of them goes with it, wherever it was done.
+    of_takes: BTreeSet<String>,
     /// The scope of what was done in the box.
     inside: Option<String>,
 }
 
 impl Its {
-    fn of_box(id: &str, name: &str) -> Self {
-        Self { of_box: Some(box_key(name, id)), of_take: None, inside: Some(node_scope(id, name)) }
+    pub(super) fn of_box(id: &str, name: &str) -> Self {
+        Self { of_box: Some(box_key(name, id)), of_take: None, of_takes: BTreeSet::new(), inside: Some(node_scope(id, name)) }
+    }
+
+    /// Of box `name`, with these takes of it.
+    pub(super) fn with<'a>(id: &str, name: &str, takes: impl Iterator<Item = &'a super::folder::Version>) -> Self {
+        Self { of_takes: takes.map(|take| take_key(name, &take.id, take.number)).collect(), ..Self::of_box(id, name) }
+    }
+
+    /// Of a deleted box, with its takes.
+    fn of_all(id: &str, name: &str, lock: &Lock) -> Self {
+        let rows = lock.assets.iter().filter(|(key, held)| if id.is_empty() { key.contains(TOMBSTONE) && name_key(&held.name) == name_key(name) } else { held.id == id });
+        Self::with(id, name, rows.flat_map(|(_, held)| held.on_record()))
     }
 
     fn whole(&self, entry: &Entry) -> bool {
@@ -779,6 +791,7 @@ impl Its {
         match change {
             Change::Asset { before, after, .. } => before.iter().chain(after).any(|held| self.of_box.as_ref() == Some(&box_key(&held.name, &held.id))),
             Change::Take { name, id, number, .. } => self.of_take.as_ref() == Some(&take_key(name, id, *number)),
+            Change::Metadata { name, id, number, .. } => { let take = take_key(name, id, *number); self.of_take.as_ref() == Some(&take) || self.of_takes.contains(&take) }
             _ => false,
         }
     }
@@ -788,8 +801,8 @@ impl Its {
 /// all that was done in it, a take with each time it came and went. An entry of nothing else goes. In the act that ends it; `committed` once that has.
 pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<Vec<Entry>, Error> {
     let its = match ended {
-        Gone::Box { back, .. } => Its::of_box(&back.id, &back.name),
-        Gone::Take { name, id, number, .. } => Its { of_box: None, of_take: Some(take_key(name, id, *number)), inside: None },
+        Gone::Box { back, .. } => Its::of_all(&back.id, &back.name, &folder.lock()?),
+        Gone::Take { name, id, number, .. } => Its { of_box: None, of_take: Some(take_key(name, id, *number)), of_takes: BTreeSet::new(), inside: None },
     };
     let mut entries = Vec::clone(&book(folder).entries());
     let (mut rows, mut gone) = (vec![], vec![]);

@@ -15,6 +15,7 @@ pub struct TargetSpec {
 pub const ALL_TARGETS: &[&str] = &[
     "birefnet/remove_background",
     "character/crop",
+    "character/find_frame",
     "character/find_in_video",
     "character/frames",
     "character/look",
@@ -82,6 +83,12 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         package: "character",
         function: "crop",
         internal: true,
+    },
+    TargetSpec {
+        target: "character/find_frame",
+        package: "character",
+        function: "find_frame",
+        internal: false,
     },
     TargetSpec {
         target: "character/find_in_video",
@@ -420,6 +427,7 @@ pub mod birefnet {
 pub mod character {
     pub const PACKAGE: &str = "character";
     pub const CROP: &str = "character/crop";
+    pub const FIND_FRAME: &str = "character/find_frame";
     pub const FIND_IN_VIDEO: &str = "character/find_in_video";
     pub const FRAMES: &str = "character/frames";
     pub const LOOK: &str = "character/look";

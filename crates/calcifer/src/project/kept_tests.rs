@@ -1,0 +1,324 @@
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use super::{copies::Copies, folder, migrate_tests::build_test_api, plain_tests::deep, purge, timeline_kept_tests::{Film, SEEN, served, still_at, without_ffmpeg}, vault::locking_tests::silent_machine, video_timeline_tests::filmed};
+
+const LOOKS: &str = "a copper robot with one lamp for an eye, seen best";
+
+async fn quay(film: &Film) {
+    film.asks(Method::POST, "assets", json!({"name": "Quay", "exact": true, "kind": "video", "tool": "minimax-h3/generate", "fields": {"prompt": "A quay at dawn, a robot on a bench."}})).await;
+    renders(film, "Quay").await;
+    film.makes(1).await;
+    film.is_over().await;
+}
+
+/// What the assistant's function answers for `arguments`, once search `run` has found `picture`.
+async fn finds(film: &Film, arguments: Value, run: u64, picture: &std::path::Path) -> String {
+    let find = film.asks(Method::POST, "functions/find", json!({"arguments": arguments}));
+    tokio::join!(find, film.searched(run, Ok(Some(picture)))).0["output"].as_str().unwrap().to_owned()
+}
+
+/// Another picture than `still_at`'s: all `color`.
+fn other_at(root: &std::path::Path, color: &str) -> std::path::PathBuf {
+    let other = root.join(format!("{color}.png"));
+    assert!(std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", &format!("color=c={color}:s=64x64"), "-frames:v", "1"]).arg(&other).status().unwrap().success());
+    other
+}
+
+fn has(film: &Film, picture: &std::path::Path) -> bool { lies_in(&film.project.folder, picture) }
+
+fn lies_in(folder: &folder::Folder, picture: &std::path::Path) -> bool {
+    folder.lock().unwrap().files.get(&folder::hash(picture).unwrap()).is_some_and(|file| folder.file_exists(&file.path))
+}
+
+/// Cozy starts again, and the project in `at` is opened.
+async fn again(at: &std::path::Path) -> Film {
+    let api = build_test_api(at);
+    let told = silent_machine(&api, "rental", at.join("rental.key")).await;
+    let project = api.projects.open(&api, &at.join("project")).unwrap();
+    let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
+    api.calcifer.attach_project(&store).unwrap();
+    super::take_up(&api, &store).unwrap();
+    Film { at: served(&api, &project).await, api, project, told, clip: at.join("clip.mp4") }
+}
+
+async fn a_chat_saw(film: &Film, pictures: &[&std::path::PathBuf]) {
+    film.asks(Method::POST, "assets", json!({"name": "chat", "exact": true, "kind": "text", "tool": super::chat_tests::TOOL, "fields": {}})).await;
+    let mut answer = super::chat_tests::turn(1, 1, None, "");
+    let shown = |picture: &&std::path::PathBuf| { let file = folder::hash(picture).unwrap(); json!({"key": file, "type": "image", "file": file}) };
+    answer.turn.as_mut().unwrap().prompt = json!({"text": "Which robot?", "references": pictures.iter().map(shown).collect::<Vec<_>>()});
+    film.project.folder.update_lock(|lock| lock.asset_mut("chat", "text").list(answer)).unwrap();
+}
+
+fn owed(film: &Film) -> bool { matches!(film.project.folder.copies().unwrap(), Copies::Owed { .. }) }
+
+async fn renders(film: &Film, name: &str) {
+    let ask = json!({"names": [name], "on": ["rental"], "no_enhance": true});
+    super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
+}
+
+/// The assistant finds a robot in Quay and keeps it: Pier is made with that picture. Quay is made anew, and before Pier is, the robot is
+/// looked for in the new film, as it was in the old one.
+#[test]
+fn a_kept_picture_is_found_again_in_the_next_take() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        for (name, prompt) in [("Quay", "A quay at dawn, a robot on a bench."), ("Pier", "<Quay.robot> walks along a pier.")] {
+            film.asks(Method::POST, "assets", json!({"name": name, "exact": true, "kind": "video", "tool": "minimax-h3/generate", "fields": {"prompt": prompt}})).await;
+        }
+        renders(&film, "Quay").await;
+        film.makes(1).await;
+        film.is_over().await;
+
+        let still = still_at(root.path());
+        let robot = folder::hash(&still).unwrap();
+        let mut find = Box::pin(film.asks(Method::POST, "functions/find", json!({"arguments": {"name": "Quay", "query": "the robot, seen best", "from_s": -2.0, "keep": "robot"}})));
+        let asked = tokio::select! {
+            did = &mut find => panic!("it ended before anybody searched: {did}"),
+            asked = film.sent(2) => asked,
+        };
+        let (did, ()) = tokio::join!(find, film.searched(2, Ok(Some(&still))));
+        assert!(did["output"].as_str().unwrap().contains("<Quay.robot>"), "{did}");
+        let look = (json!(["the robot, seen best"]), json!(-2.0));
+        assert_eq!(((asked["queries"].clone(), asked["from_s"].clone()), &asked["video"]), (look.clone(), &json!(folder::hash(&film.clip).unwrap())));
+
+        renders(&film, "Pier").await;
+        let shown = |sent: &Value| sent["prompt"]["references"].as_array().unwrap().iter().map(|one| (one["type"].clone(), one["file"].clone())).collect::<Vec<_>>();
+        let sent = film.sent(3).await;
+        assert_eq!(shown(&sent), [(json!("image"), json!(robot))]);
+        // H3 finds a picture by the name that its words have for it.
+        assert_eq!((&sent["prompt"]["text"], &sent["prompt"]["references"][0]["key"]), (&json!("<Quay.robot> walks along a pier."), &json!("Quay.robot")));
+        film.makes(3).await;
+        film.is_over().await;
+
+        // Quay again: another film, and another robot in it.
+        let (second, other) = (root.path().join("second.mp4"), other_at(root.path(), "blue"));
+        filmed(&second, "testsrc=", 5);
+        film.asks(Method::PATCH, "assets/Quay", json!({"fields": {"prompt": "A quay at noon, a robot on a bench."}})).await;
+        renders(&film, "Quay").await;
+        film.makes_a(4, &second).await;
+        film.is_over().await;
+        renders(&film, "Pier").await;
+        let asked = film.sent(5).await;
+        assert_eq!(((asked["queries"].clone(), asked["from_s"].clone()), &asked["video"]), (look, &json!(folder::hash(&second).unwrap())));
+        film.searched(5, Ok(Some(&other))).await;
+        assert_eq!(shown(&film.sent(6).await), [(json!("image"), json!(folder::hash(&other).unwrap()))]);
+        film.makes(6).await;
+        film.is_over().await;
+
+        // Of an older take it's told with its number.
+        let older = finds(&film, json!({"name": "Quay", "take": 1, "query": "the bench", "keep": "bench"}), 7, &still).await;
+        assert!(older.contains("<Quay.1.bench>"), "{older}");
+
+        // A Timeline's shot that mentions it waits for it too.
+        let third = root.path().join("third.mp4");
+        filmed(&third, "smptebars=", 5);
+        film.asks(Method::PATCH, "assets/Quay", json!({"fields": {"prompt": "A quay at night, a robot on a bench."}})).await;
+        renders(&film, "Quay").await;
+        film.makes_a(8, &third).await;
+        film.is_over().await;
+        film.changes(|plan| plan["shots"][0]["prompt"] = json!("<Quay.robot> waits for the ferry.")).await;
+        renders(&film, "Movie").await;
+        assert_eq!(film.sent(9).await["video"], json!(folder::hash(&third).unwrap()));
+        film.searched(9, Ok(Some(&still))).await;
+        let shots = [film.sent(10).await, film.sent(11).await];
+        assert!(shots.iter().any(|sent| sent["prompt"].to_string().contains(&robot)), "{shots:?}");
+        film.makes(10).await;
+        film.makes(11).await;
+        film.is_over().await;
+
+        // Both stay with their takes, and nothing that isn't used goes from the project with them.
+        let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
+        let kept = super::purge::kept(&doc, &lock, &[], &Default::default());
+        assert!([&still, &other].into_iter().all(|picture| kept.contains(&folder::hash(picture).unwrap())));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Nothing in the new film shows it: the assistant is told so, and what mentions it isn't made with the nearest thing, but refused.
+#[test]
+fn nothing_is_an_answer() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        quay(&film).await;
+        finds(&film, json!({"name": "Quay", "query": "the robot", "keep": "robot"}), 2, &still_at(root.path())).await;
+        let second = root.path().join("second.mp4");
+        filmed(&second, "testsrc=", 5);
+        film.asks(Method::PATCH, "assets/Quay", json!({"fields": {"prompt": "A quay at noon."}})).await;
+        renders(&film, "Quay").await;
+        film.makes_a(3, &second).await;
+        film.is_over().await;
+        let find = film.asks(Method::POST, "functions/find", json!({"arguments": {"name": "Quay", "query": "the robot", "keep": "robot"}}));
+        let said = tokio::join!(find, film.searched(4, Ok(None))).0;
+        assert!(said["output"].as_str().unwrap().contains("Nothing in Quay take 2 shows that. It isn't there."), "{said}");
+
+        film.asks(Method::POST, "assets", json!({"name": "Pier", "exact": true, "kind": "video", "tool": "minimax-h3/generate", "fields": {"prompt": "<Quay.robot> walks along a pier."}})).await;
+        renders(&film, "Pier").await;
+        film.searched(5, Ok(None)).await;
+        film.is_over().await;
+        let ended = json!(film.project.jobs.board()).to_string();
+        assert!(ended.contains("nothing in take 2 of Quay shows") && ended.contains("Take <Quay.robot> out of Pier"), "{ended}");
+        assert_eq!(film.runs().await, 5, "Pier was made all the same");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// What a search found and nobody named goes with the next search, and as Cozy starts again. What was kept goes with its take, once that's
+/// deleted for good, also what another took the place of, and so do the words it was found by.
+#[test]
+fn what_was_found_goes_with_its_take() {
+    if without_ffmpeg() { return }
+    let root = tempfile::tempdir().unwrap();
+    let (still, better, other) = (still_at(root.path()), other_at(root.path(), "green"), other_at(root.path(), "blue"));
+    let (at, first, second, third) = (root.path().to_owned(), still.clone(), better.clone(), other.clone());
+    deep(async move {
+        let film = Film::of(&at).await;
+        quay(&film).await;
+        finds(&film, json!({"name": "Quay", "query": "the lamp"}), 2, &third).await;
+        assert!(has(&film, &third), "it was just shown");
+        finds(&film, json!({"name": "Quay", "query": "the robot", "keep": "robot"}), 3, &first).await;
+        assert!(!has(&film, &third) && has(&film, &first), "the next search is over");
+        assert!(!owed(&film), "nothing was deleted");
+        finds(&film, json!({"name": "Quay", "query": LOOKS, "keep": "robot"}), 4, &second).await;
+        finds(&film, json!({"name": "Quay", "query": "the lamp"}), 5, &third).await;
+        assert!([&first, &second, &third].into_iter().all(|picture| has(&film, picture)), "a person's Undo can take each back");
+        super::chat_fit_tests::exits(&film.api).await;
+    });
+    let at = root.path().to_owned();
+    deep(async move {
+        let film = again(&at).await;
+        assert!(!has(&film, &other) && has(&film, &still) && has(&film, &better) && !owed(&film), "nobody waits for it any more");
+        let said = || film.project.folder.ops().unwrap().iter().any(|row| format!("{row:?}").contains(LOOKS));
+        assert!(said());
+        film.asks(Method::DELETE, "assets/Quay/versions/1", json!({})).await;
+        let gone = film.asks(Method::GET, "deleted", json!({})).await["items"][0]["id"].as_str().unwrap().to_owned();
+        film.asks(Method::DELETE, &format!("deleted/{gone}"), json!({})).await;
+        purge::purge(&film.project.folder, super::now_ms()).unwrap();
+        assert!(!has(&film, &still) && !has(&film, &better) && !said());
+        film.api.down().await.unwrap();
+    });
+}
+
+/// So it does with its box, once nobody can bring that back, also what the last search shows, and though a chat saw it all: the chat hears that it's gone.
+#[test]
+fn what_was_kept_goes_with_its_box() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let folder = &film.project.folder;
+        let (first, second, shown) = (still_at(root.path()), other_at(root.path(), "green"), other_at(root.path(), "blue"));
+        let all = [&first, &second, &shown];
+        quay(&film).await;
+        for (run, name, picture) in [(2, "robot", &first), (3, "robot", &second), (4, "lamp", &shown)] {
+            finds(&film, json!({"name": "Quay", "query": name, "keep": name}), run, picture).await;
+        }
+        a_chat_saw(&film, &all).await;
+        film.asks(Method::DELETE, "assets/Quay", json!({})).await;
+        let ends = |now: i64| {
+            purge::purge(folder, now).unwrap();
+            let lock = folder.lock().unwrap();
+            (all.map(|picture| has(&film, picture)), folder.gone(&lock, lock.asset("chat").unwrap().seen()).unwrap().len())
+        };
+        assert_eq!(ends(super::now_ms()), ([true; 3], 0), "Undo can bring it back");
+        assert_eq!(ends(super::now_ms() + purge::window_ms() + 1), ([false; 3], 3));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Cozy is closed after a box was deleted, and starts again once its time is over: the purge comes before the project is opened. So it goes too if a
+/// person had taken the keeping back.
+#[test]
+fn what_was_kept_goes_while_its_project_is_closed() {
+    if without_ffmpeg() { return }
+    [false, true].into_iter().for_each(goes_while_closed);
+}
+
+fn goes_while_closed(taken_back: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let lamp = other_at(root.path(), "blue");
+    let (at, shown) = (root.path().to_owned(), lamp.clone());
+    deep(async move {
+        let film = Film::of(&at).await;
+        quay(&film).await;
+        finds(&film, json!({"name": "Quay", "query": "the lamp", "keep": "lamp"}), 2, &shown).await;
+        if taken_back { film.asks(Method::POST, "history/undo", json!({})).await; }
+        assert_eq!(film.project.folder.lock().unwrap().asset("Quay").unwrap().versions[0].picture("lamp").is_none(), taken_back);
+        a_chat_saw(&film, &[&shown]).await;
+        film.asks(Method::DELETE, "assets/Quay", json!({})).await;
+        super::chat_fit_tests::exits(&film.api).await;
+    });
+    let at = root.path().to_owned();
+    deep(async move {
+        let closed = folder::Folder::at(&at.join("project"));
+        assert!(lies_in(&closed, &lamp));
+        purge::purge(&closed, super::now_ms() + purge::window_ms() + 1).unwrap();
+        assert!(!lies_in(&closed, &lamp));
+        drop(closed);
+        let film = again(&at).await;
+        let lock = film.project.folder.lock().unwrap();
+        assert!(!has(&film, &lamp) && film.project.folder.gone(&lock, lock.asset("chat").unwrap().seen()).unwrap().contains(&folder::hash(&lamp).unwrap()));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// It goes with its box though another has the same film, but for a picture that's kept with that one's take too.
+#[test]
+fn what_was_kept_goes_though_its_film_stays() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let (folder, lamp, robot) = (&film.project.folder, other_at(root.path(), "blue"), other_at(root.path(), "green"));
+        quay(&film).await;
+        film.asks(Method::POST, "assets", json!({"name": "Pier", "exact": true, "kind": "video"})).await;
+        folder.update_lock(|lock| {
+            let same = folder::Version { number: 1, files: lock.asset("Quay").unwrap().versions[0].files.clone(), ..Default::default() };
+            lock.asset_mut("Pier", "video").list(same);
+        }).unwrap();
+        for (run, name) in [(2, "Quay"), (3, "Pier")] { finds(&film, json!({"name": name, "query": "the robot", "keep": "robot"}), run, &robot).await; }
+        finds(&film, json!({"name": "Quay", "query": "the lamp", "keep": "lamp"}), 4, &lamp).await;
+        a_chat_saw(&film, &[&lamp, &robot]).await;
+        film.asks(Method::DELETE, "assets/Quay", json!({})).await;
+        purge::purge(folder, super::now_ms() + purge::window_ms() + 1).unwrap();
+        assert_eq!([&lamp, &robot, &film.clip].map(|file| has(&film, file)), [false, true, true]);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Of an encrypted project, neither the picture nor the words it's found by nor what's said of it are outside of it.
+#[test]
+fn what_is_kept_stays_in_an_encrypted_project() {
+    use super::vault::locking_tests::{VAULT_TEST_SERIAL, clocks_off, make_api, open_test_vault};
+    if without_ffmpeg() { return }
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let (temp, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = platform::durable::canonical(temp.path()).unwrap();
+        let api = make_api(&root);
+        let vault = open_test_vault(&api, &root, "film", "one");
+        clocks_off(&vault.root);
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let film = Film::within(api, project, own.path()).await;
+        let still = still_at(own.path());
+        let picture = std::fs::read(&still).unwrap();
+        quay(&film).await;
+        finds(&film, json!({"name": "Quay", "query": LOOKS, "keep": "robot"}), 2, &still).await;
+        let (mut dirs, mut outside, mut inside) = (vec![root.clone()], vec![], [false; 3]);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+                if entry.is_dir() { dirs.push(entry); continue }
+                let held = std::fs::read(&entry).unwrap_or_default();
+                let has = [&picture[..], LOOKS.as_bytes(), SEEN.as_bytes()].map(|what| held.windows(what.len()).any(|part| part == what));
+                if !has.contains(&true) { continue }
+                if entry.starts_with(&film.project.folder.dir) { (0..3).for_each(|n| inside[n] |= has[n]) } else { outside.push(entry) }
+            }
+        }
+        assert_eq!((outside, inside), (vec![], [true; 3]));
+        film.api.down().await.unwrap();
+    });
+}

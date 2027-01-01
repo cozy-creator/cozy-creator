@@ -1879,6 +1879,14 @@ impl Doc {
                 if let Some(upscale) = picked { read.files.clone_from(&upscale.files); }
             }
         }
+        // Of the pictures kept with a take, those that are mentioned by name.
+        for said in self.effective_mentions_of(i) {
+            let Some((part, (j, number))) = graph::mention(&said).and_then(|read| read.part).zip(self.mentioned(i, &said)) else { continue };
+            let Some(read) = reads.iter_mut().find(|read| read.asset == j && read.number == number) else { continue };
+            if let Some(picture) = super::kept::picture(self, lock, done, j, number, part) {
+                read.files.entry(part.to_owned()).or_insert(picture);
+            }
+        }
         (!tool || !reads.is_empty()).then_some(reads)
     }
 
