@@ -10681,6 +10681,12 @@ impl ExecBackend for LiveExecBackend {
             return Err(err);
         }
         self.check_cuda_required(&node.name)?;
+        if op_clock::on() {
+            self.engine.cuda_inner().and_then(|c| c.sync_compute_stream()).map_err(|e| map_strassen_err("op_clock", 0, e))?;
+            let shapes = |all: &[&TensorDesc]| all.iter().map(|d| format!("{:?}{:?}", d.dtype, d.shape)).collect::<Vec<_>>().join(" ");
+            let name: String = node.name.split('.').filter(|part| part.parse::<usize>().is_err()).collect::<Vec<_>>().join(".");
+            op_clock::next(Some(format!("{kernel_id} {} {} -> {}", name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_'), shapes(input_descs), shapes(output_descs))));
+        }
         if self.inject_oom_once_at_node == Some(node.id) {
             let full = Error::OutOfMemory(crate::OutOfMemory::gpu("injected"));
             return Err(map_strassen_err(&format!("execute_node({})", node.id), self.cpu_arena.len() as u64, full));

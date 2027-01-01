@@ -132,6 +132,7 @@ fn main() {
                     let begun = Instant::now();
                     out = Some(be.execute_plan_with_graph_capture(&graph, &plan, &fed).unwrap().outputs);
                     println!("FLAGSHIP run {run}: {:.2} s", begun.elapsed().as_secs_f64());
+                    strassen::exec::cuda_backend::op_clock::next(None);
                     let mut ops: Vec<_> = strassen::exec::cuda_backend::op_clock::take().into_iter().collect();
                     ops.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
                     if run > 0 && !ops.is_empty() {

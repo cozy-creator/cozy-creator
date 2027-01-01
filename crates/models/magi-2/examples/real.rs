@@ -142,6 +142,7 @@ fn main() {
                 }
                 let Some(out) = out else { continue };
                 // OPS=1: what each operation took, over all runs.
+                strassen::exec::cuda_backend::op_clock::next(None);
                 let mut ops: Vec<_> = strassen::exec::cuda_backend::op_clock::take().into_iter().collect();
                 ops.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
                 println!("OPS {way}: {:.0} ms in all", ops.iter().map(|op| op.1.1).sum::<f64>());
