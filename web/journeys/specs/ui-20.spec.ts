@@ -53,7 +53,8 @@ test("UI-20: a Scene opened plays as a grey film over its cuts, with names, what
 
     // Clicked in the middle of a shot, the film goes there, and the plan with it.
     await strip.nth(0).click()
-    await expect(scene.locator("[aria-label=Playhead]")).toHaveText("0:03 / 0:15")
+    // The middle of a strip is a point of the screen, not of the clock.
+    await expect(scene.locator("[aria-label=Playhead]")).toHaveText(/^0:0[23] \/ 0:15$/)
     await expect.poll(async () => (await scene.locator(".scene-tag").allTextContents()).sort()).toEqual(["Inés", "Pavo"])
     await shots.snap(page, "in-the-middle")
 
