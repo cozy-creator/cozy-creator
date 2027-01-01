@@ -45,6 +45,7 @@ mod guess;
 pub(crate) mod graph;
 mod history;
 pub(crate) mod leftovers;
+mod light;
 pub(crate) mod purge;
 
 #[cfg(test)]
@@ -3195,6 +3196,28 @@ fn judged_of(reading: &Reading, i: usize) -> (Vec<Unused>, Vec<binder::Broken>) 
     let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None };
     let (unused, broken) = binder::judged(&call);
     (unused, if video_timeline::uses_timeline_executor(plan, None) { vec![] } else { broken })
+}
+
+/// Why a render of box `name` is refused as it's written now (`binder::hindered`), for what has just written it. None too where its package isn't
+/// known yet.
+fn hindered(api: &Arc<Api>, folder: &Folder, name: &str) -> Option<String> {
+    let asking = Asking::of(api, folder)?;
+    let i = asking.doc.find(name)?;
+    let asset = &asking.doc.assets[i];
+    let why = match asset.refusal() {
+        Some(why) => why,
+        None if !asking.doc.makes(i) || asking.doc.tool(i).is_some() || video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), None) => return None,
+        None => {
+            let target = asking.doc.target(i);
+            let api::target::Published { package, function, .. } = api::target::Published::parse(&target).ok()?;
+            let package = match api::builtins::find(&package) {
+                Some(builtin) => Arc::new(Package::of_card(builtin.package.to_owned(), function, &api::hub::cards::Card::from_builtin(builtin), false)),
+                None => heard_of(api, &target, &folder.dir)?,
+            };
+            asking.with_call(&asset.name, &package, package.named.as_deref()?, |call| binder::hindered(&call))??
+        }
+    };
+    Some([Some(why.message.as_str()), why.remedy.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" "))
 }
 
 /// The models asset `i`'s tool chose for it by its own rules (cl-1281): each slot of its function whose needs rule holds for the request a
@@ -11134,7 +11157,7 @@ impl Walk {
         let (grabbed, access) = tokio::task::spawn_blocking(move || {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let access = access.here();
-            (tools::frame(&ffmpeg, &path, early, &dir), access)
+            (tools::frame(&ffmpeg, &path, early, None, (&dir, ".tmp")), access)
         }).await.map_err(|e| unfinished(&e, "frame"))?;
         // This task's from here on: what it asks of the project is granted beside it.
         let _access = access.here();

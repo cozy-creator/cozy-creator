@@ -43,6 +43,7 @@ import {
   type DraggedTimelineFrame,
 } from "./PinFrameMenu"
 import { Playhead, Ruler, Transport, type Playback, type VideoPlayback } from "./Player"
+import { useLightCopies } from "./light"
 import { Preview } from "./Preview"
 import { ShotInspector } from "./ShotInspector"
 import {
@@ -505,6 +506,7 @@ function TimelineWorkspace({
     () => buildPreviewLayout(displayPlan, available, films, fps),
     [displayPlan, available, films, fps],
   )
+  useLightCopies(preview, previewLayout)
 
   useLayoutEffect(() => {
     if (direct) return

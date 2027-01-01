@@ -76,9 +76,8 @@ pub use graph::{
     WeightFidelity, WeightFidelityMask, WeightRef, staged_bytes, staged_weights_bytes,
 };
 pub use graphlets::{
-    DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,
-    digest_plan_layout, digest_ring_slot_vas, digest_staged_offsets,
-    partition_schedule_into_segments,
+    GraphletKey, ScheduleSegment, digest_pinned_vas, digest_plan_layout, digest_ring_slot_vas,
+    digest_staged_offsets, partition_schedule_into_segments,
 };
 pub use kernels::{
     CandidateRejection, DTypeMask, EncodingMatch, ExecTarget, HeadDimConstraint, KERNEL_TABLE,

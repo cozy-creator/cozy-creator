@@ -39,6 +39,8 @@ struct Going {
     /// Told once somebody stops it.
     stop: Arc<Notify>,
     asked: bool,
+    /// Broken off, it's simply done anew later: nothing waits for it.
+    aside: bool,
 }
 
 /// One of them, listed until this is dropped.
@@ -64,9 +66,9 @@ impl Calcifer {
         Some(one.operation.stops)
     }
 
-    /// Whether Calcifer does anything but updating cozy.
+    /// Whether Calcifer does anything that its own update waits for.
     pub(crate) fn does_more_than_update(&self) -> bool {
-        lock(&self.doings.going).values().any(|one| one.operation.kind != OperationKind::Update)
+        lock(&self.doings.going).values().any(|one| one.operation.kind != OperationKind::Update && !one.aside)
     }
 
     /// What Calcifer does with `machine` now, as a view of `projects` reads it. Another project's, or a locked one's, is its kind alone.
@@ -115,9 +117,14 @@ impl<C: Deref<Target = Calcifer>> Listed<C> {
             ..Default::default()
         };
         let project = project.map(|project| (project.id.clone(), project.root.clone()));
-        lock(&calcifer.doings.going).insert(id, Going { machine: machine.to_owned(), project, operation, seen: Default::default(), told: Instant::now(), stop: Arc::default(), asked: false });
+        lock(&calcifer.doings.going).insert(id, Going { machine: machine.to_owned(), project, operation, seen: Default::default(), told: Instant::now(), stop: Arc::default(), asked: false, aside: false });
         calcifer.machine_changed();
         Self { calcifer, id }
+    }
+
+    /// Nothing waits for it (`Going::aside`).
+    pub(crate) fn aside(&self) {
+        if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) { one.aside = true; }
     }
 
     /// `done` of its bytes have moved.
@@ -285,6 +292,9 @@ mod tests {
         drop(data);
         let film = calcifer.listed("local", Some(&Located::named("alpha", dir.path())), OperationKind::Edit, "harbour", 0);
         film.stage("waiting for another video");
+        assert!(calcifer.does_more_than_update());
+        film.aside();
+        assert!(!calcifer.does_more_than_update(), "Cozy's update doesn't wait for what's done anew later");
         let earlier = |ms: i64| lock(&calcifer.doings.going).values_mut().for_each(|one| one.operation.started_at_ms -= ms);
         earlier(40_000);
         film.begins();

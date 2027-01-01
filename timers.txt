@@ -63,6 +63,7 @@ crates/calcifer/src/project/mod.rs | Projects::linger | tokio::sleep_until | dyn
 crates/calcifer/src/project/mod.rs | heard_of | elapsed_cmp | HEARD_FOR | n | cache TTL for recently seen project metadata
 crates/calcifer/src/project/mod.rs | stop | instant_deadline | LOCK_DRAIN | e | a moved project's opening waits for its database's uses where it was, or is refused; ends none
 crates/calcifer/src/project/purge.rs | start | tokio::timeout | wait | d | wake purge loop when next undo/retention deadline arrives
+crates/calcifer/src/project/thumbs.rs | lighten | recv_timeout | LOOKS | n | sampling cadence: whether the light copy being made has to make way
 crates/calcifer/src/project/vault.rs | create_new | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before locking new vault
 crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | post-unmount retry window to clean up runtime folder
 crates/calcifer/src/project/vault.rs | end_moved | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before ending a moved project's view
@@ -84,6 +85,7 @@ crates/calcifer/src/project/vault.rs | operate#3 | instant_deadline | LOCK_SETTL
 crates/calcifer/src/project/vault.rs | operate#4 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
 crates/calcifer/src/project/vault.rs | relocate | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault relocation
 crates/calcifer/src/project/vault.rs | relocate#2 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault relocation
+crates/calcifer/src/project/vault.rs | renders_end | instant_deadline | LOCK_DRAIN | e | how long an encryption waits for a render that's at its end before it refuses
 crates/calcifer/src/project/vault.rs | sync_supervisor | elapsed_cmp | 5s | n | periodic vault sync supervisor cadence
 crates/calcifer/src/project/vault.rs | try_transition | instant_deadline | LOCK_DRAIN | e | vault gate transition drain bound
 crates/calcifer/src/project/vault.rs | unbroken | systemtime_deadline | ASKED_AGAIN | b | next scheduled look at a vault past its limit whose last look broke off

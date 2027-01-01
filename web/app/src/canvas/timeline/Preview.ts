@@ -60,6 +60,8 @@ export class Preview {
   /** The clip that plays after this one, at its first frame: at the seam it only has to start (cl-1948). */
   private ahead: Ahead | null = null
   private audioOff = new Map<HTMLVideoElement, () => void>()
+  /** By a file's path, the address of the light copy that's played in its place; null while that is made. */
+  private light = new Map<string, string | null>()
 
   /** The player whose playhead this one follows, silent: what lies over a film's own row (`coverOf`). */
   private lead: Preview | null
@@ -118,7 +120,10 @@ export class Preview {
     if (this.lead) video.muted = true
     else this.audioOff.set(video, bindPlayerAudio(video))
     video.onseeked = () => this.seeked(video)
-    video.onloadeddata = () => this.seeked(video)
+    video.onloadeddata = () => {
+      this.blind(video)
+      this.seeked(video)
+    }
     video.onplaying = () => {
       this.seeked(video)
       const place = this.place()
@@ -132,10 +137,41 @@ export class Preview {
     video.onerror = () => {
       if (video !== this.video) return
       // Bytes this browser can't decode, it can't. Bytes that didn't come are Calcifer's to fix by coming back.
-      if (video.getAttribute("src") && video.error?.code !== MediaError.MEDIA_ERR_NETWORK) this.failed.set("This browser can't play it")
+      if (video.getAttribute("src") && video.error?.code !== MediaError.MEDIA_ERR_NETWORK) this.cant()
     }
     holder.append(video)
     return video
+  }
+
+  /** A browser that has the sound's format and not the picture's plays on without one, and calls it no error. */
+  private blind(video: HTMLVideoElement) {
+    if (video === this.video && !video.videoWidth && this.light.has(this.loaded ?? "")) this.cant()
+  }
+
+  private cant() {
+    this.failed.set(this.light.get(this.place()?.clip.path ?? "") === null ? "This browser can't play it. Cozy is making a copy that it can" : "This browser can't play it")
+  }
+
+  /** `path` is played by `copy` from now on, null while that is made, undefined: by itself. What plays goes on as it is. */
+  lighten(path: string, copy: string | null | undefined) {
+    if (this.light.get(path) === copy) return
+    if (copy === undefined) this.light.delete(path)
+    else this.light.set(path, copy)
+    const { video } = this, playing = this.playing.get(), open = this.loaded === path
+    const blind = open && video && video.readyState >= HTMLMediaElement.HAVE_METADATA && !video.videoWidth
+    // What's said of a clip stands as long as it's shown, though its video was let go.
+    const failed = this.place()?.clip.path === path && Boolean(this.failed.get() !== null || blind)
+    if (!this.holder || (!failed && (!open || playing))) return
+    if (!copy) {
+      if (failed) this.cant()
+      return
+    }
+    const frame = this.frame.get()
+    this.stop()
+    this.failed.set(null)
+    if (!playing) this.seek(frame)
+    else if (this.lead) this.keepUp()
+    else this.play()
   }
 
   private discard(video: HTMLVideoElement, playback: Playback | null) {
@@ -173,7 +209,7 @@ export class Preview {
   /** Puts the `<video>` that was made ready up, if it holds `path` at `at`; the one that was up is the next to be made ready. */
   private swap(path: string, at: number) {
     const { ahead, video, playback, loaded } = this
-    if (!ahead?.playback || ahead.path !== path || ahead.at !== at || ahead.video.error || ahead.video.readyState < HTMLMediaElement.HAVE_METADATA) return
+    if (!ahead?.playback || ahead.path !== path || ahead.at !== at || ahead.video.error || ahead.video.readyState < HTMLMediaElement.HAVE_METADATA || !ahead.video.videoWidth) return
     if (video) {
       video.pause()
       video.style.visibility = "hidden"
@@ -187,7 +223,7 @@ export class Preview {
   }
 
   private addressOf(path: string, projectId: string): string {
-    return path.startsWith("blob:") ? path : this.client.file(projectId, path)
+    return path.startsWith("blob:") ? path : this.light.get(path) ?? this.client.file(projectId, path)
   }
 
   /** Which picture belongs at the playhead: a file, and its second. */
@@ -352,7 +388,8 @@ export class Preview {
     if (!this.holder || !this.projectId) return false
     this.live.set(true)
     const video = (this.video ??= this.element(this.holder))
-    if (this.loaded !== path) {
+    // One that failed is opened again, which says so again, or plays it by now.
+    if (this.loaded !== path || video.error) {
       this.playback?.stop()
       this.playback = null
       this.loaded = path
@@ -364,7 +401,11 @@ export class Preview {
       }
       this.playback = opened
     }
-    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) return true
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      // Open already, and played or moved again: what was said of it was taken back.
+      this.blind(video)
+      return true
+    }
     return new Promise((done) => {
       const settle = (ready: boolean) => {
         video.removeEventListener("loadedmetadata", yes)
@@ -439,7 +480,7 @@ export class Preview {
     this.ready.set(true)
   }
 
-  /** Freeze the current frame for "Remember this view (B)". Throws on gaps or while a seek is still pending. */
+  /** The frame that's shown, for "Remember this view (B)". Throws on gaps or while a seek is still pending. */
   capture(): { png: Promise<Blob>; frame: number; aspect: number } {
     const place = this.place()
     if (!place || !place.clip.path || place.clip.missing) {
@@ -471,6 +512,14 @@ export class Preview {
     )
     if (!liveVideo && !hasStill) {
       throw new Error("Wait for the video frame to appear.")
+    }
+    // Of a saved video Calcifer takes it, at that second and as large as the video: what's played can be a light copy, and a still is only as
+    // large as it's shown.
+    const { path, sha256 } = place.clip
+    if (!isStill(place.clip) && sha256 && !path.startsWith("blob:") && this.projectId) {
+      const [width, height, at] = liveVideo && video ? [video.videoWidth, video.videoHeight, video.currentTime] : [frozen!.width, frozen!.height, kept!.at]
+      const taken = this.client.transport.fetch(this.client.picture(this.projectId, sha256, at))
+      return { png: taken.then((answer) => (answer.ok ? answer.blob() : Promise.reject(new Error("Could not read the video frame.")))), frame: this.frame.get(), aspect: width / height }
     }
     const out = document.createElement("canvas")
     if (liveVideo && video) {

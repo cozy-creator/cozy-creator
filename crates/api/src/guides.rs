@@ -489,8 +489,8 @@ fn examples(package: &str, guide: Option<&str>) -> Option<String> {
 }
 
 /// All there is to know of a built-in model for whoever writes its boxes: how its prompts are written, what it can do and be set to, or what its
-/// `function` can alone, and whole examples. `asked` is its name, a tool of it, or another name it goes by. None: there's no such model.
-pub fn whole(asked: &str, function: Option<&str>) -> Option<String> {
+/// `functions` can alone, and whole examples. `asked` is its name, a tool of it, or another name it goes by. None: there's no such model.
+pub fn whole(asked: &str, functions: &[&str]) -> Option<String> {
     let plain = node::plain(asked.trim()).trim_start_matches("_/");
     let package = plain.split('/').next().unwrap_or(plain);
     let builtin = builtins::find(package).or_else(|| builtins::find(&package_query_for_lineage(canonical_lineage_id(package)?)))?;
@@ -499,7 +499,7 @@ pub fn whole(asked: &str, function: Option<&str>) -> Option<String> {
         Some(PromptForm::H3Sections) => for_plain_text(builtin.package, guide),
         _ => for_the_assistant(&guide),
     }).map(|guide| format!("## How its prompts are written\n\n{guide}"));
-    let settings = crate::calcifer::node::settings(builtin.package, function).map(|settings| format!("## What it can do, and its settings\n\n{settings}"));
+    let settings = crate::calcifer::node::settings(builtin.package, functions).map(|settings| format!("## What it can do, and its settings\n\n{settings}"));
     let examples = examples(builtin.package, guide.as_deref()).map(|examples| format!("## Whole examples\n\n{examples}"));
     let parts: Vec<String> = [form, settings, examples].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| format!("# {}\n\n{}", builtin.title(), parts.join("\n\n")))
@@ -668,7 +668,7 @@ mod tests {
         // H3's guide has a form of its own (`for_plain_text`).
         let own_form = |builtin: &&builtins::BuiltinPackage| builtin.spec.prompt_guide.is_some() && builtin.spec.prompting.form != Some(PromptForm::H3Sections);
         for builtin in builtins::all().iter().filter(own_form) {
-            let whole = whole(builtin.package, None).unwrap();
+            let whole = whole(builtin.package, &[]).unwrap();
             for own in ["human_prompt", "available_assets", "`references`", "\"references\"", "`params`", "\"params\"", "ONLY** one valid JSON", "role: \"edit\"", "edit_asset", "`<id>`", "`<group>`", ".front>", "emantic asset", "`prompt` as", "into `prompt`"] {
                 assert!(!whole.contains(own), "{}: {own}\n{whole}", builtin.package);
             }
@@ -679,7 +679,7 @@ mod tests {
                 assert_eq!(whole.contains(edits), builtin.spec.prompting.edit_first, "{}: {edits}", builtin.package);
             }
         }
-        assert!(whole("ideogram-4-6", None).unwrap().contains("```\n{\n  \"high_level_description\""));
+        assert!(whole("ideogram-4-6", &[]).unwrap().contains("```\n{\n  \"high_level_description\""));
     }
 
     #[test]
@@ -771,13 +771,18 @@ mod tests {
     /// Whoever writes H3's prompt as text reads nothing of the object its rewriter answers with, and all of the form.
     #[test]
     fn a_guide_for_plain_text_asks_for_no_object() {
-        let guide = whole("minimax-h3", Some("generate")).unwrap();
+        let guide = whole("minimax-h3", &["generate"]).unwrap();
         for gone in ["JSON object", "human_prompt", "available_assets", "inferable", "\"references\"", "<ashlyn.body>", "exactly these three keys", "exactly these six keys", "a list with one entry"] {
             assert!(!guide.contains(gone), "{gone}");
         }
-        for there in ["exactly these three sections", "exactly these six sections", "`retention_analysis`", "`<d>[Language] ...</d>`", "### minimax-h3/generate", "`<Motion:Name>`", "## Whole examples"] {
+        for there in ["exactly these three sections", "exactly these six sections", "`retention_analysis`", "`<d>[Language] ...</d>`", "### minimax-h3/generate", "`<pickup:Name>`", "## Whole examples"] {
             assert!(guide.contains(there), "{there}: {guide}");
         }
-        assert!(!guide.contains("### minimax-h3/retake") && whole("minimax-h3", None).unwrap().contains("### minimax-h3/retake"));
+        // What changes a clip that's there stands with those functions, and not where new shots are written.
+        let (clip, all) = (whole("minimax-h3", &["edit", "retake", "upscale"]).unwrap(), whole("minimax-h3", &[]).unwrap());
+        for of_a_clip in ["### minimax-h3/retake", "`<plate:Name>`", "`<Motion:Name>`", "`<Swap:Name>`", "`<Upscale:Name>`"] {
+            assert!(!guide.contains(of_a_clip) && clip.contains(of_a_clip) && all.contains(of_a_clip), "{of_a_clip}");
+        }
+        assert!(!clip.contains("### minimax-h3/generate"));
     }
 }
