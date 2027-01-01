@@ -1177,7 +1177,8 @@ impl Planning<'_> {
             // `<pickup:Quay>`: the box it goes on from (`Doc::picks_up`).
             .chain(tool.pickup.iter().map(|_| ToolSlot { field: "pickup".into(), accept: Some("video".into()), multiple: false }))
             .collect();
-        let words = tool.workflows.iter().chain(api::workflow::finishing()).filter(|_| tool.function.is_empty());
+        // A model's words, or a function's own.
+        let words = tool.workflows.iter().chain(api::workflow::finishing().iter().filter(|_| tool.function.is_empty()));
         self.keywords = words.map(|flow| flow.workflow.keyword.clone()).collect();
         if tool.function.is_empty() {
             self.keywords.extend(self.installed.iter().cloned());

@@ -80,7 +80,7 @@ fn collect(
     match field.ty {
         FieldType::Prompt | FieldType::Words | FieldType::Slot => {
             let prose = field.ty != FieldType::Slot;
-            let default_expected = match field.ty {
+            let mut default_expected = match field.ty {
                 FieldType::Slot => vec![field.accept.clone().unwrap_or_else(|| "file".into())],
                 FieldType::Words => vec![TEXT.to_owned()],
                 _ => {
@@ -91,6 +91,11 @@ fn collect(
                     kinds
                 }
             };
+            // Words may name what the tool works on, which its own field holds.
+            if prose {
+                let works_on = tool_fields.iter().filter(|f| f.ty == FieldType::Slot && f.required);
+                default_expected.extend(works_on.filter_map(|f| f.accept.clone()));
+            }
             for raw in graph::mentions(value.as_str().unwrap_or_default()) {
                 let slot_expected = if field.ty == FieldType::Prompt
                     && let Some(read) = graph::mention(raw)

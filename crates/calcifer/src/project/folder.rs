@@ -4540,16 +4540,16 @@ impl Folder {
     /// Live-set check and DB update happen atomically inside `self.act()`, and disk unlinks run strictly after commit.
     pub(crate) fn drop_unused(&self, sha256s: &[String]) -> Result<(), Error> {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
-        let paths: Vec<(String, PathBuf)> = self.act(|| {
+        let (paths, unused) = self.act(|| {
             let lock = self.lock()?;
             let mut named = lock.recorded();
             named.extend(lock.walk.landing.iter().map(|row| row.sha256.clone()));
             if sha256s.iter().any(|digest| !named.contains(digest)) {
                 super::media_refs::retain(&super::Doc::load(self)?, &lock, &mut named);
             }
-            let unused: Vec<String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).cloned().collect();
+            let unused: BTreeSet<String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).cloned().collect();
             if unused.is_empty() {
-                return Ok(vec![]);
+                return Ok((vec![], unused));
             }
             let paths: Vec<(String, PathBuf)> = unused
                 .iter()
@@ -4564,19 +4564,15 @@ impl Folder {
                 })?;
             }
             self.update_lock(|lock| lock.files.retain(|sha256, _| !unused.contains(sha256)))?;
-            Ok(paths)
+            Ok((paths, unused))
         })?;
         if !paths.is_empty() {
             let dir = self.dir.join(FILES);
             let before_files = super::stamp(&dir);
             let mut sizes = self.shared.file_sizes.lock().unwrap_or_else(|e| e.into_inner());
-            for (rel, at) in &paths {
-                sizes.remove(rel);
-                if std::fs::symlink_metadata(at).is_ok_and(|meta| meta.file_type().is_file()) {
-                    let _ = std::fs::remove_file(at);
-                }
-            }
+            paths.iter().for_each(|(rel, _)| drop(sizes.remove(rel)));
             drop(sizes);
+            super::purge::forget_files(&self.dir, &unused, &paths.into_iter().map(|(_, at)| at).collect::<Vec<_>>());
             let mut held = self.shared.held.lock();
             if let Some(held) = held.as_mut() {
                 if held.files == before_files {
@@ -5188,9 +5184,15 @@ mod audit_tests {
         assert_eq!(lands(8, "the same bytes"), both);
         let next = lands(7, "the next revision");
         assert!(both.exists() && next.exists());
+        // What's made of a file goes with it.
+        let light = |of: &Path| dir.path().join(".thumbs").join(format!("{}-light.mp4", of.file_stem().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(dir.path().join(".thumbs")).unwrap();
+        [&both, &next].map(|of| std::fs::write(light(of), b"its copy").unwrap());
+        let last = lands(7, "the last revision");
+        assert!(last.exists() && !next.exists() && !light(&next).exists() && light(&both).exists());
         // Only the last to let go of it takes it along.
         lands(8, "another revision");
-        assert!(!both.exists() && next.exists());
+        assert!(!both.exists() && !light(&both).exists() && last.exists());
     }
 
     #[test]

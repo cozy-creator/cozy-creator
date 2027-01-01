@@ -219,12 +219,22 @@ pub(super) fn end_with_this_process(command: &mut Command) -> io::Result<()> {
     if gettid() != getpid() {
         return Err(io::Error::other("only what the main thread starts ends with the process"));
     }
+    end_with_this_thread(command, Signal::TERM);
+    Ok(())
+}
+
+fn end_with_this_thread(command: &mut Command, signal: Signal) {
     let parent = getpid().as_raw_nonzero().get() as u32;
     // SAFETY: `arm` is async-signal-safe, and the error made here doesn't allocate.
     unsafe {
-        command.pre_exec(move || if arm(parent, Signal::TERM)? { Ok(()) } else { Err(Errno::SRCH.into()) });
+        command.pre_exec(move || if arm(parent, signal)? { Ok(()) } else { Err(Errno::SRCH.into()) });
     }
-    Ok(())
+}
+
+/// See `super::spawn_tied`.
+pub(super) fn spawn_tied(command: &mut Command) -> io::Result<(std::process::Child, ())> {
+    end_with_this_thread(command, Signal::KILL);
+    Ok((command.spawn()?, ()))
 }
 
 /// The one place that arms a parent-death signal: `signal` comes once the thread that forked this process ends. `false` if `parent` was

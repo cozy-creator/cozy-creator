@@ -23,6 +23,7 @@ import { isJoining } from "./exportFilm"
 import { allClips, asPlanned, boxOf, broughtBack, clipAt, clipOf, clockAt, closed, coverOf, cutFields, type CutSettings, cutShape, filmAspect, filmOwed, frameAt, GONE, heldToTakes, indexAt, inSteps, isCutNow, isStill, lay, lengthOf, letGo, mention, named, ownClips, ownOf, type Placed, plannedOf, type Pulled, putInto, resized, type Row, rowsOf, sameRows, rulerLabel, sameCut, snapped, span, split, takenOut, tidied, trimmedIn, trimmedOut, without, withPlans, xOf } from "./model"
 import { Monitor, pictureIn, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
+import { useLightCopies } from "./light"
 import { Preview } from "./Preview"
 import { CloseInPlace } from "../RenderOnNew"
 import { FilmActions } from "./FilmActions"
@@ -419,6 +420,8 @@ export function VideoEditor({ name, settings, actions }: { name: string; setting
     preview.edit(ownLine, fps)
     over.edit(cover, fps)
   }, [preview, over, ownLine, cover, fps])
+  useLightCopies(preview, ownLine)
+  useLightCopies(over, cover)
   useEffect(
     () => () => {
       preview.stop()

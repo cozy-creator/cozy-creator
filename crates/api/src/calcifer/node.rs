@@ -953,10 +953,10 @@ pub fn words(field: &ToolField) -> String {
 }
 
 /// All that built-in `package` can do and be set to, for whoever writes its boxes: from its own description, so that a new model has it from its
-/// first day. `only`: the settings of that function alone. None: no box runs it.
-pub fn settings(package: &str, only: Option<&str>) -> Option<String> {
+/// first day. `only`: what these functions alone can do and be set to; empty: all. None: no box runs it.
+pub fn settings(package: &str, only: &[&str]) -> Option<String> {
     let builtin = crate::builtins::find(package)?;
-    let tools: Vec<Tool> = builtin.tools();
+    let tools: Vec<Tool> = builtin.tools().into_iter().filter(|tool| only.is_empty() || only.contains(&tool.function.as_str())).collect();
     let interface = builtin.interface();
     let cell = |text: &str| text.replace('|', "/").split_whitespace().collect::<Vec<_>>().join(" ");
     let mut written: Vec<(String, String)> = vec![];
@@ -981,7 +981,7 @@ pub fn settings(package: &str, only: Option<&str>) -> Option<String> {
     let mut out = vec!["| In its words | What it does |".to_owned(), "|---|---|".to_owned()];
     out.extend(written.iter().map(|(how, does)| format!("| {how} | {does} |")));
     let mut told: Vec<String> = vec![];
-    for tool in tools.iter().filter(|tool| if only.is_some() { only == Some(tool.function.as_str()) } else { !tool.function.is_empty() || tools.len() == 1 }) {
+    for tool in tools.iter().filter(|tool| !tool.function.is_empty() || tools.len() == 1) {
         out.push(format!("\n### {}: {}\n", node_of(tool), tool.label));
         if !tool.description.is_empty() {
             out.push(format!("{}\n", cell(&tool.description)));
