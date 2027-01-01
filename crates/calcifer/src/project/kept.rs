@@ -220,6 +220,16 @@ pub(super) struct Before {
     words: String,
 }
 
+/// What the shots that box `i` comes after really showed, each under its name. None: it comes after none, or nobody has looked.
+pub(crate) fn shots_before(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Option<String> {
+    let after = |said: &String| graph::mention(said).filter(|read| read.comes_after()).and_then(|_| doc.mentioned(i, said));
+    let notes = doc.effective_mentions_of(i).iter().filter_map(after).filter_map(|(j, number)| {
+        let notes = take(doc, lock, stand, j, number)?.1.notes().filter(|notes| !notes.trim().is_empty())?;
+        Some(format!("{}: {}", doc.assets[j].name, notes.trim()))
+    }).collect::<Vec<_>>();
+    (!notes.is_empty()).then(|| notes.join("\n\n"))
+}
+
 /// Whether somebody has looked over a take that box `i` comes after.
 pub(super) fn seen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> bool {
     let after = |said: &String| graph::mention(said).filter(|read| read.comes_after()).and_then(|_| doc.mentioned(i, said));

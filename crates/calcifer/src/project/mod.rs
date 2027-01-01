@@ -213,6 +213,7 @@ use folder::{Ask, Coming, Failed, Files, Lock, Pending, Take, Target, Tried, Ver
 use format::{ALL, Doc, Standing, State as Stand, Tool};
 use graph::name_key;
 pub(crate) use host::Package;
+pub(crate) use kept::shots_before;
 use owed::Left;
 use seen::{Look, Seen};
 use host::{Host, Renderer};

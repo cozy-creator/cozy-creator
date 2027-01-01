@@ -76,6 +76,9 @@ pub struct EnhanceInput {
     pub generate_audio: Option<bool>,
     /// Optional source-audio conditioning flag (`true` = condition on source video or `<Audio N>` audio, `false` = ignore source audio).
     pub hear_source_audio: Option<bool>,
+    /// What the shots before this one really showed, as notes. The prompt is written so that what still holds stays.
+    #[cozy(max_length = 65536, prose)]
+    pub shots_before: Option<String>,
     /// Optional model checkpoint override for the underlying rewriter (`mode == "qwen4"` or `"official"`).
     pub checkpoint: Option<String>,
     /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).

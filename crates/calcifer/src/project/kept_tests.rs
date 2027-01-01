@@ -168,7 +168,13 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
         film.searched(4, Ok(None)).await;
         let sent = film.sent(5).await;
         assert_eq!(files(&sent), [json!(folder::hash(&still).unwrap())], "{sent}");
-        assert!(sent["prompt"].to_string().contains("a red scarf in her hand") && !sent["prompt"].to_string().contains("after:"), "{sent}");
+        assert!(sent["prompt"]["references"][0]["asset_type"] == "world_state" && !sent["prompt"].to_string().contains("after:"), "{sent}");
+        // The notes are for who writes the shot out, and not for its model.
+        let told = |film: &Film, name: &str| {
+            let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
+            super::shots_before(&doc, &lock, &doc.stand(&lock), doc.find(name).unwrap())
+        };
+        assert!(told(&film, "Pier").unwrap().starts_with("Quay: <Ines> stands at the left end") && !sent.to_string().contains("red scarf"), "{sent}");
         film.makes(5).await;
         film.is_over().await;
         // Another shot after it: nobody looks again.
@@ -188,7 +194,7 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
         assert_eq!(film.sent(8).await["video"], json!(folder::hash(&second).unwrap()));
         film.searched(8, Ok(None)).await;
         film.searched(9, Ok(None)).await;
-        assert!(files(&film.sent(10).await).is_empty());
+        assert!(files(&film.sent(10).await).is_empty() && told(&film, "Pier").is_some());
         film.makes(10).await;
         film.is_over().await;
         film.api.down().await.unwrap();

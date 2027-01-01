@@ -2063,6 +2063,7 @@ impl<'a> Binder<'a> {
                 duration_s: None,
                 generate_audio: None,
                 hear_source_audio: None,
+                shots_before: None,
             };
             bundle.lock_required_single_reference();
             // What it chose and can't be found is never left out: the person sees which, and nothing is sent.
@@ -2477,9 +2478,10 @@ impl<'a> Binder<'a> {
         let made_by = version.and_then(|version| version.tool.clone()).unwrap_or_default();
         let metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
         let asset_type = asset.asset_type.clone();
-        let description = match version.filter(|_| mention.part == Some(super::kept::ENDED)).and_then(folder::Version::notes) {
-            Some(notes) => format!("How the shot before this one ended, a whole frame of it: take the place, its things, and who stands where from it. Camera, framing and poses are this shot's own. What the shot before really showed, which still holds where the words don't say otherwise: {notes}"),
-            None => asset.description.clone(),
+        // The frame of how the shot before ended says where everything stands. It isn't what the box itself is described as.
+        let (description, asset_type) = match mention.part == Some(super::kept::ENDED) {
+            true => (String::new(), Some("world_state".to_owned())),
+            false => (asset.description.clone(), asset_type),
         };
         Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description, metadata, made_by, own: Some(j) == self.call.own, asset_type, uncut: false }))
     }
