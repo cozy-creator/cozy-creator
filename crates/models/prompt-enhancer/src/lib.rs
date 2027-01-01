@@ -3109,7 +3109,7 @@ N/A";
         let calls = ask("motion_transfer", &clip, " frames 12-36");
         let shown = calls[0]["videos"][0].as_str().unwrap();
         let cut = strassen_media::Mp4Reader::probe(&dir.path().join(shown.replace(':', "-"))).unwrap();
-        assert_eq!((calls.len(), cut.frame_count, cut.width, cut.height), (2, Some(24), 672, 384));
+        assert_eq!((calls.len(), cut.duration_secs, cut.width, cut.height), (2, Some(1.0), 672, 384));
         assert!(calls[1]["prompt"].as_str().unwrap().contains("context_only: true) — what happens in it, in order: The performer kneels. They get up."), "{}", calls[1]["prompt"]);
         let calls = ask("motion_transfer", &clip, "");
         assert_eq!((calls.len(), &calls[0]["videos"]), (2, &json!([format!("sha256:{}", "c".repeat(64))])));

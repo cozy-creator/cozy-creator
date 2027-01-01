@@ -1,10 +1,10 @@
 //! What the person in a clip does, as Qwen4 sees it in the film itself (cr-804): H3 left out a movement that its words didn't name. Shown
 //! sixteen stills instead, or asked without a little thinking, Qwen4 took a full turn for a turn to the left.
-use std::{ops::Range, path::{Path, PathBuf}};
+use std::{ops::Range, path::Path};
 
 use serde_json::{Map, Value, json};
 use strassen::prelude::*;
-use strassen_model::{SPOOL_DIR_RESOURCE_KEY, child_call::spool_child_bytes};
+use strassen_model::child_call::spool_child_bytes;
 
 use crate::SavedChildFile;
 
@@ -30,11 +30,9 @@ pub(crate) fn asked(req: &Request<'_>, digest: String, path: &Path, part: Option
     let (film, saved) = match part {
         None => (digest, vec![]),
         Some(part) => {
-            // In the run's own folder, which is encrypted where its project is.
-            let file = req.host_resource::<PathBuf>(SPOOL_DIR_RESOURCE_KEY).ok_or("the run has no folder of its own")?.join("part.mp4");
-            let cut = strassen_media::cut_to_look_at(path, part, SIDE, &file).map_err(|e| e.to_string()).and_then(|()| std::fs::read(&file).map_err(|e| e.to_string()));
-            let _ = std::fs::remove_file(&file);
-            let cut = spool_child_bytes(req, &cut?, "video/mp4").map_err(|e| e.to_string())?;
+            let cut = strassen_media::cut_to_look_at(path, part, SIDE).map_err(|e| e.to_string())?;
+            // Where a picture made smaller for Qwen4 goes too: the run's own folder.
+            let cut = spool_child_bytes(req, &cut, "video/mp4").map_err(|e| e.to_string())?;
             (cut.digest.clone(), vec![cut])
         }
     };
