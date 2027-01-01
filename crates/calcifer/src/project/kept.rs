@@ -26,6 +26,8 @@ const PICTURE: &str = "picture";
 /// take really showed (cl-1952). The shot after the cut is written from both.
 pub(super) const ENDED: &str = "as_it_ended";
 const NOTES: &str = "notes";
+/// The most characters of a shot's words in that question, which takes 4,096 in all.
+const MOST_WORDS: usize = 2400;
 const EVERYBODY: &str = "The last moment that shows everybody who is in it, whole or nearly so, and most of the place.";
 const MATTERS: &str = "The moment that best shows the thing that matters most for the story: large, whole, sharp and uncovered. No person, and nothing that belongs to the place.";
 const ASKS: &str = "You keep the continuity notes of a film. The next shot is made from your notes by somebody who hasn't seen this one. Write down what the pictures show, \
@@ -266,7 +268,7 @@ impl Walk {
             let whom = format!("how {of} ended");
             let (last, taking) = self.searched(job, name, film, (FRAME_FINDER, ended.asks()), &whom, target, priority).await?;
             let mut whole = Sought { query: MATTERS.into(), from_s: None }.asks();
-            whole.insert("also".into(), json!(format!("{ASKS} The words that the video was made from: {words}")));
+            whole.insert("also".into(), json!(format!("{ASKS} The words that the video was made from: {}", words.chars().take(MOST_WORDS).collect::<String>())));
             let (notes, taking_too) = self.searched(job, name, film, (FRAME_FINDER, whole), &whom, target, priority).await?;
             let notes = notes.result.as_ref().and_then(|said| said.get("answer")?.as_str()).unwrap_or_default().to_owned();
             let access = vault::admit_work(&self.project).await?;
