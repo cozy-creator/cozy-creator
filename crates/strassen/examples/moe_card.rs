@@ -196,35 +196,6 @@ fn speed(card: &Arc<Engine>) {
     }
 }
 
-/// Milliseconds of each launch in one head, waiting after each: `MOE_STAGES=1 moe_card stages`.
-fn stages(card: &Arc<Engine>) {
-    use strassen::exec::cuda_backend::moe_int8::LAPS;
-    let heads = [
-        (Head { name: "Flagship", experts: 256, dim: 512, wide: 2048, picks: 8 }, 114_656),
-        (Head { name: "Preview", experts: 256, dim: 256, wide: 1280, picks: 6 }, 117_333),
-    ];
-    for (head, tokens) in &heads {
-        let rows = if dry() { 9 } else { *tokens };
-        let store = store(head, WeightEncoding::W4a8, 1);
-        let g = graph(&store, head, rows, 1, 8);
-        let mut be = LiveExecBackend::new(Arc::clone(card));
-        be.bind_weight_source(store.clone());
-        let plan = compile_plan_for(&g, &be, &budget(28 << 30)).unwrap().primary().unwrap().clone();
-        let inputs = BTreeMap::from([(g.inputs[0], input(rows, head.dim))]);
-        for i in 0..13 {
-            if i == 3 {
-                LAPS.lock().unwrap().clear();
-            }
-            execute_plan(&g, &plan, &mut be, &inputs).unwrap();
-        }
-        let laps = LAPS.lock().unwrap().clone();
-        println!("STAGES {} w4a8, {tokens} tokens: {:.2} ms in all", head.name, laps.iter().map(|l| l.1).sum::<f64>() / 10.0);
-        if dry() {
-            println!("STAGES   gate and up: none without a card");
-        }
-        laps.iter().for_each(|(name, ms)| println!("STAGES   {name}: {:.2} ms", ms / 10.0));
-    }
-}
 
 fn main() {
     // CARD_DRY=1: a walk through the program without a card.
@@ -236,7 +207,6 @@ fn main() {
             std::process::exit(i32::from(!good));
         }
         Some("speed") => speed(&card),
-        Some("stages") => stages(&card),
         _ => println!("moe_card parity | speed"),
     }
 }
