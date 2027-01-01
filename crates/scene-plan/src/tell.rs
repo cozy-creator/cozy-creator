@@ -183,6 +183,11 @@ impl Teller {
         })
     }
 
+    /// Whether `name`, a person, is in any place now.
+    pub(crate) fn is_somewhere(&self, name: &str) -> bool {
+        found(&self.now().people, name).is_some_and(|person| person.place.is_some())
+    }
+
     fn is_there(&self, name: &str) -> bool {
         pick(&self.state.people, name).is_some() || pick(&self.state.things, name).is_some()
     }

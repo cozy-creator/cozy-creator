@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 scene = { path = "../scene" }
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true, features = ["preserve_order"] }

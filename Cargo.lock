@@ -3690,6 +3690,7 @@ name = "scene-plan"
 version = "0.30.0-dev"
 dependencies = [
  "scene",
+ "serde",
  "serde_json",
 ]
 

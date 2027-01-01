@@ -2,7 +2,8 @@
 //! the JavaScript pattern); and calls that are refused, or go through though they're loosely said.
 use scene::{Pose, Scene};
 use scene_plan::film::Cast;
-use scene_plan::tell::{Call, Teller, View, Where};
+use scene_plan::plan::Plan;
+use scene_plan::tell::{Call, Shot, Teller, View, Where};
 use serde_json::Value;
 
 fn text(v: &Value) -> Option<String> {
@@ -45,38 +46,40 @@ fn call(call: &Value) -> Call {
     }
 }
 
-/// An answer without what the picture shows, which the camera decides.
+/// An answer without what the picture shows, which the camera decides: that sentence, and those on whose head isn't seen.
 fn told(says: &str) -> String {
-    let (before, after) = says.split_once("The picture shows ").map_or((says, ""), |(before, after)| (before, after.split_once(". ").map_or("", |(_, rest)| rest)));
-    let mut rest = after;
-    while let Some((first, more)) = rest.split_once(". ").or_else(|| rest.strip_suffix('.').map(|first| (first, ""))).filter(|(first, _)| first.contains("'s head is hidden by ") || first.ends_with(" is outside the picture")) {
-        rest = more;
+    let Some((before, after)) = says.split_once("The picture shows ") else { return says.to_owned() };
+    // A name can have a full stop in it, so what comes after is known by how it begins.
+    let begins = [" There's no ", " There's nobody ", " Their "];
+    let next = begins.iter().filter_map(|start| after.find(start)).min();
+    let about = |end: &str| after.find(end).map(|at| after[..at].rfind(". ").map_or(0, |from| from + 1));
+    let elsewhere = [" is in ", " isn't in ", " aren't in "].into_iter().filter_map(about).min();
+    let rest = next.into_iter().chain(elsewhere).min().map_or("", |at| &after[at..]);
+    format!("{} {}", before.trim(), rest.trim()).trim().to_owned()
+}
+
+/// The same call as an edit of what's kept.
+fn kept(plan: &mut Plan, one: &Value) -> String {
+    match plan.call(one["name"].as_str().unwrap(), one["args"].as_object().unwrap()) {
+        Ok((next, said)) => {
+            *plan = next;
+            said
+        }
+        Err(why) => format!("Not done: {why}"),
     }
-    format!("{before} {rest}").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn says(teller: &mut Teller, one: &Value) -> String {
     teller.call(&call(one)).unwrap_or_else(|why| format!("Not done: {why}"))
 }
 
-#[test]
-fn twelve_stories_are_told_as_the_pattern_tells_them() {
-    let all: Value = serde_json::from_str(include_str!("stories.json")).unwrap();
-    let (mut wrong, mut places) = (vec![], 0);
-    for story in all["stories"].as_array().unwrap() {
-        let id = story["id"].as_str().unwrap();
-        let mut teller = Teller::default();
-        for (n, one) in story["calls"].as_array().unwrap().iter().enumerate() {
-            let (ours, theirs) = (told(&says(&mut teller, one)), told(one["says"].as_str().unwrap()));
-            if ours != theirs {
-                wrong.push(format!("{id} {n} {} {}:\n  {ours}\n  {theirs}", one["name"], one["args"]));
-            }
-        }
-        let shots = teller.ended();
-        let cast = Cast::of(&shots);
+/// Where the shots have everybody and everything at their beginning and end, beside what the pattern says: what differs, and how many were looked at.
+fn compared(id: &str, shots: &[Shot], theirs: &Value, wrong: &mut Vec<String>) -> usize {
+    let mut places = 0;
+        let cast = Cast::of(shots);
         let scene = Scene { rooms: cast.rooms.clone(), people: cast.people.clone(), things: cast.things.clone(), shots: vec![] }.checked().unwrap();
         let mut from = 0.;
-        for (shot, theirs) in shots.iter().zip(story["shots"].as_array().unwrap()) {
+        for (shot, theirs) in shots.iter().zip(theirs.as_array().unwrap()) {
             let room = cast.places.iter().position(|place| *place == shot.place).unwrap();
             for (when, t) in [("begins", 0.), ("ends", f64::from(shot.seconds) - 0.001)] {
                 let now = scene.places(room, from + t);
@@ -106,6 +109,33 @@ fn twelve_stories_are_told_as_the_pattern_tells_them() {
             }
             from += f64::from(shot.seconds);
         }
+    places
+}
+
+#[test]
+fn twelve_stories_are_told_as_the_pattern_tells_them() {
+    let all: Value = serde_json::from_str(include_str!("stories.json")).unwrap();
+    let (mut wrong, mut places) = (vec![], 0);
+    for story in all["stories"].as_array().unwrap() {
+        let id = story["id"].as_str().unwrap();
+        // Call after call, and as the project keeps it: each call an edit, and the film told anew from what's kept then.
+        let (mut teller, mut plan) = (Teller::default(), Plan::default());
+        for (n, one) in story["calls"].as_array().unwrap().iter().enumerate() {
+            let theirs = told(one["says"].as_str().unwrap());
+            let ours = told(&says(&mut teller, one));
+            if ours != theirs {
+                wrong.push(format!("{id} {n} {} {}:\n  {ours}\n  {theirs}", one["name"], one["args"]));
+            }
+            let kept = told(&kept(&mut plan, one));
+            if kept != theirs {
+                wrong.push(format!("{id} {n} {} {}, kept:\n  {kept}\n  {theirs}", one["name"], one["args"]));
+            }
+        }
+        places += compared(id, &teller.ended(), &story["shots"], &mut wrong);
+        // Written down and read again it's the same film.
+        let again = scene_plan::plan::read(&serde_json::to_value(&plan).unwrap()).unwrap();
+        assert_eq!(again, plan, "{id}");
+        places += compared(&format!("{id}, kept"), &again.film().shots(), &story["shots"], &mut wrong);
     }
     println!("{places} places");
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
@@ -117,11 +147,38 @@ fn what_cannot_be_done_is_said_and_what_is_loosely_said_goes_through() {
     let mut wrong = vec![];
     for one in all["spoiled"].as_array().unwrap().iter().chain(all["eased"].as_array().unwrap()) {
         let mut teller = Teller::default();
-        let last = one["calls"].as_array().unwrap().iter().map(|call| says(&mut teller, call)).last().unwrap();
-        let (ours, theirs) = (told(&last), told(one["last_says"].as_str().unwrap()));
-        if ours != theirs {
-            wrong.push(format!("{}:\n  {ours}\n  {theirs}", one["why"]));
+        let mut plan = Plan::default();
+        let both = one["calls"].as_array().unwrap().iter().map(|call| [says(&mut teller, call), kept(&mut plan, call)]).last().unwrap();
+        let theirs = told(one["last_says"].as_str().unwrap());
+        for (ours, how) in both.iter().map(|ours| told(ours)).zip(["told", "kept"]) {
+            if ours != theirs {
+                wrong.push(format!("{}, {how}:\n  {ours}\n  {theirs}", one["why"]));
+            }
         }
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A finished film changed afterwards, a shot and the beginning: the rest stays, and what it comes to is said.
+#[test]
+fn a_finished_film_is_changed_in_one_place() {
+    let all: Value = serde_json::from_str(include_str!("stories.json")).unwrap();
+    let first = all["stories"].as_array().unwrap().iter().find(|story| story["id"] == all["changed"]["first"]).unwrap();
+    let mut plan = Plan::default();
+    first["calls"].as_array().unwrap().iter().for_each(|one| drop(kept(&mut plan, one)));
+    let before = plan.clone();
+    let mut wrong = vec![];
+    for (n, one) in all["changed"]["then"].as_array().unwrap().iter().enumerate() {
+        let (ours, theirs) = (told(&kept(&mut plan, one)), one["says"].as_str().unwrap());
+        // What a call leaves out the pattern writes as undefined, and it says otherwise that nothing was told.
+        let theirs = told(&theirs.replace(", pose: undefined", "").replace(", from: undefined", "").replace("Tilda,Benno", "Tilda, Benno"));
+        let same = ours.replace("Tilda,Benno", "Tilda, Benno") == theirs || theirs.starts_with("Nothing was told") && ours.contains("what's done in it stays as it was");
+        if !same {
+            wrong.push(format!("{n} {} {}:\n  {ours}\n  {theirs}", one["name"], one["args"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+    let changed: Vec<&String> = before.shots.iter().filter(|(name, shot)| plan.shots.get(*name) != Some(shot)).map(|held| held.0).collect();
+    assert_eq!(changed, ["e", "h"], "one told anew, one taken out");
+    assert_eq!(plan.open, None);
 }
