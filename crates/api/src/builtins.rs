@@ -783,7 +783,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 17);
+        assert_eq!(BUILTINS.len(), 18);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -1379,7 +1379,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 17);
+        assert_eq!(actual_servable.len(), 18);
 
         for target in [
             "_/birefnet",
