@@ -614,7 +614,13 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let said = there.and_then(|held| held.get(&words.field)?.as_str()).filter(|said| !said.trim().is_empty());
         // Given again as they were first written, they lack only what this function has put into them since.
         let plain = |words: &str| without(words, &["pickup", "first_frame", "last_frame", graph::AFTER]);
-        if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty() && said.is_none_or(|said| plain(said) != plain(prompt))) {
+        let given = |words: &Option<String>| words.as_deref().map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned);
+        let (mut short, mut full) = (given(&shot.prompt), given(&shot.expanded));
+        if full.is_none() && short.as_deref().is_some_and(|words| functions::is_full(&tool.package, said.unwrap_or_default(), words)) {
+            full = short.take();
+            notes.push(format!("{name}{}", functions::ITS_PLACE));
+        }
+        if let Some(prompt) = short.as_deref().filter(|prompt| said.is_none_or(|said| plain(said) != plain(prompt))) {
             // Other words, and still what it goes on from, begins on and ends on.
             block.insert(words.field.clone(), with_slots(prompt, said.unwrap_or_default()).into());
             reworded.push(name.clone());
@@ -702,8 +708,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
             did.push(name.clone());
         }
         let mut node = Map::from_iter([(id, Value::Object(block))]);
-        if let Some(full) = shot.expanded.as_deref().map(str::trim).filter(|full| !full.is_empty()) {
-            expanded.push((name.clone(), full.to_owned()));
+        if let Some(full) = full {
+            expanded.push((name.clone(), full));
         }
         if there.is_some() {
             node.insert("rev".into(), rev.clone().into());

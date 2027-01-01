@@ -1215,6 +1215,16 @@ fn unnamed<'a>(fields: Option<&Value>, boxes: impl Iterator<Item = &'a str>) -> 
     notes
 }
 
+/// Whether `given`, words for a box of `package`'s, are its full text and no other short one: they stand in the form that its model's guide asks for,
+/// and the `short` ones it has don't. Whichever function they come by, the short ones stay, with what they begin on and go on from.
+pub(super) fn is_full(package: &str, short: &str, given: &str) -> bool {
+    let in_form = |words: &str| ::api::guides::written_in_form(package, words);
+    !short.trim().is_empty() && !in_form(short) && in_form(given)
+}
+
+/// Said of it, after the box's name.
+pub(super) const ITS_PLACE: &str = "'s `prompt` stays short: what you gave for it is in its model's own form, so it's kept as its full text.";
+
 fn lines(said: &[Said]) -> String {
     said.iter().map(|said| if said.path.is_empty() { said.message.clone() } else { format!("{}: {}", said.path, said.message) }).collect::<Vec<_>>().join("\n")
 }
