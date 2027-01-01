@@ -28,9 +28,10 @@ const SAMPLE_RATE: u32 = 44_100;
 const MAX_WORDS: u32 = 7000;
 const NOT_WANTED: &str = include_str!("../assets/not_wanted.txt");
 
-/// The decoder's tiles: pixels along the side and how many of them two tiles share; latent frames that each adds and shares.
+/// The decoder's tiles: pixels along the side and how many of them two tiles share; latent frames that each adds and shares. With three
+/// shared, every picture is within 38 dB of the clip decoded at once; the maker's cut, seven with one more on each side, comes to 29.
 const TILE: (usize, usize) = (768, 64);
-const WINDOW: (usize, usize) = (7, 1);
+const WINDOW: (usize, usize) = (7, 3);
 /// Rows of sound decoded at once, and how many more on each side.
 const SOUNDS: (usize, usize) = (128, 16);
 
