@@ -462,6 +462,14 @@ fn chosen_settings(raw: &str, specs: &[InferableParamSpec]) -> Option<BTreeMap<S
     Some(specs.iter().filter_map(|spec| Some((spec.name.clone(), sanitize_param_value(said.get(&spec.name)?, spec)?))).collect())
 }
 
+/// Said before the notes of what the shots before really showed (`evidence/cl-1952`: with them and a frame 0.98 of what should stay stayed, 0.30 without).
+const SHOTS_BEFORE: &str = "What the shots before this one really showed. Keep what still holds and can be seen here: the place and what stands where, who stands where and faces which way, \
+    clothes and what has changed on them, how things look, the people around, light, mood. Write it as part of this scene, and don't speak of other shots: its model sees this prompt alone. \
+    Where a picture called as_it_ended is there, the place in it is partially_preserved: its things, where they are and the light are kept, while camera position, framing, poses and actions are newly set by this shot. \
+    What's shown by one called at_its_best is fully_preserved in shape, material, colours and marks, and nobody's place is taken from it. Begin with where the camera stands in the place, beside whom or what, how near, how high, \
+    which way it looks; then, in one sentence of its own, who is left and who is right, who is near and who is far, as seen from there. If it stands on another side than in the frame, left and right change round. Describe nothing that can't be seen from there. \
+    The human prompt wins where it says otherwise.\n";
+
 /// `bundle` with each setting as it will be made: `chosen`, else its tool's own. Nothing is left to choose in it, and what the kind of edit
 /// needs is asked of the references.
 fn with_settings(mut bundle: PromptBundle, chosen: &BTreeMap<String, Value>) -> PromptBundle {
@@ -544,6 +552,12 @@ fn build_qwen4_user_prompt(
             out.push('\n');
         }
         out.push('\n');
+    }
+
+    if let Some(notes) = bundle.shots_before.as_deref().map(str::trim).filter(|notes| !notes.is_empty()) {
+        out.push_str(SHOTS_BEFORE);
+        out.push_str(&notes.replace("<__media__>", ""));
+        out.push_str("\n\n");
     }
 
     let selectable_ids = bundle.selectable_asset_ids();
@@ -1281,6 +1295,7 @@ pub mod ops {
                 duration_s: canonical.duration_s,
                 generate_audio: canonical.generate_audio,
                 hear_source_audio: canonical.hear_source_audio,
+                shots_before: input.shots_before.clone(),
             };
             let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
             let system = build_qwen4_system_prompt(&guide);

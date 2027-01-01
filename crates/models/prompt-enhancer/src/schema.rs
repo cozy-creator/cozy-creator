@@ -447,6 +447,7 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
+            shots_before: None,
         }
     }
 

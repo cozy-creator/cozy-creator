@@ -776,12 +776,12 @@ impl Film {
         let run = self.run(number).await;
         let outcome = match picture {
             Err(()) => json!({"status": "failed"}),
-            Ok(None) => json!({"status": "succeeded", "result": {"of": [], "why": ["It isn't there."]}, "outputs": []}),
+            Ok(None) => json!({"status": "succeeded", "result": {"of": [], "why": ["It isn't there."], "answer": NOTED}, "outputs": []}),
             Ok(Some(picture)) => {
                 let bytes = std::fs::read(picture).unwrap();
                 self.told.made.lock().unwrap().insert((run.sent_id().as_str().to_owned(), "pictures".to_owned()), bytes.clone().into());
                 let still = json!({"output": "pictures", "index": 1, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(picture).unwrap(), "media_type": "image/png"});
-                json!({"status": "succeeded", "result": {"of": [0], "at_s": [1.0], "why": [SEEN]}, "outputs": [still]})
+                json!({"status": "succeeded", "result": {"of": [0], "at_s": [1.0], "why": [SEEN], "answer": NOTED}, "outputs": [still]})
             }
         };
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
@@ -792,6 +792,9 @@ impl Film {
 
     fn warnings(&self) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().versions.last().unwrap().warnings.clone() }
 }
+
+/// What a search answers that was asked for notes too.
+pub(super) const NOTED: &str = "Thing: copper lantern. People: <Ines> stands at the left end of the quay, barefoot, a red scarf in her hand. Things: a copper lantern with a dented lid, on the ground. As it ends: she looks at the water.";
 
 /// What a search says of the frame it found.
 pub(super) const SEEN: &str = "A heron stands on the third bollard.";

@@ -1839,6 +1839,9 @@ pub(crate) fn build_bundle_enhancer_input(
     if let Some(generate_audio) = bundle.generate_audio {
         input.insert("generate_audio".into(), Value::Bool(generate_audio));
     }
+    if let Some(notes) = &bundle.shots_before {
+        input.insert("shots_before".into(), json!(notes));
+    }
     if let Some(hear_source_audio) = bundle.hear_source_audio {
         input.insert("hear_source_audio".into(), Value::Bool(hear_source_audio));
     }
@@ -2114,7 +2117,7 @@ pub(crate) fn compile_project_bundle(
     if ::api::guides::written_in_form(call.package, &human_prompt) {
         return Ok(None);
     }
-    let bundle = build_prompt_bundle(
+    let mut bundle = build_prompt_bundle(
         call.package,
         call.callable,
         primary_field,
@@ -2127,6 +2130,7 @@ pub(crate) fn compile_project_bundle(
         pinned_references,
         &empty_kinds,
     );
+    bundle.shots_before = call.own.and_then(|i| crate::project::shots_before(call.doc, call.lock, call.stand, i));
     Ok(Some((bundle, canon)))
 }
 
@@ -2382,6 +2386,7 @@ fn build_prompt_bundle(
         duration_s: canon.duration_s,
         generate_audio: canon.generate_audio,
         hear_source_audio: canon.hear_source_audio,
+        shots_before: None,
     };
     bundle.lock_required_single_reference();
     bundle

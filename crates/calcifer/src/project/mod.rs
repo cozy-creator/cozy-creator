@@ -215,6 +215,7 @@ use folder::{Ask, Coming, Failed, Files, Lock, Pending, Take, Target, Tried, Ver
 use format::{ALL, Doc, Standing, State as Stand, Tool};
 use graph::name_key;
 pub(crate) use host::Package;
+pub(crate) use kept::shots_before;
 use owed::Left;
 use seen::{Look, Seen};
 use host::{Host, Renderer};
@@ -2526,6 +2527,7 @@ fn node_of(doc: &Doc, i: usize) -> Node {
         name: asset.name.clone(),
         spec: hex::encode(Sha256::digest(said)),
         reads: doc.upstream[i].clone(),
+        after: asset.reads.iter().filter(|read| read.only_after()).map(|read| read.asset).collect(),
         free: doc.tool(i).is_some(),
         shot: video && doc.tool(i).is_none(),
         video,
@@ -8758,10 +8760,20 @@ impl Walk {
         }
         // A picture kept of a take is looked for in the new one first, and then this is read again.
         let owed = kept::owed(doc, lock, stand, i);
-        if !owed.is_empty() {
+        // A shot after a cut is written from what the one before it showed.
+        // Words that go as they are need nothing of it.
+        let as_written = || asset.skips_rewrite() || crate::toolbox::installed_tool(&self.host.api(), &doc.target(i)).is_some_and(|tool| {
+            asset.typed().get(format::PROMPT).and_then(Value::as_str).is_some_and(|words| ::api::guides::written_in_form(&tool.package, &timeline_plan::without(words, &timeline_plan::LINKS)))
+        });
+        let before = Some(kept::unseen(doc, lock, stand, i)).filter(|before| !before.is_empty() && !as_written()).unwrap_or_default();
+        if !owed.is_empty() || !before.is_empty() {
             member.leave();
             let priority = next.take.as_ref().map(folder::Take::priority).unwrap_or_default();
-            return match self.finds_again(&key, &name, &owed, &target, priority).await {
+            let looked = async {
+                self.finds_again(&key, &name, &owed, &target, priority).await?;
+                self.looks_over(&key, &name, &before, &target, priority).await
+            };
+            return match looked.await {
                 Err(error) if error.code == CANCELED => self.folder().update_walk(|walk| walk.leaves(&key, Left::Canceled)).map(drop),
                 Err(error) if error.code != UNMADE => Err(error),
                 _ => {
@@ -9206,6 +9218,14 @@ impl Walk {
                 typed: (active_enhanced.as_ref())
                     .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
                     .map(|typed| crate::enhance::typed_words(&typed.payload, &bound.payload))
+                    .map(|mut typed| {
+                        // What it comes after is spelled out for its model, and kept as it stands in the box.
+                        let as_typed = fields.get(format::PROMPT).and_then(Value::as_str).filter(|words| graph::mentions(words).into_iter().filter_map(graph::mention).any(|read| read.comes_after()));
+                        if let (Some(words), Some(held)) = (as_typed, typed.get_mut(format::PROMPT)) {
+                            *held = words.to_owned();
+                        }
+                        typed
+                    })
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
                 inferred_params: inferred_params.clone(),

@@ -36,7 +36,7 @@ Each shot names those of the storyboard that are in it, and is otherwise written
 - **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
 - **last_picture:** it begins on the last picture of an earlier shot.
 - **meets:** the shot before ends on this one's `picture`, so write that one so that it gets there, and this one begins on it. It holds however often either is made anew. The movement begins afresh there, so let it come to rest in that moment.
-- **same_place:** a cut to another angle. Its `picture` is that angle's box, and its words name the same `<Place>` and people.
+- **same_place:** a cut to another angle. Say where the camera stands by a person, `behind Greta, over her shoulder`: a side named by the room, such as the back wall, mostly isn't taken. Its `picture` is that angle's box, and its words name the same `<Place>` and people.
 - **new_place:** the story goes somewhere else.
 
 A shot begins on its angle's picture, given as its `picture` (a box of the storyboard, by its name), or goes on from the shot before, never both: only with goes_on do its words say that the take goes on without a cut. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that. Coming back to a scene later, also after others, takes its newest picture, never a new idea of the place.

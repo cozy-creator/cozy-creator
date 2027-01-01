@@ -10,6 +10,9 @@ pub fn is_name(text: &str) -> bool {
     !text.is_empty() && text.chars().all(in_a_name)
 }
 
+/// The slot that no model has: what a shot comes after.
+pub const AFTER: &str = "after";
+
 /// The semantic role of a mention: a plain `<name>` reference, an `<edit:name>` edit target,
 /// or an interface-driven `<slot:name>` attachment targeting a tool's declared media slot
 /// (e.g. `<first-frame:hero>`, `<last-frame:end>`, `<plate:clip>`, `<mask:cutout>`).
@@ -166,6 +169,11 @@ impl Mention<'_> {
 
     pub fn slot_key(&self) -> Option<String> {
         self.role.slot_key()
+    }
+
+    /// `<after:Quay>`: a shot after a cut, written from what Quay showed. Its model is given nothing by it.
+    pub fn comes_after(&self) -> bool {
+        matches!(self.role, MentionRole::Slot(raw) if raw.eq_ignore_ascii_case(AFTER))
     }
 
     /// The prefix written before the box name: `"edit:"`, `"<slot>:"`, or `""`.
