@@ -24,14 +24,14 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Folder, Lock},
-    format::{self, Doc, ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
+    format::{self, Doc, ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, SCENE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
     graph::name_key,
     written::{Boxed, Written},
 };
 use crate::{api::{Api, Refusal}, store::RunJournal as _};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 13] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
+const OWN: [&str; 14] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SCENE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]
@@ -44,6 +44,7 @@ pub(super) struct View {
     /// Semantic asset category (`character`, `prop`, `environment`), when tagged.
     pub asset_type: Option<String>,
     pub video_timeline: Option<Value>,
+    pub scene: Option<Value>,
     /// Its tool as its box writes it.
     pub tool: Option<String>,
     pub description: String,
@@ -92,6 +93,7 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
         id: boxed.id.clone(),
         kind: node::kind_of(media, plain.as_deref()).to_owned(),
         video_timeline: held.get(VIDEO_TIMELINE).cloned(),
+        scene: held.get(SCENE).cloned(),
         asset_type: format::asset_type(held.get(ASSET_TYPE)).ok().flatten().map(str::to_owned),
         text: (media == TEXT && tool.is_none()).then(|| text(TEXT).unwrap_or_default()),
         tool,
@@ -209,19 +211,31 @@ impl Take<'_> {
     }
 }
 
+/// The file of `version` that people mean by it, if it's on this computer.
+fn file_of(version: &folder::Version, lock: &Lock, dir: &FsPath) -> Option<String> {
+    let file = lock.files.get(version.main()?).filter(|file| file.here)?;
+    Some(folder::safe_file_path(dir, &file.path)?.to_string_lossy().into_owned())
+}
+
+/// A shot's film as a take read in full.
+pub(super) async fn film(api: &Arc<Api>, project: &Arc<super::Project>, film: &folder::Version, lock: &Lock) -> Result<Value, Error> {
+    let mut take = Take {
+        number: Some(folder::shown(film.number)), state: "done", file: file_of(film, lock, &project.folder.dir), id: &film.id,
+        run: film.run, why: None, landed: Some((film, lock)), upscales: vec![], prompt_read: None,
+    };
+    take.prompt_read = prompt_read(api, project, &take).await?;
+    Ok(take.value(true))
+}
+
 /// Asset `name`'s takes: each version that landed, then what runs and what waits.
 pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [TakeNow]) -> Vec<Take<'a>> {
     let held = lock.asset(name);
     let mut takes: Vec<Take<'_>> = held.into_iter().flat_map(|held| &held.versions)
         .map(|version| {
-            let file_of = |version: &folder::Version| version.main().and_then(|hash| lock.files.get(hash))
-                .filter(|file| file.here)
-                .and_then(|file| folder::safe_file_path(dir, &file.path))
-                .map(|path| path.to_string_lossy().into_owned());
-            let file = file_of(version);
+            let file = file_of(version, lock, dir);
             let picked = held.and_then(|held| held.picked(version)).map(|upscale| &upscale.id);
             let upscales = held.map(|held| held.upscales(version, &lock.files)).unwrap_or_default().into_iter().map(|(upscale, of)| json!({
-                "id": upscale.id, "size": of.size, "nth": of.nth, "tool": upscale.tool, "seed": upscale.seed, "file": file_of(upscale), "picked": picked == Some(&upscale.id),
+                "id": upscale.id, "size": of.size, "nth": of.nth, "tool": upscale.tool, "seed": upscale.seed, "file": file_of(upscale, lock, dir), "picked": picked == Some(&upscale.id),
             })).collect();
             Take {
                 number: Some(version.number), state: if version.is_failed() { "failed" } else { "done" }, file, id: &version.id,
@@ -275,6 +289,9 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     node.insert("kind".to_owned(), json!(view.kind));
     if let Some(plan) = &view.video_timeline {
         node.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(plan));
+    }
+    if let Some(scene) = &view.scene {
+        node.insert(SCENE.to_owned(), scene.clone());
     }
     if let Some(asset_type) = &view.asset_type {
         node.insert(ASSET_TYPE.to_owned(), json!(asset_type));

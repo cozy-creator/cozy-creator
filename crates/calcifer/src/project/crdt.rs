@@ -988,6 +988,10 @@ impl Document {
 
     /// Those of them that are `asked` for. A project is read with each change, so this looks through it where it stands and copies nothing.
     pub(super) fn purged_among(&self, asked: impl Fn(&String) -> bool) -> Result<BTreeSet<String>, Error> {
+        // A moment that a chat was shown goes with the film it's from, so that's looked for too.
+        let moments = self.moments_shown(&asked);
+        let only = asked;
+        let asked = |file: &String| only(file) || moments.iter().any(|(_, film)| film == file);
         let (mut purged, mut media, mut used) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
         // What chats saw: those that are gone, and the others.
         let (mut saw, mut seen) = (BTreeSet::new(), Vec::new());
@@ -1031,7 +1035,24 @@ impl Document {
         if !media.is_empty() {
             purged.extend(self.unnamed_by_edits(media)?);
         }
+        let with_it: BTreeSet<String> = moments.iter().filter(|(_, film)| purged.contains(film)).map(|(moment, _)| moment.clone()).collect();
+        let named = named_in_values(&used, &with_it);
+        purged.extend(with_it.into_iter().filter(|moment| !named.contains(super::folder::prefix_of(moment))));
+        purged.retain(|file| only(file));
         Ok(purged)
+    }
+
+    /// The moments that chats were shown, of those `asked` for, each with its film (`Looked::of`).
+    fn moments_shown(&self, asked: &impl Fn(&String) -> bool) -> BTreeSet<(String, String)> {
+        let text = |file: &Value, field: &str| file[field].as_str().map(str::to_owned);
+        let chats = record_entries(&self.projection, "assets").filter_map(|(_, row)| object(row, "versions")).flat_map(Map::values).filter_map(|version| version["turn"]["did"].as_object());
+        chats.flat_map(Map::values).filter_map(|did| Some((text(&did["file"], "sha256")?, text(&did["file"], "of")?))).filter(|(moment, _)| asked(moment)).collect()
+    }
+
+    /// The files that `takes`, by their ids, have now or had before: a picture kept with one stays its file when another takes its place.
+    pub(super) fn ever_had(&self, takes: &BTreeSet<&str>) -> BTreeSet<String> {
+        let versions = record_entries(&self.projection, "assets").filter_map(|(_, row)| object(row, "versions")).flatten();
+        versions.filter(|(id, _)| takes.contains(id.as_str())).filter_map(|(_, version)| object(version, "file_exts")).flat_map(Map::keys).cloned().collect()
     }
 
     /// Those of `files` that no edit names, but for the edits of boxes gone for good: Undo in any other puts such a file back. None while one can't be read.
@@ -1039,7 +1060,7 @@ impl Document {
         let there = |id: &str| root_records(&self.projection, "boxes").and_then(|boxes| boxes.get(id)).is_some_and(|row| present(row));
         let emptied = |row: &Value| !row["deleted_ms"].is_null() && row["held"].is_null() && files_in(row, "held_media").is_empty()
             && object(row, "versions").is_none_or(|versions| versions.values().all(|version| version["purged"].as_bool().unwrap_or(false)));
-        let gone: Vec<(String, String)> = record_entries(&self.projection, "assets").filter(|(id, row)| !there(id) && (!present(row) || emptied(row))).map(|(id, row)| (id.clone(), text(row, "name"))).collect();
+        let gone: Vec<_> = record_entries(&self.projection, "assets").filter(|(id, row)| !there(id) && (!present(row) || emptied(row))).map(|(id, row)| super::history::Its::of_box(id, &text(row, "name"))).collect();
         let rows = ops_in(&self.projection)?;
         let whole = rows.len() == record_entries(&self.projection, "history").filter(|(_, row)| present(row)).count();
         match super::history::named_in(rows, &written_of(&self.projection), &gone).filter(|_| whole) {

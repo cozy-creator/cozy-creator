@@ -88,6 +88,12 @@ pub struct SchemeSpec {
 }
 
 impl SchemeSpec {
+    /// Whether a layer's experts `[E, out, cols]` can be written as one matrix, one expert behind the other. With ConvRot only those
+    /// that are `named` by an include: other tensors have three axes too.
+    fn takes_stacks(&self, named: bool) -> bool {
+        self.is_ggml() || (named && self.name.ends_with(".convrot"))
+    }
+
     /// Returns `true` when this scheme targets a `ggml.*` block-quantized encoding.
     pub fn is_ggml(&self) -> bool {
         self.encoding.scheme.starts_with("ggml.")
@@ -563,7 +569,7 @@ pub fn select_with_observer(
             }
             let (rows, cols) = match tensor.shape.as_slice() {
                 [rows, cols] => (*rows, *cols),
-                [experts, out, cols] if scheme.is_ggml() && *experts > 1 && *out > 1 => {
+                [experts, out, cols] if scheme.takes_stacks(!opts.includes.is_empty()) && *experts > 1 && *out > 1 => {
                     let Some(total_rows) = experts.checked_mul(*out) else {
                         if opts.strict_includes && !opts.includes.is_empty() {
                             return fail(
@@ -586,7 +592,7 @@ pub fn select_with_observer(
                             format!(
                                 "{full_key}: matched --include but shape {:?} is not rank-2{}",
                                 tensor.shape,
-                                if scheme.is_ggml() {
+                                if scheme.takes_stacks(true) {
                                     " or rank-3 packed MoE ([E>1, out>1, cols])"
                                 } else {
                                     ""

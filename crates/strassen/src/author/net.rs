@@ -2614,6 +2614,15 @@ impl<'p> Net<'p> {
     /// Packed fused SwiGLU on `[..., 2 * D] -> [..., D]` without materializing split copies.
     /// `gate_first = true` computes `silu(x[..D]) * x[D..]`; `false` computes `silu(x[D..]) * x[..D]`.
     pub fn swiglu_packed(&self, proj: Value<'p>, gate_first: bool) -> AuthorResult<Value<'p>> {
+        self.packed_glu(proj, gate_first, false)
+    }
+
+    /// As [`Self::swiglu_packed`] with [`crate::exec::graph::FfnAct::SwiGlu7`].
+    pub fn clamped_swiglu_packed(&self, proj: Value<'p>, gate_first: bool) -> AuthorResult<Value<'p>> {
+        self.packed_glu(proj, gate_first, true)
+    }
+
+    fn packed_glu(&self, proj: Value<'p>, gate_first: bool, clamped: bool) -> AuthorResult<Value<'p>> {
         let in_desc = self.desc(proj)?;
         let op_name = self.anon_op_name("swiglu_packed");
         let last = *in_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
@@ -2632,7 +2641,7 @@ impl<'p> Net<'p> {
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
         let outs = self.sink.push_op(
             op_name.clone(),
-            OpKind::SwiGluPacked { gate_first },
+            OpKind::SwiGluPacked { gate_first, clamped },
             vec![proj.id],
             vec![(format!("{op_name}.out"), out_desc)],
             prec,
@@ -5531,7 +5540,7 @@ impl<'p> Net<'p> {
     }
 
     /// Sum `S` parallel streams under a gate per element, `scale * sum_s(x[t, s] * sigmoid(gate[t, s]))`:
-    /// `x` and `gate` are `[T, S, D]`, the result `[T, D]`.
+    /// `x` and `gate` are `[T, S, D]`, the result `[T, D]`. A gate per stream is `[T, S]` in F32.
     pub fn gated_stream_sum(
         &self,
         x: Value<'p>,
@@ -5540,12 +5549,13 @@ impl<'p> Net<'p> {
     ) -> AuthorResult<Value<'p>> {
         let (xd, gd) = (self.desc(x)?, self.desc(gate)?);
         let op = self.anon_op_name("gated_stream_sum");
-        let [t, _, d] = stream_shape(&op, &xd)?;
-        if gd.shape != xd.shape || gd.dtype != xd.dtype {
+        let [t, s, d] = stream_shape(&op, &xd)?;
+        let one_a_stream = gd.shape == [t, s] && gd.dtype == DType::F32;
+        if !one_a_stream && (gd.shape != xd.shape || gd.dtype != xd.dtype) {
             return Err(AuthorError::InvalidShape {
                 op,
                 detail: format!(
-                    "gate {:?} {} must match x {:?} {}",
+                    "gate {:?} {} must match x {:?} {}, or be [T, S] in F32",
                     gd.shape, gd.dtype, xd.shape, xd.dtype
                 ),
             });
@@ -5585,11 +5595,31 @@ impl<'p> Net<'p> {
         let scale = CanonicalF32::new(scale);
         self.push_stream_op(
             op,
-            OpKind::GatedStreamAdd { scale },
+            OpKind::GatedStreamAdd { scale, mix_iterations: None },
             &[x, y, gate],
             xd.shape,
             xd.dtype,
         )
+    }
+
+    /// As [`Self::gated_stream_add`], with the `S` streams mixed first: `sum_j(M[t, s, j] * x[t, j]) + scale * sigmoid(gate[t, s]) * y[t]`.
+    /// `M[t]` is doubly stochastic, by `iterations` of Sinkhorn-Knopp from `mix: [T, S, S]`, its logits. Gate and logits are F32.
+    pub fn mixed_stream_add(&self, x: Value<'p>, y: Value<'p>, gate: Value<'p>, mix: Value<'p>, scale: f32, iterations: u32) -> AuthorResult<Value<'p>> {
+        let (xd, yd, gd, md) = (self.desc(x)?, self.desc(y)?, self.desc(gate)?, self.desc(mix)?);
+        let op = self.anon_op_name("mixed_stream_add");
+        let [t, s, d] = stream_shape(&op, &xd)?;
+        let fits = yd.shape == [t, d] && yd.dtype == xd.dtype && gd.shape == [t, s] && md.shape == [t, s, s] && [gd.dtype, md.dtype] == [DType::F32; 2];
+        if !fits || iterations == 0 {
+            return Err(AuthorError::InvalidShape {
+                op,
+                detail: format!(
+                    "x {:?} {} takes y [{t}, {d}] of its dtype, gate [{t}, {s}] and logits [{t}, {s}, {s}] in F32 and at least 1 iteration, got {:?} {}, {:?} {}, {:?} {} and {iterations}",
+                    xd.shape, xd.dtype, yd.shape, yd.dtype, gd.shape, gd.dtype, md.shape, md.dtype
+                ),
+            });
+        }
+        let kind = OpKind::GatedStreamAdd { scale: CanonicalF32::new(scale), mix_iterations: Some(iterations) };
+        self.push_stream_op(op, kind, &[x, y, gate, mix], xd.shape, xd.dtype)
     }
 
     /// The kernels read BF16 and F32, so FP16 operands are worked out in F32.

@@ -2096,12 +2096,14 @@ impl CheckpointWeightStore {
     }
 
     /// Where the checkpoint keeps a packed weight's parts. `None` if they can't be read in place.
+    /// With `all` false it reads nothing, and leaves out what would have to be read here to be changed.
     fn packed_spans(
         &self,
         checkpoint: &Arc<Checkpoint>,
         parts: &[PackedPartPlan],
         total_bytes: usize,
         ctx: &str,
+        all: bool,
     ) -> Result<Option<Vec<WeightSpan>>, ExecError> {
         let mut sorted: Vec<&PackedPartPlan> = parts.iter().collect();
         sorted.sort_by_key(|p| p.offset);
@@ -2129,6 +2131,10 @@ impl CheckpointWeightStore {
                 };
                 out.push(WeightSpan::Nvfp4Scales(Arc::new(scales)));
             } else if let Some(change) = p.change {
+                if !all {
+                    cursor += p.dst_bytes;
+                    continue;
+                }
                 let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
                 out.push(WeightSpan::Inline(p.changed(change, &raw, ctx)?));
             } else {
@@ -2446,7 +2452,7 @@ impl WeightByteSource for CheckpointWeightStore {
                 checkpoint,
                 parts,
                 total_bytes,
-            } => self.packed_spans(checkpoint, parts, *total_bytes, &ctx)?,
+            } => self.packed_spans(checkpoint, parts, *total_bytes, &ctx, true)?,
             EntrySource::FileSlice {
                 file,
                 offset,
@@ -2467,6 +2473,21 @@ impl WeightByteSource for CheckpointWeightStore {
             Some(spans) => spans,
             None => vec![WeightSpan::Inline(load_raw_entry(&entry, &ctx)?)],
         }))
+    }
+
+    fn file_spans_for_ref(&self, weight: &WeightRef) -> Vec<WeightSpan> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Some(source) = state.get(&weight.slot, &weight.key).map(|entry| entry.source.clone()) else { return Vec::new() };
+        drop(state);
+        let mut spans = match &source {
+            EntrySource::PackedEncoded { checkpoint, parts, total_bytes } => self.packed_spans(checkpoint, parts, *total_bytes, &weight.key, false).ok().flatten(),
+            EntrySource::FileSlice { file, offset, length, .. } => Some(vec![WeightSpan::FileSlice { file: Arc::clone(file), offset: *offset, length: *length }]),
+            EntrySource::RawLocation { checkpoint, location } => self.open_checkpoint_spans(checkpoint, location),
+            _ => None,
+        }
+        .unwrap_or_default();
+        spans.retain(|span| matches!(span, WeightSpan::FileSlice { .. } | WeightSpan::Nvfp4Scales(_)));
+        spans
     }
 
     fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
@@ -2950,10 +2971,10 @@ fn build_checkpoint_entry(
             if let Some(extra) = parts.iter().find(|p| !allowed.contains(&p.role.as_str())) {
                 return Err(refuse(format!("{w_enc} part '{}' unsupported", extra.role)));
             }
-            let &[n, k] = shape.as_slice() else {
-                return Err(refuse(format!(
-                    "quantized weight requires [n, k], got {shape:?}"
-                )));
+            let (n, k) = match *shape.as_slice() {
+                [n, k] => (n, k),
+                [experts, n, k] if matches!(w_enc, WeightEncoding::Int8 | WeightEncoding::W4a8) => (experts * n, k),
+                _ => return Err(refuse(format!("quantized weight requires [n, k] or a stack of them, got {shape:?}"))),
             };
             let (packed_parts, total_bytes) = plan_packed_parts(t, w_enc, n, k, &refuse)?;
             let encoded_meta = EncodedWeightMeta {

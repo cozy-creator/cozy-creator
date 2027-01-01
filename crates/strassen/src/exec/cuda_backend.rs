@@ -35,7 +35,9 @@ use crate::{Error, Memory, Shortage};
 use crate::exec::cuda_bind::bind_cuda_plan_with_ulysses;
 use crate::exec::dma_stage::PinnedDmaConfig;
 #[cfg(feature = "cuda")]
-use crate::exec::dma_stage::{DmaUploadOutcome, LockedCopies, PinnedDmaRing, UploadSource};
+use crate::exec::dma_stage::{DmaUploadOutcome, LockedCopies, PinnedDmaRing, UploadSource, reach};
+#[cfg(feature = "cuda")]
+use crate::exec::read_ahead::Read;
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
 use crate::exec::executor::{
@@ -182,6 +184,13 @@ impl Nvfp4ScaleFile {
         Some(Self { order, bytes: usize::try_from(bytes).ok()?, pieces }).filter(|_| whole)
     }
 
+    /// Whether both are the same places of the same files.
+    #[cfg(any(feature = "cuda", test))]
+    pub(super) fn is(&self, other: &Self) -> bool {
+        let same = |(a, b): (&(Arc<std::fs::File>, u64, usize), &(Arc<std::fs::File>, u64, usize))| Arc::ptr_eq(&a.0, &b.0) && (a.1, a.2) == (b.1, b.2);
+        self.order == other.order && self.pieces.len() == other.pieces.len() && self.pieces.iter().zip(&other.pieces).all(same)
+    }
+
     /// The bytes from `at` on, as the card has them.
     pub(crate) fn read(&self, at: usize, out: &mut [u8]) -> Result<(), ExecError> {
         self.order.write(at, out, |mut at, mut to| {
@@ -204,6 +213,16 @@ impl Nvfp4ScaleFile {
 }
 
 impl WeightSpan {
+    #[cfg(feature = "cuda")]
+    fn source(&self) -> UploadSource {
+        match self {
+            Self::FileSlice { file, offset, .. } => UploadSource::File(Arc::clone(file), *offset),
+            Self::Inline(v) => UploadSource::bytes(v.clone()),
+            Self::Nvfp4Scales(scales) => UploadSource::Scales(Arc::clone(scales), 0),
+            Self::ZeroPad(n) => UploadSource::bytes(vec![0u8; *n]),
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         match self {
@@ -262,6 +281,11 @@ pub trait WeightByteSource: Send + Sync {
         _weight: &WeightRef,
     ) -> Result<Option<Vec<WeightSpan>>, ExecError> {
         Ok(None)
+    }
+
+    /// Of [`Self::checkpoint_spans_for_ref`], those that lie in files as the card wants them, or that the reader puts in order. Reads nothing.
+    fn file_spans_for_ref(&self, _weight: &WeightRef) -> Vec<WeightSpan> {
+        Vec::new()
     }
 
     /// Frees `bytes` of the RAM that weights take which can be made or read again, or as much as there is. Returns how much.
@@ -424,18 +448,7 @@ impl LoadedWeightBytes {
             } => {
                 let mut off = dst_offset;
                 for span in spans {
-                    let src = match span {
-                        WeightSpan::FileSlice { file, offset, .. } => {
-                            UploadSource::File(Arc::clone(file), *offset)
-                        }
-                        WeightSpan::Inline(v) => UploadSource::bytes(v.clone()),
-                        WeightSpan::Nvfp4Scales(scales) => {
-                            let scales = Arc::clone(scales);
-                            UploadSource::Made(Arc::new(move |at, out| scales.read(at, out)), 0)
-                        }
-                        WeightSpan::ZeroPad(n) => UploadSource::bytes(vec![0u8; *n]),
-                    };
-                    dma_ring.queue(dst, off, &src, span.len())?;
+                    dma_ring.queue(dst, off, &span.source(), span.len())?;
                     off += span.len();
                 }
                 if let Some(adapters) = adapters {
@@ -445,6 +458,35 @@ impl LoadedWeightBytes {
             }
         }
     }
+}
+
+/// What the ring reads ahead of these weights: what lies in files, unless a merged copy of the weight is in RAM.
+#[cfg(feature = "cuda")]
+fn reads_ahead(weights: &[WeightRef], source: &dyn WeightByteSource) -> Vec<Read> {
+    let mut reads = Vec::new();
+    for weight in weights {
+        // What fails here fails again when the weight is asked for, and is told there.
+        let Ok(adapters) = source.adapters_for_ref(weight) else { continue };
+        if adapters.as_ref().is_some_and(|adapters| adapters.ram_copy().is_some()) {
+            continue;
+        }
+        let spans = source.file_spans_for_ref(weight);
+        reads.extend(spans.iter().filter(|span| !span.is_empty()).map(|span| Read { src: span.source(), len: span.len(), ends: false }));
+        if let (Some(last), Some(_)) = (reads.last_mut(), adapters) {
+            last.ends = true;
+        }
+    }
+    reads
+}
+
+/// The bytes of these weights that lie in files, and those of merged copies in RAM.
+#[cfg(feature = "cuda")]
+fn in_files_and_kept<'a>(weights: impl Iterator<Item = &'a WeightRef>, source: &dyn WeightByteSource) -> (u64, u64) {
+    weights.fold((0, 0), |(in_files, kept), weight| {
+        let is_kept = source.adapters_for_ref(weight).ok().flatten().is_some_and(|adapters| adapters.ram_copy().is_some());
+        let spans = || source.file_spans_for_ref(weight).iter().map(|span| span.len() as u64).sum::<u64>();
+        if is_kept { (in_files, kept + weight.bytes) } else { (in_files + spans(), kept) }
+    })
 }
 
 #[cfg(feature = "cuda")]
@@ -616,6 +658,18 @@ fn keep_merged_copies(
         work.say_if_least();
     }
     Ok((held, Some(Arc::new(work))))
+}
+
+/// Lets go of the RAM in which weights are read further ahead than usual, if a step can't have `bytes` otherwise. That is before idle models
+/// are asked for theirs.
+#[cfg(feature = "cuda")]
+fn ring_makes_way(state: &mut CudaExecState, bytes: usize) -> Result<(), ExecError> {
+    let ram = varena::global_pinned_host_budget();
+    let lacks = varena::live_host_shortage(bytes as u64) > 0 || ram.used_bytes().saturating_add(bytes) > ram.limit_bytes();
+    match &mut state.dma_ring {
+        Some(ring) if lacks => ring.makes_way(),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -826,7 +880,7 @@ pub struct LiveBackendStats {
     pub pinned_dma_bytes_total: u64,
     /// Cumulative bytes that fell back to pageable `DeviceBuf::upload_sync` / `upload_at_sync`.
     pub pinned_dma_fallback_bytes_total: u64,
-    /// Peak page-locked host staging bytes allocated in [`PinnedDmaRing`] (`<= 128 MiB`).
+    /// Peak page-locked host staging bytes allocated in [`PinnedDmaRing`] (`<= 128 MiB`, unless weights that the RAM can't hold are streamed).
     pub pinned_stage_peak_bytes: u64,
     /// Persistent request tensor bytes currently parked in the planner-owned host-RAM tier (`Q1 Option-B`).
     #[serde(default)]
@@ -1891,7 +1945,7 @@ impl LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_mut() {
-            if state.dma_ring.as_mut().is_some_and(|ring| ring.drain().is_err()) {
+            if state.dma_ring.as_mut().is_some_and(|ring| ring.rest().is_err()) {
                 state.dma_ring = None;
             }
             state.prepared_outputs.clear();
@@ -2614,10 +2668,16 @@ impl LiveExecBackend {
 
     /// A step whose values wait in RAM can't do without the other tensors leaving the card either, so idle models and merged weights make
     /// way for them as for its values. If that isn't enough, moving them says what was lacking.
-    fn ram_for_leaving_tensors(&self, plan: &CompiledPlan) {
+    fn ram_for_leaving_tensors(&mut self, plan: &CompiledPlan) {
         let Some(limit) = self.memory_limit().filter(|_| plan.arena.ram_bytes > 0) else { return };
         let leave = plan.peak_total_vram_bytes.saturating_add(self.tensors_beside_plan()).saturating_sub(limit);
         if leave > 0 {
+            #[cfg(feature = "cuda")]
+            if let Some(state) = &mut self.cuda_state
+                && let Err(error) = ring_makes_way(state, leave.saturating_add(plan.arena.ram_bytes) as usize)
+            {
+                tracing::warn!("the RAM in which weights are read ahead stays: {error}");
+            }
             let ram = self.tensor_store.host_ram_budget();
             let bytes = leave as usize;
             let short = || varena::live_host_shortage(leave.saturating_add(plan.arena.ram_bytes));
@@ -3040,6 +3100,15 @@ impl LiveExecBackend {
     #[inline]
     pub fn stats(&self) -> &LiveBackendStats {
         &self.stats
+    }
+
+    /// The RAM in which weights are read further ahead than usual. Returns how much it was.
+    pub(crate) fn give_ring_ram(&mut self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(ring) = self.cuda_state.as_mut().and_then(|state| state.dma_ring.as_mut()) {
+            return ring.rest().unwrap_or(0);
+        }
+        0
     }
 
     /// [`WeightByteSource::give_ram`] of this backend's weights.
@@ -10348,7 +10417,7 @@ impl ExecBackend for LiveExecBackend {
             let (mut cursor, mut total_bytes) = (0usize, 0u64);
             let mut places = Vec::with_capacity(inputs.len());
             let merge_work = &mut state.merge_work;
-            let loaded = dma_ring.load(|dma_ring| {
+            let loaded = dma_ring.load_block(weights, |dma_ring| {
                 for w in weights {
                     let payload = load_weight_for_dma_ref(
                         &self.host_weights,
@@ -12462,6 +12531,10 @@ impl LiveExecBackend {
                         Error::Config("single_head_sdpa_tiled workspace overflow".into())
                     })
             }
+            ("gated_stream_add_workspace_bytes", OpKind::GatedStreamAdd { mix_iterations, .. }) => Ok(match mix_iterations {
+                Some(_) => (input(0, 1)?.shape[0] as u64 * 64).next_multiple_of(256),
+                None => 0,
+            }),
             ("quick_gelu_workspace_bytes", OpKind::QuickGelu) => {
                 let x = input(0, 1)?;
                 let numel = x.numel().map_err(|e| refuse(e.to_string()))?;
@@ -13359,6 +13432,7 @@ impl LiveExecBackend {
         if step_ram > state.step_ram.as_ref().map_or(0, PinnedHostBuf::len) {
             cuda.sync_compute_stream().map_err(|e| map_strassen_err("prepare_cuda_step_ram", 0, e))?;
             state.step_ram = None;
+            ring_makes_way(state, step_ram)?;
             let (ram, mut failed) = (varena::global_pinned_host_budget(), None);
             let take = || {
                 let taken = PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&driver), step_ram, ram);
@@ -14023,6 +14097,22 @@ impl LiveExecBackend {
         let mut dma_ring = state.dma_ring.take().unwrap_or_else(|| {
             PinnedDmaRing::new(Arc::clone(&driver), context, copy_stream, self.dma_config)
         });
+        let copied_each_step = || plan.schedule.iter().filter_map(|op| match op {
+            ScheduleOp::WeightH2D { weights, .. } if !weights.is_empty() => Some(weights),
+            _ => None,
+        });
+        let streams = copied_each_step().next().is_some();
+        if streams && !dma_ring.follows(copied_each_step()) {
+            let (from_files, kept) = weight_source.map_or((0, 0), |source| in_files_and_kept(copied_each_step().flatten(), source));
+            let free = u64::try_from(varena::ledger::host::admission(&varena::ledger::host::budget())).unwrap_or(0);
+            // Before copies are merged, which take all the RAM that is left.
+            let bytes = reach(from_files, free.saturating_add(dma_ring.bytes() as u64), kept);
+            dma_ring.resize(bytes)?;
+            tracing::info!(from_files_mib = from_files >> 20, free_mib = free >> 20, merged_mib = kept >> 20, wanted_mib = bytes >> 20, locked_mib = dma_ring.bytes() >> 20, "streamed weights are read ahead");
+        } else if !streams && !(missing_keys.is_empty() && rooms.is_empty()) {
+            // Another stage begins, or a mixture that was streamed gets its slots back.
+            dma_ring.rest()?;
+        }
         let merge_work = state.merge_work.take();
         state.merged_copies.clear();
         if let Some(src) = weight_source {
@@ -14482,6 +14572,13 @@ impl LiveExecBackend {
                     map_strassen_err("prepare_cuda_ulysses_workspace", c.comm_scratch_bytes, e)
                 })?;
             }
+        }
+
+        if streams && let (Some(ring), Some(source)) = (&mut state.dma_ring, &self.weight_source) {
+            ring.follow(copied_each_step(), || {
+                let source = Arc::clone(source);
+                Box::new(move |weights| reads_ahead(weights, &*source))
+            })?;
         }
 
         self.stats.resident_pinned_bytes = state.pinned.total_bytes();
@@ -17293,7 +17390,7 @@ impl LiveExecBackend {
                     }),
                 }
             }
-            OpKind::SwiGluPacked { gate_first } => {
+            OpKind::SwiGluPacked { gate_first, clamped } => {
                 let out_desc = output_descs[0];
                 let dim = *out_desc.shape.last().unwrap_or(&1);
                 let numel = out_desc.numel().map_err(|e| ExecError::Backend {
@@ -17304,6 +17401,9 @@ impl LiveExecBackend {
                 let in_ptr = ptr_of(&input_slices[0].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
                 match out_desc.dtype {
+                    DType::Bf16 if *clamped => {
+                        cuda.ops().clamped_swiglu_bf16(in_ptr, out_ptr, rows, dim as i32, *gate_first, stream).map_err(|e| map_strassen_err(&node.name, 0, e))
+                    }
                     DType::Bf16 => cuda
                         .ops()
                         .silu_mul_bf16(
@@ -21482,6 +21582,12 @@ impl LiveExecBackend {
                     Ok(())
                 }
             }
+            OpKind::GatedStreamSum { scale } if input_descs[1].shape.len() == 2 => {
+                let [t, d] = [input_descs[0].shape[0], input_descs[0].shape[2]];
+                cuda.ops()
+                    .stream_sum_bf16(in_ptr(0)?, in_ptr(1)?, ptr_of(&output_slices[0].1)?, t as i64, d as i32, scale.to_f32(), stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
             OpKind::GatedStreamSum { scale } => {
                 let desc = input_descs[0];
                 let [t, s, d] = [desc.shape[0], desc.shape[1], desc.shape[2]].map(|n| n as i32);
@@ -21500,7 +21606,15 @@ impl LiveExecBackend {
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))
             }
-            OpKind::GatedStreamAdd { scale } => {
+            OpKind::GatedStreamAdd { scale, mix_iterations: Some(iterations) } => {
+                let [t, d] = [input_descs[0].shape[0], input_descs[0].shape[2]];
+                let room = workspace_slice.ok_or_else(|| ExecError::Backend { context: node.name.clone(), detail: "no room for the matrices".to_owned() })?;
+                let at = [in_ptr(0)?, in_ptr(1)?, in_ptr(2)?, in_ptr(3)?, ptr_of(room)?, ptr_of(&output_slices[0].1)?];
+                cuda.ops()
+                    .stream_mix_add_bf16(at, t as i64, d as i32, scale.to_f32(), *iterations as i32, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::GatedStreamAdd { scale, mix_iterations: None } => {
                 let desc = input_descs[0];
                 let [t, s, d] = [desc.shape[0], desc.shape[1], desc.shape[2]].map(|n| n as i32);
                 let dt = ggml_float_type(&node.name, desc.dtype)?;
@@ -25883,7 +25997,7 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
-            OpKind::SwiGluPacked { gate_first } => {
+            OpKind::SwiGluPacked { gate_first, clamped } => {
                 let in_desc = input_descs[0];
                 let in_off = input_slices[0].1.offset as usize;
                 let out_desc = output_descs[0];
@@ -25901,8 +26015,8 @@ impl LiveExecBackend {
                         let a = read_elem_f32(&self.cpu_arena, in_off, in_row + c, in_desc.dtype)?;
                         let b = read_elem_f32(&self.cpu_arena, in_off, in_row + dim + c, in_desc.dtype)?;
                         let (g, u) = if *gate_first { (a, b) } else { (b, a) };
-                        let silu_g = g / (1.0_f32 + (-g).exp());
-                        write_elem_f32(&mut self.cpu_arena, out_off, out_row + c, out_desc.dtype, silu_g * u)?;
+                        let act = if *clamped { crate::exec::graph::FfnAct::SwiGlu7 } else { crate::exec::graph::FfnAct::SwiGlu };
+                        write_elem_f32(&mut self.cpu_arena, out_off, out_row + c, out_desc.dtype, crate::exec::moe_ref::activation(act, g, u))?;
                     }
                 }
                 Ok(())
@@ -29177,33 +29291,15 @@ impl LiveExecBackend {
                 Ok(())
             }
             OpKind::GatedStreamSum { scale } => {
-                let desc = input_descs[0];
-                let at = [&input_slices[0], &input_slices[1], &output_slices[0]]
-                    .map(|s| s.1.offset as usize);
-                super::executor::gated_stream_sum_ref(
-                    &mut self.cpu_arena,
-                    at,
-                    &desc.shape,
-                    desc.dtype,
-                    scale.to_f32(),
-                )
+                let (desc, gate) = (input_descs[0], input_descs[1]);
+                let at = [&input_slices[0], &input_slices[1], &output_slices[0]].map(|s| s.1.offset as usize);
+                super::executor::gated_stream_sum_ref(&mut self.cpu_arena, at, &desc.shape, [desc.dtype, gate.dtype], gate.shape.len() == 2, scale.to_f32())
             }
-            OpKind::GatedStreamAdd { scale } => {
-                let desc = input_descs[0];
-                let at = [
-                    &input_slices[0],
-                    &input_slices[1],
-                    &input_slices[2],
-                    &output_slices[0],
-                ]
-                .map(|s| s.1.offset as usize);
-                super::executor::gated_stream_add_ref(
-                    &mut self.cpu_arena,
-                    at,
-                    &desc.shape,
-                    desc.dtype,
-                    scale.to_f32(),
-                )
+            OpKind::GatedStreamAdd { scale, mix_iterations } => {
+                let (desc, gate) = (input_descs[0], input_descs[2]);
+                let at = [&input_slices[0], &input_slices[1], &input_slices[2], &output_slices[0]].map(|s| s.1.offset as usize);
+                let mix = mix_iterations.map(|n| (input_slices[3].1.offset as usize, n));
+                super::executor::gated_stream_add_ref(&mut self.cpu_arena, at, &desc.shape, [desc.dtype, gate.dtype], scale.to_f32(), mix)
             }
             OpKind::PleGateValue => {
                 let k_desc = input_descs[0];

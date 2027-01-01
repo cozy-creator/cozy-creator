@@ -6,6 +6,10 @@
 //! caller's thread starts the copies in the order they were queued. So reading, copying and the
 //! caller's own work overlap. What a weight needs on the card once it's there ([`DmaRing::then`])
 //! starts in that order too.
+//!
+//! Weights that every step copies in are read before they're asked for, as far as there are pieces
+//! ([`DmaRing::follow`], [`super::read_ahead`]). If the RAM can't hold them all, there are more pieces
+//! ([`reach`]), so that the disk goes on while the card computes.
 
 #![forbid(unsafe_code)]
 
@@ -14,7 +18,9 @@ use std::collections::VecDeque;
 #[cfg(any(feature = "cuda", test))]
 use std::fs::File;
 #[cfg(any(feature = "cuda", test))]
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::ops::Range;
+#[cfg(any(feature = "cuda", test))]
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +29,13 @@ use crate::cuda_ffi::{
     ContextHandle, CudaDriver, DeviceBuf, PinnedH2DTransfer, PinnedHostBuf, StreamHandle, SyncEvent,
 };
 #[cfg(any(feature = "cuda", test))]
-use crate::exec::executor::ExecError;
+use crate::exec::{
+    executor::ExecError,
+    graph::WeightRef,
+    read_ahead::{Ahead, AheadPiece, ReadsOf},
+};
+#[cfg(any(feature = "cuda", test))]
+use crate::exec::cuda_backend::Nvfp4ScaleFile;
 #[cfg(feature = "cuda")]
 use crate::exec::executor::map_strassen_err;
 #[cfg(feature = "cuda")]
@@ -39,7 +51,7 @@ const PART_ALIGN: usize = 64;
 #[cfg(any(feature = "cuda", test))]
 pub(super) const READERS: usize = 8;
 
-/// Size of one pinned piece, and of all of them (at most [`MAX_PINNED_DMA_STAGE_BYTES`]).
+/// Size of one pinned piece, and of all of them (at most [`MAX_PINNED_DMA_STAGE_BYTES`], unless weights are read further ahead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedDmaConfig {
     pub slot_bytes: usize,
@@ -78,6 +90,17 @@ pub(crate) enum UploadSource {
     Bytes(Arc<dyn AsRef<[u8]> + Send + Sync>, usize),
     /// Made by the reader, right in pinned memory: writes the bytes from the given offset on.
     Made(Arc<Maker>, usize),
+    /// Scales that the reader puts in cuBLASLt's order.
+    Scales(Arc<Nvfp4ScaleFile>, usize),
+}
+
+/// How many bytes weights are read ahead, of which every step copies in `from_files`. If the RAM that is `free` can hold them all, they come
+/// from there, and reading further than a few pieces gains nothing. If not, an eighth of what weights have of the RAM, with the copies `kept`
+/// there: that much the disk can read while the card computes.
+#[cfg(any(feature = "cuda", test))]
+pub(super) fn reach(from_files: u64, free: u64, kept: u64) -> usize {
+    let bytes = if from_files <= free { 0 } else { (free.saturating_add(kept) / 8).min(from_files) };
+    usize::try_from(bytes).unwrap_or(usize::MAX).max(MAX_PINNED_DMA_STAGE_BYTES)
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -91,6 +114,17 @@ impl UploadSource {
             Self::File(file, at) => Self::File(Arc::clone(file), at + n as u64),
             Self::Bytes(bytes, at) => Self::Bytes(Arc::clone(bytes), at + n),
             Self::Made(make, at) => Self::Made(Arc::clone(make), at + n),
+            Self::Scales(scales, at) => Self::Scales(Arc::clone(scales), at + n),
+        }
+    }
+
+    /// Whether both begin with the same bytes, as far as that can be told without reading them.
+    pub(super) fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(a, at), Self::File(b, other)) => at == other && Arc::ptr_eq(a, b),
+            (Self::Bytes(a, at), Self::Bytes(b, other)) => at == other && std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+            (Self::Scales(a, at), Self::Scales(b, other)) => at == other && a.is(b),
+            _ => false,
         }
     }
 
@@ -111,6 +145,7 @@ impl UploadSource {
                 Ok(())
             }
             Self::Made(make, at) => make(*at, buf),
+            Self::Scales(scales, at) => scales.read(*at, buf),
         }
     }
 }
@@ -157,20 +192,45 @@ pub(crate) trait DmaRingBackend {
 #[cfg(any(feature = "cuda", test))]
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Runs `job` on one of the process's reader threads, which start at first use and stay.
+/// The process's reader threads, which start at first use and stay.
 #[cfg(any(feature = "cuda", test))]
-fn on_reader(job: Job) {
-    static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
-    let jobs = JOBS.get_or_init(|| {
-        let (jobs, next) = mpsc::channel::<Job>();
-        let next = Arc::new(Mutex::new(next));
+#[derive(Default)]
+struct Readers {
+    /// First what somebody waits for, then what is read ahead.
+    jobs: Mutex<[VecDeque<Job>; 2]>,
+    more: Condvar,
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Now,
+    Ahead,
+}
+
+/// Runs `job` on one of the process's reader threads. What is wanted now goes before all that is read ahead.
+#[cfg(any(feature = "cuda", test))]
+fn on_reader(wanted: Wanted, job: Job) {
+    static POOL: OnceLock<Option<Arc<Readers>>> = OnceLock::new();
+    fn lock(readers: &Readers) -> std::sync::MutexGuard<'_, [VecDeque<Job>; 2]> {
+        readers.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    let pool = POOL.get_or_init(|| {
+        let pool = Arc::new(Readers::default());
         let started = (0..READERS)
             .filter(|i| {
-                let next = Arc::clone(&next);
+                let pool = Arc::clone(&pool);
                 let read = move || {
                     loop {
-                        let job = next.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                        let Ok(job) = job else { return };
+                        let mut jobs = lock(&pool);
+                        let job = loop {
+                            let next = jobs.iter_mut().find_map(VecDeque::pop_front);
+                            match next {
+                                Some(job) => break job,
+                                None => jobs = pool.more.wait(jobs).unwrap_or_else(PoisonError::into_inner),
+                            }
+                        };
+                        drop(jobs);
                         // The ring sees a panic as a piece that never came back.
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                     }
@@ -181,15 +241,46 @@ fn on_reader(job: Job) {
                     .is_ok()
             })
             .count();
-        (started > 0).then_some(jobs)
+        (started > 0).then_some(pool)
     });
-    match jobs {
-        Some(jobs) => {
-            if let Err(mpsc::SendError(job)) = jobs.send(job) {
-                job();
-            }
+    match pool {
+        Some(pool) => {
+            lock(pool)[usize::from(wanted == Wanted::Ahead)].push_back(job);
+            pool.more.notify_one();
         }
         None => job(),
+    }
+}
+
+/// A piece on its way to a reader, or with one, which sends it back filled.
+#[cfg(any(feature = "cuda", test))]
+pub(super) struct Filling<S> {
+    /// Until a reader begins with it.
+    waits: Arc<Mutex<Option<S>>>,
+    filled: mpsc::Receiver<(S, Result<(), ExecError>)>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<S: AsMut<[u8]> + Send + 'static> Filling<S> {
+    fn begin(slot: S, reads: Vec<(UploadSource, Range<usize>)>, wanted: Wanted) -> Self {
+        let waits = Arc::new(Mutex::new(Some(slot)));
+        let (send, filled) = mpsc::sync_channel(1);
+        let slot = Arc::clone(&waits);
+        on_reader(wanted, Box::new(move || {
+            let Some(mut slot) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+            let buf = slot.as_mut();
+            let read = reads
+                .into_iter()
+                .try_for_each(|(src, range)| src.read(&mut buf[range]));
+            let _ = send.send((slot, read));
+        }));
+        Self { waits, filled }
+    }
+
+    /// The piece, whatever is in it: at once if no reader has begun, else when it has ended. `None` if that panicked.
+    fn take_back(self) -> Option<S> {
+        let waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner).take();
+        waits.or_else(|| Some(self.filled.recv().ok()?.0))
     }
 }
 
@@ -198,7 +289,7 @@ fn on_reader(job: Job) {
 struct Piece<B: DmaRingBackend> {
     slot: B::Slot,
     used: usize,
-    reads: Vec<(UploadSource, std::ops::Range<usize>)>,
+    reads: Vec<(UploadSource, Range<usize>)>,
     parts: Vec<CopyPart<B::Dst>>,
 }
 
@@ -206,10 +297,10 @@ struct Piece<B: DmaRingBackend> {
 #[cfg(any(feature = "cuda", test))]
 pub(crate) type After = Box<dyn FnOnce() -> Result<(), ExecError> + Send>;
 
-/// A piece with a reader, which sends it back filled.
+/// A piece whose copy starts once it is filled.
 #[cfg(any(feature = "cuda", test))]
 struct Reading<B: DmaRingBackend> {
-    filled: mpsc::Receiver<(B::Slot, Result<(), ExecError>)>,
+    filling: Filling<B::Slot>,
     parts: Vec<CopyPart<B::Dst>>,
     then: Vec<After>,
 }
@@ -220,13 +311,21 @@ pub(crate) struct DmaRing<B: DmaRingBackend> {
     stream: B::Stream,
     budget: Arc<varena::PinnedHostBudget>,
     slot_bytes: usize,
+    /// As many pieces as it has where nothing is read further ahead.
+    usual_slots: usize,
     max_slots: usize,
+    /// There was no RAM for another piece beside those there are. Asking for each anew takes time, so that waits for the next step or load.
+    refused: bool,
     /// Pieces allocated, wherever they are now.
     slots: usize,
     idle: Vec<B::Slot>,
     open: Option<Piece<B>>,
     reading: VecDeque<Reading<B>>,
     copying: VecDeque<B::Transfer>,
+    /// The weights that every step copies in. Its pieces go back to whoever needs one now.
+    ahead: Option<Ahead<B>>,
+    /// The weights that are being queued are of the block whose turn it is there.
+    in_turn: bool,
     /// A piece's copy failed, and with it every weight in that piece.
     lost: bool,
     queued: DmaUploadOutcome,
@@ -234,7 +333,7 @@ pub(crate) struct DmaRing<B: DmaRingBackend> {
 
 #[cfg(any(feature = "cuda", test))]
 impl<B: DmaRingBackend> DmaRing<B> {
-    fn with_backend(
+    pub(super) fn with_backend(
         backend: B,
         stream: B::Stream,
         budget: Arc<varena::PinnedHostBudget>,
@@ -247,12 +346,16 @@ impl<B: DmaRingBackend> DmaRing<B> {
             stream,
             budget,
             slot_bytes,
+            usual_slots: total / slot_bytes,
             max_slots: total / slot_bytes,
+            refused: false,
             slots: 0,
             idle: Vec::new(),
             open: None,
             reading: VecDeque::new(),
             copying: VecDeque::new(),
+            ahead: None,
+            in_turn: false,
             lost: false,
             queued: DmaUploadOutcome::default(),
         }
@@ -264,6 +367,7 @@ impl<B: DmaRingBackend> DmaRing<B> {
         &mut self,
         queue_all: impl FnOnce(&mut Self) -> Result<T, ExecError>,
     ) -> Result<T, ExecError> {
+        self.refused &= self.in_turn;
         let res = queue_all(self).and_then(|out| self.start_queued().map(|()| out));
         if res.is_err() {
             self.abandon();
@@ -282,6 +386,113 @@ impl<B: DmaRingBackend> DmaRing<B> {
             Err(full @ ExecError::OutOfMemory { .. }) if !ring.lost => Ok(Err(full)),
             done => done.map(Ok),
         })
+    }
+
+    /// A step begins that copies in the weights of these blocks, in this order, as those behind it will: they're read ahead, up to the ring's
+    /// size, and `reads_of` says what that is for a block. If that's what the ring follows already, it goes on with it.
+    pub(crate) fn follow<'a>(
+        &mut self,
+        round: impl Iterator<Item = &'a Vec<WeightRef>> + Clone,
+        reads_of: impl FnOnce() -> ReadsOf,
+    ) -> Result<(), ExecError> {
+        self.refused = false;
+        if !self.follows(round.clone()) {
+            self.forget();
+            self.ahead = Some(Ahead::new(round.cloned().collect(), reads_of()));
+        }
+        self.read_on()
+    }
+
+    pub(crate) fn follows<'a>(&self, round: impl Iterator<Item = &'a Vec<WeightRef>>) -> bool {
+        self.ahead.as_ref().is_some_and(|ahead| ahead.is_of(round))
+    }
+
+    /// [`Self::load`] for a block of the round that the ring follows.
+    pub(crate) fn load_block<T>(
+        &mut self,
+        weights: &[WeightRef],
+        queue_all: impl FnOnce(&mut Self) -> Result<T, ExecError>,
+    ) -> Result<T, ExecError> {
+        let passed_over = self.ahead.as_mut().map(|ahead| ahead.turn_to(weights));
+        let (in_turn, passed_over) = passed_over.unwrap_or_default();
+        self.free(passed_over);
+        self.in_turn = in_turn;
+        let res = self.load(queue_all);
+        self.in_turn = false;
+        let out = res?;
+        if in_turn {
+            let left = self.ahead.as_mut().map(Ahead::turn_is_over).unwrap_or_default();
+            self.free(left);
+        }
+        self.read_on()?;
+        Ok(out)
+    }
+
+    /// Has free pieces filled with what will be asked for next.
+    fn read_on(&mut self) -> Result<(), ExecError> {
+        while self.ahead.is_some() && let Some(slot) = self.free_slot()? {
+            let ahead = self.ahead.as_mut().expect("checked above");
+            let Some(fill) = ahead.next_fill(self.slot_bytes, PART_ALIGN) else {
+                self.idle.push(slot);
+                break;
+            };
+            ahead.is_filled_with(fill, |reads| Filling::begin(slot, reads, Wanted::Ahead));
+        }
+        Ok(())
+    }
+
+    fn free(&mut self, pieces: Vec<AheadPiece<B>>) {
+        for piece in pieces {
+            match piece.filling.take_back() {
+                Some(slot) => self.idle.push(slot),
+                None => self.slots -= 1,
+            }
+        }
+    }
+
+    fn forget(&mut self) {
+        let pieces = self.ahead.take().map(|mut ahead| ahead.forget());
+        self.free(pieces.unwrap_or_default());
+    }
+
+    /// Forgets the round it followed and has as many pieces from now on as `bytes` take, the usual ones at least. More than those are locked
+    /// at once, as far as there is RAM.
+    pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), ExecError> {
+        self.forget();
+        self.drain()?;
+        self.refused = false;
+        self.max_slots = self.usual_slots.max(bytes / self.slot_bytes);
+        if !self.budget.may_return(self.max_slots.saturating_sub(self.slots) * self.slot_bytes) {
+            self.max_slots = self.usual_slots;
+        }
+        while self.slots > self.max_slots && self.idle.pop().is_some() {
+            self.slots -= 1;
+        }
+        while self.max_slots > self.usual_slots && self.slots < self.max_slots {
+            match self.backend.alloc_slot(self.slot_bytes, &self.budget)? {
+                Some(slot) => self.idle.push(slot),
+                None => break,
+            }
+            self.slots += 1;
+        }
+        Ok(())
+    }
+
+    /// Follows no round any more and keeps the usual pieces only. Returns how many bytes of RAM went.
+    pub(crate) fn rest(&mut self) -> Result<usize, ExecError> {
+        let before = self.bytes();
+        self.resize(0)?;
+        Ok(before - self.bytes())
+    }
+
+    /// If it's larger than usual, the RAM goes to somebody who can't do without. It grows again with the next round.
+    pub(crate) fn makes_way(&mut self) -> Result<(), ExecError> {
+        if self.slots > self.usual_slots { self.rest().map(drop) } else { Ok(()) }
+    }
+
+    /// Page-locked RAM that the ring has.
+    pub(crate) fn bytes(&self) -> usize {
+        self.slots * self.slot_bytes
     }
 
     /// Returns once every copy queued so far has started. What is then launched on the copy stream
@@ -303,6 +514,14 @@ impl<B: DmaRingBackend> DmaRing<B> {
         let mut done = 0;
         while done < len {
             super::cancel::check()?;
+            if self.in_turn {
+                let n = self.send_ahead(dst, dst_off + done, &src.skip(done), len - done)?;
+                if n > 0 {
+                    done += n;
+                    self.queued.pinned_bytes += n as u64;
+                    continue;
+                }
+            }
             if self.open.is_none() {
                 self.open = self.take_slot()?.map(|slot| Piece {
                     slot,
@@ -325,12 +544,34 @@ impl<B: DmaRingBackend> DmaRing<B> {
             });
             piece.used = (at + n).next_multiple_of(PART_ALIGN);
             if piece.used == self.slot_bytes {
-                self.dispatch();
+                self.hand_on();
+            }
+            if self.in_turn && let Some(ahead) = &mut self.ahead {
+                ahead.is_read(&src.skip(done), n);
             }
             done += n;
             self.queued.pinned_bytes += n as u64;
         }
         Ok(())
+    }
+
+    /// Sends what is read ahead of `src` to the card. Returns how many bytes that is.
+    fn send_ahead(&mut self, dst: &B::Dst, dst_off: usize, src: &UploadSource, len: usize) -> Result<usize, ExecError> {
+        let Some(ahead) = &mut self.ahead else { return Ok(0) };
+        let n = ahead.send(dst, dst_off, src, len);
+        if n > 0 && self.start_sent(false) {
+            while self.start_next(false)? {}
+            self.read_on()?;
+        }
+        Ok(n)
+    }
+
+    /// Whether the piece asked for now is ready to be copied: if all in it has been asked for, or with `partly` if anything has. Then the
+    /// rest of it is read again.
+    fn start_sent(&mut self, partly: bool) -> bool {
+        let Some(piece) = self.ahead.as_mut().and_then(|ahead| ahead.take_sent(partly)) else { return false };
+        self.reading.push_back(Reading { filling: piece.filling, parts: piece.parts, then: Vec::new() });
+        true
     }
 
     /// Runs `after` as soon as every copy queued so far has started, and before one queued later does. Only within [`Self::load`].
@@ -383,36 +624,36 @@ impl<B: DmaRingBackend> DmaRing<B> {
         Ok(())
     }
 
-    /// Hands the open piece to a reader.
+    /// Ends the pieces that something has been queued in.
     fn dispatch(&mut self) {
+        self.start_sent(true);
+        self.hand_on();
+    }
+
+    /// Hands the open piece to a reader.
+    fn hand_on(&mut self) {
         let Some(piece) = self.open.take() else {
             return;
         };
-        let (mut slot, reads) = (piece.slot, piece.reads);
-        let (send, filled) = mpsc::sync_channel(1);
         self.reading.push_back(Reading {
-            filled,
+            filling: Filling::begin(piece.slot, piece.reads, Wanted::Now),
             parts: piece.parts,
             then: Vec::new(),
         });
-        on_reader(Box::new(move || {
-            let buf = slot.as_mut();
-            let read = reads
-                .into_iter()
-                .try_for_each(|(src, range)| src.read(&mut buf[range]));
-            let _ = send.send((slot, read));
-        }));
     }
 
     /// Starts the oldest piece's copy if it is filled, or waits for that. False if there is none.
     fn start_next(&mut self, wait: bool) -> Result<bool, ExecError> {
-        let Some(oldest) = self.reading.front() else {
+        if wait && self.in_turn {
+            self.read_on()?;
+        }
+        let Some(oldest) = self.reading.front().map(|reading| &reading.filling.filled) else {
             return Ok(false);
         };
         let filled = if wait {
-            oldest.filled.recv().ok()
+            oldest.recv().ok()
         } else {
-            match oldest.filled.try_recv() {
+            match oldest.try_recv() {
                 Ok(filled) => Some(filled),
                 Err(mpsc::TryRecvError::Empty) => return Ok(false),
                 Err(mpsc::TryRecvError::Disconnected) => None,
@@ -456,17 +697,15 @@ impl<B: DmaRingBackend> DmaRing<B> {
     fn take_slot(&mut self) -> Result<Option<B::Slot>, ExecError> {
         loop {
             while self.start_next(false)? {}
-            if let Some(slot) = self.idle.pop() {
+            if let Some(slot) = self.free_slot()? {
                 return Ok(Some(slot));
             }
-            if (self.copying.front()).is_some_and(|oldest| self.backend.is_done(oldest)) {
-                return self.reclaim_next();
+            if let Some(piece) = self.ahead.as_mut().and_then(Ahead::take_last) {
+                self.free(vec![piece]);
+                continue;
             }
-            if self.slots < self.max_slots
-                && let Some(slot) = self.backend.alloc_slot(self.slot_bytes, &self.budget)?
-            {
-                self.slots += 1;
-                return Ok(Some(slot));
+            if self.start_sent(true) {
+                continue;
             }
             // With only one copy under way, starting the next one keeps the card busy.
             if self.copying.len() > 1 || self.reading.is_empty() {
@@ -474,6 +713,24 @@ impl<B: DmaRingBackend> DmaRing<B> {
             }
             self.start_next(true)?;
         }
+    }
+
+    /// A piece that nothing is in any more, or a new one, without waiting for it.
+    fn free_slot(&mut self) -> Result<Option<B::Slot>, ExecError> {
+        if let Some(slot) = self.idle.pop() {
+            return Ok(Some(slot));
+        }
+        if (self.copying.front()).is_some_and(|oldest| self.backend.is_done(oldest)) {
+            return self.reclaim_next();
+        }
+        if self.slots < self.max_slots && !self.refused {
+            if let Some(slot) = self.backend.alloc_slot(self.slot_bytes, &self.budget)? {
+                self.slots += 1;
+                return Ok(Some(slot));
+            }
+            self.refused = self.slots > 0;
+        }
+        Ok(None)
     }
 
     fn reclaim_next(&mut self) -> Result<Option<B::Slot>, ExecError> {
@@ -490,21 +747,23 @@ impl<B: DmaRingBackend> DmaRing<B> {
         }
     }
 
-    /// Drops what was queued and hasn't started. Waits for the readers that still fill a piece.
+    /// Drops what was queued and hasn't started, and what was read ahead. Waits for the readers that still fill a piece.
     fn abandon(&mut self) {
         self.idle.extend(self.open.take().map(|piece| piece.slot));
         for reading in self.reading.drain(..) {
-            match reading.filled.recv() {
-                Ok((slot, _)) => self.idle.push(slot),
-                Err(_) => self.slots -= 1,
+            match reading.filling.take_back() {
+                Some(slot) => self.idle.push(slot),
+                None => self.slots -= 1,
             }
         }
+        let pieces = self.ahead.as_mut().map(Ahead::forget);
+        self.free(pieces.unwrap_or_default());
     }
 
     /// What was queued since the last call.
     pub(crate) fn take_outcome(&mut self) -> DmaUploadOutcome {
         DmaUploadOutcome {
-            stage_bytes: (self.slots * self.slot_bytes) as u64,
+            stage_bytes: self.bytes() as u64,
             ..std::mem::take(&mut self.queued)
         }
     }

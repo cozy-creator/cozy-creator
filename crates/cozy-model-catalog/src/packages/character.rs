@@ -69,6 +69,29 @@ pub struct FramesInput {
     pub video: StagedMedia,
     #[cozy(min_length = 1, max_length = 64)]
     pub at_s: Vec<f64>,
+    /// Their longer side, scaled down to this.
+    #[cozy(ge = 64, le = 4096)]
+    pub side: Option<u32>,
+    /// Whether each has its number in its upper left corner, from 1.
+    pub numbered: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(
+    entrypoint = "find_frame",
+    summary = "Ask for a moment of a video in plain words and get a whole frame that shows it, or nothing: \"the last moment where everybody can be seen\", \"she laughs\", \"the robot, seen best\"."
+)]
+pub struct FindFrameInput {
+    #[cozy(staged_media(video))]
+    pub video: StagedMedia,
+    /// Each is answered by itself, all in one look.
+    #[cozy(min_length = 1, max_length = 8)]
+    pub queries: Vec<String>,
+    /// A question about the video that is answered in words, in the same look.
+    #[cozy(max_length = 4096)]
+    pub also: Option<String>,
+    /// Look only from this second on. Less than 0 counts from the end: -2 is the last two seconds.
+    pub from_s: Option<f64>,
 }
 
 /// Each is made for every request.
@@ -88,6 +111,7 @@ const CROP: CallSpec = call("character", "crop", false);
 const FRAMES: CallSpec = call("character", "frames", false);
 const CUT_OUT: CallSpec = call("birefnet", "remove_background", true);
 const FOUND: &str = r#"{"fields":[{"name":"pictures","type":{"list":{"asset":"image"}}},{"name":"of","type":{"list":"int"}}]}"#;
+const FRAME: &str = r#"{"fields":[{"name":"pictures","type":{"list":{"asset":"image"}}},{"name":"of","type":{"list":"int"}},{"name":"at_s","type":{"list":"float"}},{"name":"why","type":{"list":"str"}},{"name":"answer","type":"str"}]}"#;
 const PICTURES: &str = r#"{"fields":[{"name":"frames","type":{"list":{"asset":"image"}}}]}"#;
 const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;
 const PICTURE: &str = r#"{"fields":[{"name":"image","type":{"asset":"image"}}]}"#;
@@ -102,6 +126,11 @@ const ENTRIES: &[EntrypointSpec] = &[
         .with_accelerator(false)
         .with_calls(&[ASK, FRAMES, CROP, CUT_OUT])
         .with_result_json(FOUND),
+    entrypoint_spec::<FindFrameInput>(OutputKind::Multi)
+        .with_module("character")
+        .with_accelerator(false)
+        .with_calls(&[ASK, FRAMES])
+        .with_result_json(FRAME),
     entrypoint_spec::<FramesInput>(OutputKind::Multi)
         .with_module("character")
         .with_accelerator(false)
@@ -122,7 +151,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     id: "_/character",
     aliases: &[],
     title: "Character",
-    summary: "Prepare character sheets and alternative Looks from still images, and find stills of somebody in a video.",
+    summary: "Prepare character sheets and alternative Looks from still images, and find stills of somebody, or any moment, in a video.",
     runtime: RuntimeKind::Strassen,
     family: "character",
     application: "character:app",

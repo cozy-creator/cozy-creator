@@ -126,6 +126,9 @@ pub(crate) struct Looked {
     pub name: String,
     pub kind: String,
     pub sha256: String,
+    /// The film it's a moment of, which it goes with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
 }
 
 /// What a call left its model knowing of a box: an edit after it is of that.
@@ -190,6 +193,11 @@ impl Turn {
     pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
         let named = self.summed.iter().chain(&self.ahead).flat_map(|summed| summed.summary.kept());
         self.files().chain(named).chain(self.did.values().filter_map(|did| Some(&did.file.as_ref()?.sha256)))
+    }
+
+    /// The moments its answer's calls were shown, each with the film it's from.
+    pub(crate) fn moments(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.did.values().filter_map(|did| did.file.as_ref()).filter_map(|file| Some((&file.sha256, file.of.as_ref()?)))
     }
 
     /// The files its question mentions.

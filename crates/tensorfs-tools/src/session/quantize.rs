@@ -371,16 +371,17 @@ impl Writer {
             let is_ggml = spec.strategy == encode::GGML_REF_STRATEGY
                 && encode::ggml_written(&spec.encoding.scheme)
                     .is_some_and(|ty| spec.encoding == ty.encoding());
+            let stacks = is_ggml || spec.encoding.scheme.ends_with(".convrot");
             let (lead, rows, cols): (&[u64], u64, u64) = match spec.shape.as_slice() {
                 [rows, cols] => (&spec.shape[..1], *rows, *cols),
-                [experts, out, cols] if is_ggml && *experts > 1 && *out > 1 => {
+                [experts, out, cols] if stacks && *experts > 1 && *out > 1 => {
                     let total_rows = checked(experts.checked_mul(*out))?;
                     (&spec.shape[..2], total_rows, *cols)
                 }
                 _ => {
                     return fail(
                         Kind::Invalid,
-                        "native quantization needs a rank-2 matrix or rank-3 GGML packed MoE tensor ([E>1, out>1, cols])",
+                        "native quantization needs a rank-2 matrix or rank-3 GGML or ConvRot packed MoE tensor ([E>1, out>1, cols])",
                     );
                 }
             };
@@ -911,35 +912,7 @@ impl Stream<'_, '_> {
         let values = self.reader.read_local(start, count, self.control)?;
         observe(start, cols, &values);
         self.read_bytes += count as u64 * pending.row_source_bytes;
-        let shape = [count as u64, cols as u64];
-        let amax = self.maximum.to_le_bytes();
-        let mut arrays = BTreeMap::from([(
-            "values",
-            PartBytes {
-                dtype: &Dtype::F32,
-                shape: &shape,
-                bytes: &values,
-            },
-        )]);
-        if pending.nvfp4 {
-            arrays.insert(
-                "tensor_amax",
-                PartBytes {
-                    dtype: &Dtype::F64,
-                    shape: &[],
-                    bytes: &amax,
-                },
-            );
-        }
-        let encoded = encode::quantize_measured(
-            &encode::Input {
-                dtype: &spec.dtype,
-                shape: &shape,
-                encoding: &spec.encoding,
-                arrays: &arrays,
-            },
-            &spec.strategy,
-        )?;
+        let encoded = encode_rows(spec, &values, cols, pending.nvfp4.then_some(self.maximum))?;
         if encoded.parts.len() != pending.parts.len() {
             return fail(Kind::Integrity, "quantizer changed its resolved part count");
         }
@@ -1005,6 +978,40 @@ impl Stream<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Rows in F32, encoded on all cores. No row depends on another, so the bytes are those of one core. A core gets 64 rows or more: beside
+/// them the one row of scratch that each needs is little.
+fn encode_rows(spec: &QuantizeTensor, values: &[u8], cols: usize, amax: Option<f64>) -> Result<encode::Quantized> {
+    let row = cols * 4;
+    let amax = amax.map(f64::to_le_bytes);
+    let some = |values: &[u8]| {
+        let shape = [(values.len() / row) as u64, cols as u64];
+        let mut arrays = BTreeMap::from([("values", PartBytes { dtype: &Dtype::F32, shape: &shape, bytes: values })]);
+        if let Some(amax) = &amax {
+            arrays.insert("tensor_amax", PartBytes { dtype: &Dtype::F64, shape: &[], bytes: amax });
+        }
+        encode::quantize_measured(&encode::Input { dtype: &spec.dtype, shape: &shape, encoding: &spec.encoding, arrays: &arrays }, &spec.strategy)
+    };
+    let rows = values.len() / row;
+    let cores = std::thread::available_parallelism().map_or(1, usize::from).min(rows / 64).max(1);
+    let mut done = std::thread::scope(|scope| {
+        let parts: Vec<_> = values.chunks(rows.div_ceil(cores) * row).map(|part| scope.spawn(|| some(part))).collect();
+        parts.into_iter().map(|part| part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect::<Vec<_>>()
+    })
+    .into_iter();
+    let mut all = done.next().ok_or_else(|| invalid("no rows to quantize"))??;
+    for next in done {
+        let next = next?;
+        all.stats.merge(&next.stats);
+        for (to, part) in all.parts.iter_mut().zip(next.parts) {
+            if !part.shape.is_empty() && part.role != "codebook" {
+                to.shape[0] += part.shape[0];
+                to.bytes.extend(part.bytes);
+            }
+        }
+    }
+    Ok(all)
 }
 
 /// One part of a `Stream` as the put reads it; a failure is kept for the put's caller to return.
@@ -1278,6 +1285,37 @@ mod tests {
     use crate::format::encode;
 
     #[test]
+    fn rows_encoded_on_all_cores_are_those_of_one() {
+        let (rows, cols) = (300_usize, 512_usize);
+        let values: Vec<u8> = (0..rows * cols).flat_map(|i| ((i as f32 * 0.37).sin() * (1.0 + (i / cols) as f32 * 0.01)).to_le_bytes()).collect();
+        let shape = [rows as u64, cols as u64];
+        for name in ["int8.convrot", "w4a8.convrot", "fp8.rowwise", "nvfp4", "ggml.q8_0", "ggml.q4_k"] {
+            let scheme = crate::quantize::SchemeSpec::parse(name).unwrap();
+            let spec = super::QuantizeTensor {
+                component: "m".into(),
+                key: "w".into(),
+                source_dtype: super::Dtype::F32,
+                shape: shape.to_vec(),
+                dtype: super::Dtype::BF16,
+                encoding: scheme.encoding.clone(),
+                strategy: scheme.strategy.to_owned(),
+                fit: None,
+            };
+            let amax = 4.0_f64;
+            let bytes = amax.to_le_bytes();
+            let part = |dtype, shape, bytes| super::PartBytes { dtype, shape, bytes };
+            let mut arrays = std::collections::BTreeMap::from([("values", part(&super::Dtype::F32, &shape[..], &values[..]))]);
+            if name == "nvfp4" {
+                arrays.insert("tensor_amax", part(&super::Dtype::F64, &[], &bytes));
+            }
+            let input = encode::Input { dtype: &spec.dtype, shape: &shape, encoding: &spec.encoding, arrays: &arrays };
+            let one = encode::quantize_measured(&input, &spec.strategy).unwrap();
+            let all = super::encode_rows(&spec, &values, cols, (name == "nvfp4").then_some(amax)).unwrap();
+            assert!(one.parts == all.parts, "{name}");
+            assert!((one.stats.sse - all.stats.sse).abs() <= 1e-9 * one.stats.sse, "{name}");
+        }
+    }
+    #[test]
     fn build_time_quantization_implementation_hash_matches_sha256() {
         let got = quantization_implementation();
         assert_eq!(got.len(), 64);
@@ -1422,9 +1460,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            for (scheme_name, block, block_size, max_rel_err) in [
-                ("ggml.q8_0", 32u64, 34u64, 0.02f64),
-                ("ggml.q4_k", 256u64, 144u64, 0.12f64),
+            let [e, o, i] = [experts, out_dim, in_dim].map(|n| n as u64);
+            let named: &[&str] = &["model.blk.0.ffn_gate_exps.weight", "model.blk.3.attn_output.weight"];
+            for (scheme_name, includes, stored, max_rel_err) in [
+                ("ggml.q8_0", &[][..], ("blocks", vec![e, o, i / 32, 34]), 0.02f64),
+                ("ggml.q4_k", &[][..], ("blocks", vec![e, o, i / 256, 144]), 0.12),
+                ("int8.convrot", named, ("weight", vec![e, o, i]), 0.02),
+                ("w4a8.convrot", named, ("weight", vec![e, o, i / 2]), 0.12),
             ] {
                 let scheme = SchemeSpec::parse(scheme_name).unwrap();
                 let selected = select_tensors(
@@ -1433,7 +1475,7 @@ mod tests {
                         default_scheme: &scheme,
                         overrides: &[],
                         components: &["model"],
-                        includes: &[],
+                        includes,
                         excludes: &[],
                         output_precision: "preserve",
                         strict_includes: false,
@@ -1498,12 +1540,7 @@ mod tests {
                 match &t.body {
                     Body::Encoded { encoding, parts } => {
                         assert_eq!(encoding.scheme, scheme_name);
-                        assert_eq!(parts.len(), 1);
-                        assert_eq!(parts[0].role, "blocks");
-                        assert_eq!(
-                            parts[0].shape,
-                            vec![experts as u64, out_dim as u64, in_dim as u64 / block, block_size]
-                        );
+                        assert_eq!((parts[0].role.as_str(), &parts[0].shape), (stored.0, &stored.1));
                     }
                     Body::Data(_) => panic!("expected encoded rank-3 MoE tensor"),
                 }

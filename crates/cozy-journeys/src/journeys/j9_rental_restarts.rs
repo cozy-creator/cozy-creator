@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
 
+use super::j10_kept_projects::now_ms;
 use super::j8_rental_disk::{RENTAL, Rental, User, card, failed, until};
 use crate::harness::{CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, free_loopback_port, random_hex};
 
@@ -76,7 +77,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         Ok(listed.stdout.contains(RENTAL) && runner.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path())?["status"].is_object())
     })?;
     let row = |name: &str| user.cozy(&["run", "ls"]).map(|listed| listed["runs"].as_array().into_iter().flatten().find(|run| run["name"] == name).cloned().unwrap_or_default());
-    let goes = |name: &str, attempt: u64| row(name).map(|run| run["status"] == "in_progress" && !run["started_at_ms"].is_null() && run["retry"]["attempt"].as_u64().unwrap_or(1) == attempt);
+    // For a second at least: an engine that's killed before it has written that a run began takes it for one that didn't, and that's no second attempt.
+    let goes = |name: &str, attempt: u64| row(name).map(|run| run["status"] == "in_progress" && run["started_at_ms"].as_i64().is_some_and(|at| now_ms() - at > 1_000) && run["retry"]["attempt"].as_u64().unwrap_or(1) == attempt);
     let fails = |name: &str, why: &str| row(name).map(|run| run["status"] == "failed" && run["reason"].to_string().contains(why));
 
     // It starts again under a run, twice.

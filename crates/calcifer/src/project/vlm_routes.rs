@@ -117,7 +117,12 @@ fn asset_image_file(
     stand: &[format::Standing],
     i: usize,
     version: Option<u32>,
+    part: Option<&str>,
 ) -> Option<(String, PathBuf)> {
+    if let Some(picture) = part.and_then(|part| super::kept::picture(doc, lock, stand, i, version, part)) {
+        let path = lock.files.get(&picture).filter(|file| !folder.missing(file)).and_then(|file| folder.path(&file.path))?;
+        return Some((picture, path));
+    }
     let asset = &doc.assets[i];
     let files = match version {
         Some(number) => doc.live_version_files(i, number, lock)?,
@@ -315,7 +320,11 @@ pub(super) fn collect_context_from_prompts(
                         mentions.push(RouteMention {
                             key,
                             role: role.clone(),
-                            kind: asset.kind.clone(),
+                            // A picture kept of a take is one, whatever its box makes.
+                            kind: match parsed.part.and_then(|part| super::kept::picture(doc, lock, stand, j, parsed.version, part)) {
+                                Some(_) => "image".to_owned(),
+                                None => asset.kind.clone(),
+                            },
                             asset_type: asset.asset_type.clone(),
                             description,
                         });
@@ -334,11 +343,11 @@ pub(super) fn collect_context_from_prompts(
 
             if include_images
                 && let Some(j) = found_idx
-                && doc.assets[j].kind == "image"
+                && (doc.assets[j].kind == "image" || parsed.part.is_some())
             {
                 let needs_edit_slot = parsed.is_edit() && edit_image_pos.is_none();
                 if let Some((sha, path)) =
-                    asset_image_file(folder, doc, lock, stand, j, parsed.version)
+                    asset_image_file(folder, doc, lock, stand, j, parsed.version, parsed.part)
                 {
                     if is_positional {
                         if let Some(&existing_pos) = image_key_to_idx.get(&spelled_key) {
@@ -456,7 +465,7 @@ pub(super) async fn caption_asset(
     let asset_type = doc.assets[i].asset_type.clone();
 
     let (sha, _image_path) =
-        asset_image_file(&project.folder, &doc, &lock, &stand, i, asked.version).ok_or_else(
+        asset_image_file(&project.folder, &doc, &lock, &stand, i, asked.version, None).ok_or_else(
             || {
                 Refusal(Error::new(
                     Kind::Validation,

@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use cozy_model_catalog::models::{
-    character::{CropInput, FindInVideoInput, FramesInput, LookInput, PrepareInput, SPEC},
+    character::{CropInput, FindFrameInput, FindInVideoInput, FramesInput, LookInput, PrepareInput, SPEC},
     qwen_image_2::ImageInput,
     qwen4::AskInput,
 };
@@ -18,6 +18,7 @@ use strassen_model::{EntrypointPrepareHints, TypedEntrypointPackage, TypedPrepar
 
 mod expressions;
 mod find;
+mod frame;
 mod photos;
 
 #[derive(Debug, Clone, Serialize, Deserialize, WireSchema)]
@@ -550,6 +551,7 @@ pub fn package() -> TypedEntrypointPackage {
             stage(ctx, std::slice::from_ref(&input.image), true)
         })
         .with_entrypoint(&FIND_IN_VIDEO_REGISTRATION, |_: &FindInVideoInput, ctx| stage(ctx, &[], false))
+        .with_entrypoint(&FIND_FRAME_REGISTRATION, |_: &FindFrameInput, ctx| stage(ctx, &[], false))
         .with_entrypoint(&FRAMES_REGISTRATION, |_: &FramesInput, ctx| stage(ctx, &[], false))
         .with_entrypoint(&LOOK_REGISTRATION, |input: &LookInput, ctx| {
             stage(ctx, &[input.body.clone(), input.face.clone()], true)
@@ -760,6 +762,11 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
 #[entrypoint(package = "_/character")]
 async fn find_in_video(req: &mut Request<'_>, input: FindInVideoInput) -> Result<find::Found> {
     find::find(req, input).await
+}
+
+#[entrypoint(package = "_/character")]
+async fn find_frame(req: &mut Request<'_>, input: FindFrameInput) -> Result<frame::Frame> {
+    frame::find(req, input).await
 }
 
 #[entrypoint(package = "_/character")]

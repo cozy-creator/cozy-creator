@@ -327,6 +327,8 @@ struct Live {
     kept: BTreeMap<Speaker, usize>,
     unwritten: bool,
     attempt: u32,
+    /// The calls it's writing, as its machine says them. Never kept.
+    calling: Vec<v1::Calling>,
     /// Monotonic sequence counter for committed `Event::OutputTextDelta` notifications on this run.
     text_seq: u64,
     /// Whether this unsettled run was submitted as a speculative prompt-enhancement rewrite (`cl-1855`).
@@ -419,6 +421,10 @@ impl Drop for Hold {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+fn writing(v1::Calling { index, name, arguments }: v1::Calling) -> Event {
+    Event::CallWriting { index, name, arguments }
 }
 
 /// Its thinking and its words so far, whole, from where a follower opening now begins (xs-209).
@@ -758,6 +764,8 @@ impl Taken {
 pub(crate) struct Taking { calcifer: Arc<Calcifer>, film: String, search: std::sync::OnceLock<RunId> }
 
 impl Taking {
+    pub(crate) fn film(&self) -> &str { &self.film }
+
     /// Before the search is asked for.
     pub(crate) fn new(calcifer: &Arc<Calcifer>, film: &str) -> Arc<Self> {
         lock(&calcifer.taken).films.push(film.to_owned());
@@ -1452,6 +1460,39 @@ impl Calcifer {
         Ok(self.each_store(|store| store.busy(machine))?.into_iter().sum())
     }
 
+    /// Whether anything goes on in an open project, as between two parts of a film, or one is under a lock, which keeps its runs unseen.
+    pub(crate) fn at_work(&self) -> bool {
+        let locked = |owner: &project::RunOwner| matches!(owner.try_store(), Err(StoreError::Locked(_)));
+        self.api.get().and_then(Weak::upgrade).is_some_and(|api| project::any_at_work(&api)) || self.owners().iter().any(locked)
+    }
+
+    /// Whether update `id` of `machine`, asked by a person and not sent yet, waits for a film that's begun (`film_begun`).
+    fn lets_a_film_end(&self, id: &str, machine: &str, project: Option<&str>) -> store::Result<bool> {
+        Ok(self.store.key(id)?.is_some_and(|key| !rc::calcifers(&key)) && self.film_begun(machine, project)?)
+    }
+
+    /// Whether a film made in several parts on `machine` has begun and isn't whole, in any project or in `project`: one run with several goes,
+    /// or a timeline, whose shots are runs of their own. `Locked`: a project is busy just now, so it can't be told.
+    pub(crate) fn film_begun(&self, machine: &str, project: Option<&str>) -> store::Result<bool> {
+        let mine = |owner: &str| project.is_none_or(|project| project == owner);
+        let busy = |owner: &project::RunOwner| owner.try_store().err().filter(|e| matches!(e, StoreError::Locked(code) if code == "project_busy"));
+        if let Some(busy) = self.owners().iter().filter(|owner| mine(owner.project_id())).find_map(busy) {
+            return Err(busy);
+        }
+        let there = |name: &str| name == machine || self.machine_now(name).is_ok_and(|row| row.is_some_and(|row| row.name == machine));
+        let begun = |run: &RunRow| run.started_at_ms.is_some() || run.state != State::Queued && run.machine_state.as_deref() != Some("queued");
+        let runs = self.each_store(|store| store.unsettled()?.iter().map(|id| Ok((store.run(id.as_str())?, store.key(id.as_str())?))).collect::<store::Result<Vec<_>>>())?;
+        let mut unbegun = HashSet::new();
+        for (run, key) in runs.into_iter().flatten().filter_map(|(run, key)| Some((run.filter(|run| mine(&run.owner))?, key))) {
+            let goes = || self.prompt(&run).is_ok_and(|prompt| prompt.goes.is_some_and(|goes| !goes.made.is_empty() || goes.goes_on() && begun(&run)));
+            if run.machine.as_deref().is_some_and(there) && goes() {
+                return Ok(true);
+            }
+            if !begun(&run) { unbegun.extend(key); }
+        }
+        Ok(self.api.get().and_then(Weak::upgrade).is_some_and(|api| project::any_film_begun(&api, project, &unbegun, &there)))
+    }
+
     /// Ends `machine`'s moves to the open RC not sent yet (`Store::yield_moves`, cl-1201): work came for it, which goes first. Whether
     /// one ended.
     pub(crate) fn yield_moves(&self, machine: &str) -> bool {
@@ -1733,7 +1774,7 @@ impl Calcifer {
             match tail.recv().await {
                 Ok((run, event)) if run == *id && !matches!(event,
                     Event::Log { .. } | Event::Progress { .. } | Event::Waiting { .. } | Event::Arriving { .. } | Event::OutputDelta { .. } | Event::Call { .. }
-                    | Event::OutputTextDelta { .. } | Event::ReasoningTextDelta { .. }) => return,
+                    | Event::OutputTextDelta { .. } | Event::ReasoningTextDelta { .. } | Event::CallWriting { .. }) => return,
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => return,
                 Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
@@ -2243,7 +2284,7 @@ impl Calcifer {
             .progress
             .clone()
             .map(|progress| Event::Progress { progress });
-        waiting.into_iter().chain(progress).chain(spoken(live)).collect()
+        waiting.into_iter().chain(progress).chain(spoken(live)).chain(live.calling.iter().cloned().map(writing)).collect()
     }
 
     /// What `id` has thought and said so far, whole.
@@ -3668,12 +3709,35 @@ impl Calcifer {
             if run.state == State::Queued && run.kind == ::api::calcifer::Kind::Update && self.yields(&run, &name) {
                 continue;
             }
+            if run.state == State::Queued && run.kind == ::api::calcifer::Kind::Update {
+                let (mut edits, mut closed, mut runs) = (events::edits(), project::closings(), self.subscribe());
+                let waits = self.lets_a_film_end(id.as_str(), &name, None);
+                if let Err(StoreError::Locked(_)) = waits {
+                    pause.wait(wake, None).await;
+                    continue;
+                }
+                if waits.is_ok_and(|waits| waits) {
+                    self.waiting(id, "waiting for a film to be finished".into());
+                    let settled = async { while let Ok((_, event)) = runs.recv().await && !matches!(event, Event::Completed { .. } | Event::Failed { .. } | Event::Canceled { .. }) {} };
+                    tokio::select! {
+                        _ = edits.changed() => {}
+                        _ = closed.changed() => {}
+                        () = settled => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
+            }
             // Sent now, it would run on what the machine is leaving, or go as it restarts. An update already with the machine
             // finishes what it has first, and what's held here goes to what it became. A move to the open RC not sent yet yields to it
             // instead (cl-1201): only one already sent is waited for.
             if run.state == State::Queued && run.kind != ::api::calcifer::Kind::Update {
                 let mut settled = self.machine_watch(&name);
                 match self.store.updating(&name) {
+                    // A film that's begun goes on before the update, and what its project makes for it. No other begins.
+                    Ok(true) if self.store.update_going(&name).is_ok_and(|update| update.is_some_and(|update| {
+                        update.state == State::Queued && self.lets_a_film_end(update.id.as_str(), &name, Some(&run.owner)).unwrap_or(true)
+                    })) => {}
                     Ok(true) => {
                         if self.yield_moves(&name) {
                             continue;
@@ -4217,8 +4281,8 @@ impl Calcifer {
                 };
                 let (access, _turn) = self.turn(run, machine, sending, false).await?;
                 self.still_there(run.id.as_str())?;
-                // Looked at again as it goes: work that came while it was written goes first (cl-1201).
-                if run.kind == ::api::calcifer::Kind::Update && self.yields(run, machine) {
+                // Looked at again as it goes: work that came while it was written goes first (cl-1201), and so does a film that began.
+                if run.kind == ::api::calcifer::Kind::Update && (self.yields(run, machine) || self.lets_a_film_end(run.id.as_str(), machine, None).is_ok_and(|waits| waits)) {
                     return Ok(());
                 }
                 let token = ensure_placed()?;
@@ -4455,6 +4519,7 @@ impl Calcifer {
         // Each stream says anew that its words are over.
         if let Some(live) = lock(&self.live).get_mut(id) {
             live.words_ended = false;
+            live.calling.clear();
         }
         let (mut batch, mut frames) = (Batch::default(), 0u64);
         let (mut batch_frames, mut batch_started): (usize, Option<Instant>) = (0, None);
@@ -4658,6 +4723,13 @@ impl Calcifer {
                     if !self.not_waiting(id) && granted {
                         let _ = self.events.send((id.clone(), Event::Waiting { reason: String::new(), gpus: None }));
                     }
+                }
+                Frame::CallingDelta(delta) => {
+                    for calling in delta.delta.lines().filter_map(|line| serde_json::from_str::<v1::Calling>(line).ok()) {
+                        lock(&self.live).entry(id.clone()).or_default().calling.push(calling.clone());
+                        let _ = self.events.send((id.clone(), writing(calling)));
+                    }
+                    continue;
                 }
                 Frame::OutputTextDelta(delta) | Frame::ReasoningTextDelta(delta) => {
                     let thinking = delta.kind == ::api::machine::REASONING_TEXT_DELTA;
@@ -5426,7 +5498,8 @@ impl Calcifer {
     /// The film that a shot had searched by `finder`. None: it's another run, or a person's own search.
     fn searched_film(&self, finder: &RunRow) -> Option<String> {
         let key = || self.with_run_store(finder.id.as_str(), |store| store.key(finder.id.as_str())).ok().flatten();
-        if !finder.target.starts_with(::api::calcifer::goes::FINDER) || !key()?.starts_with(vlm::OWN_KEY) { return None }
+        let finds = [::api::calcifer::goes::FINDER, ::api::calcifer::goes::FRAME_FINDER].iter().any(|finds| finder.target.starts_with(finds));
+        if !finds || !key()?.starts_with(vlm::OWN_KEY) { return None }
         let asked: serde_json::Value = serde_json::from_str(finder.spec.payload.as_ref()?.get()).ok()?;
         asked["video"].as_str().map(str::to_owned)
     }

@@ -11,11 +11,11 @@ use sha2::{Digest as _, Sha256};
 use super::tool::{AUTO, EDIT, FieldType, Tool, ToolField};
 
 /// What a node is: the page's node types.
-pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
+pub const KINDS: [&str; 6] = ["image", "video", "audio", "text", "edit", "scene"];
 /// Semantic asset categories for reference handling.
 pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 12] = ["kind", "asset_type", "character", "video_timeline", "description", "text", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
+pub const KEYS: [&str; 13] = ["kind", "asset_type", "character", "video_timeline", "scene", "description", "text", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
@@ -237,6 +237,12 @@ pub fn schema(tools: &[Tool]) -> Value {
                 {"type": "null"}
             ]
         })),
+        ("scene".to_owned(), json!({
+            "type": ["object", "null"],
+            "description": "Scene node: a crude plan that shots are filmed from. Each of these is a map by name",
+            "properties": {"seconds": {"type": "integer"}, "places": {"type": "object"}, "people": {"type": "object"}, "things": {"type": "object"}, "shots": {"type": "object"}},
+            "additionalProperties": false
+        })),
         ("character".to_owned(), json!({
             "type":"object", "required":["raws","looks"],
             "description":"Character sources and Looks on an image node without a tool",
@@ -261,6 +267,7 @@ pub fn schema(tools: &[Tool]) -> Value {
     let mut patterns = Map::new();
     let mut dependent = Map::new();
     dependent.insert("video_timeline".to_owned(), json!({"properties":{"kind":{"const":"video"}}}));
+    dependent.insert("scene".to_owned(), json!({"properties":{"kind":{"const":"scene"}},"propertyNames":{"not":{"pattern":"/"}}}));
     dependent.insert("character".to_owned(), json!({
         "properties":{"kind":{"const":"image"}},
         "propertyNames":{"not":{"pattern":"/"}}
@@ -690,9 +697,10 @@ fn regex_escaped(text: &str) -> String {
 pub fn explain_file(tools: &[Tool]) -> Vec<String> {
     let mut lines = vec![
         "A file: node name to node, each in this order:".to_owned(),
-        row("kind", "image, video, audio, text or edit; implied by its tool or a take's file"),
+        row("kind", "image, video, audio, text, edit or scene; implied by its tool or a take's file"),
         row("asset_type", "character, prop or environment, or null"),
         row("video_timeline", "video node: multi-track v2 timeline (shots, V1/V2 clips, edit_sources, audio_tracks; v1 read-compatible)"),
+        row("scene", "scene node: places, people, things and shots by name, a crude plan that shots are filmed from"),
         row("character", "image node without a tool: raws and looks. Each Look selects its approved take by ID"),
         row("description", "text, for whatever mentions it"),
         row("text", "a text node's words"),

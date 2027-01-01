@@ -496,6 +496,9 @@ pub enum Part {
         name: String,
         arguments: String,
     },
+    /// Only streamed, never in an answer: what a call is, while it's being written, as a line of JSON with the call's place (`index`), its
+    /// function (`name`) and, in another line, its first argument (`arguments`). The whole call comes as `ToolCall`.
+    Calling(String),
 }
 
 /// Ordered user message segment interleaving text and media (`f0fb08ccc` §4).

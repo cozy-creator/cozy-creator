@@ -1118,6 +1118,9 @@ pub enum Event {
     /// What the model thinks before it answers: live as the words are, and never part of them.
     #[serde(rename = "response.reasoning_text.delta")]
     ReasoningTextDelta(OutputTextDelta),
+    /// What calls the model is writing: live as the words are, and never part of them.
+    #[serde(rename = "response.calling.delta")]
+    CallingDelta(OutputTextDelta),
 }
 
 impl Event {
@@ -1133,11 +1136,12 @@ impl Event {
             Event::Gpu(_) => "gpu",
             Event::OutputTextDelta(_) => OUTPUT_TEXT_DELTA,
             Event::ReasoningTextDelta(_) => REASONING_TEXT_DELTA,
+            Event::CallingDelta(_) => CALLING_DELTA,
         }
     }
     /// The SSE event names a run's stream carries.
-    pub const NAMES: [&'static str; 9] = [
-        "state", "progress", "product", "log", "outcome", "call", "gpu", OUTPUT_TEXT_DELTA, REASONING_TEXT_DELTA,
+    pub const NAMES: [&'static str; 10] = [
+        "state", "progress", "product", "log", "outcome", "call", "gpu", OUTPUT_TEXT_DELTA, REASONING_TEXT_DELTA, CALLING_DELTA,
     ];
 }
 
@@ -1145,6 +1149,8 @@ impl Event {
 pub const OUTPUT_TEXT_DELTA: &str = "response.output_text.delta";
 /// The Responses API's event for what a model thinks before it answers.
 pub const REASONING_TEXT_DELTA: &str = "response.reasoning_text.delta";
+/// Calls that a model is writing, a [`Calling`] a line.
+pub const CALLING_DELTA: &str = "response.calling.delta";
 
 /// Words a run's text output made since its follower last heard (xs-209), as the Responses API's
 /// `response.output_text.delta` says them: live, held only in memory while the run goes, and each
@@ -1182,6 +1188,12 @@ impl OutputTextDelta {
         self
     }
 
+    /// The same for the calls it writes.
+    pub fn calling(mut self) -> Self {
+        self.kind = CALLING_DELTA.into();
+        self
+    }
+
     /// Attach the exact committed starting UTF-8 byte offset for gap-free lag recovery.
     pub fn with_byte_offset(mut self, byte_offset: u64) -> Self {
         self.byte_offset = Some(byte_offset);
@@ -1195,6 +1207,18 @@ impl OutputTextDelta {
             None => (self.item_id.as_str(), 0),
         }
     }
+}
+
+/// What is known of a call while the model writes it. The whole call is in its result.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Calling {
+    /// Its place among the answer's calls, from 0.
+    pub index: u32,
+    /// Its function.
+    pub name: String,
+    /// Its first argument, as a call's arguments are said; `{}` until that's written.
+    pub arguments: String,
 }
 
 /// A root run's GPU allocation changed: `grant` binds its lane, `wait` queues it behind `behind`

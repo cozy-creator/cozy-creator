@@ -3,10 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::{
-    ShotRef, Timeline, extract_bracketed_mentions, name_key, parse_inline_frame_mention,
-    unwrap_single_mention,
-};
+use super::{ShotRef, Timeline, name_key, unwrap_single_mention};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -88,8 +85,8 @@ impl Timeline {
                     }
                     ShotRef::Mention { mention, .. } => {
                         if let Some(inner) = unwrap_single_mention(mention)
-                            && let Some(parsed) = parse_inline_frame_mention(inner)
-                            && let Some(sel) = parsed.selector
+                            && let Some(parsed) = crate::mention::mention(inner)
+                            && let Some(sel) = parsed.frame()
                             && let Some(from_id) = canonical_by_key.get(&name_key(parsed.name))
                         {
                             edges.push(DepEdge {
@@ -108,8 +105,8 @@ impl Timeline {
             }
             for (ki, kf) in shot.keyframes.iter().enumerate() {
                 if let Some(inner) = unwrap_single_mention(&kf.image)
-                    && let Some(parsed) = parse_inline_frame_mention(inner)
-                    && let Some(sel) = parsed.selector
+                    && let Some(parsed) = crate::mention::mention(inner)
+                    && let Some(sel) = parsed.frame()
                     && let Some(from_id) = canonical_by_key.get(&name_key(parsed.name))
                 {
                     edges.push(DepEdge {
@@ -123,9 +120,9 @@ impl Timeline {
                     });
                 }
             }
-            for inner in extract_bracketed_mentions(&shot.prompt) {
-                if let Some(parsed) = parse_inline_frame_mention(inner)
-                    && let Some(sel) = parsed.selector
+            for inner in crate::mention::bracketed(&shot.prompt) {
+                if let Some(parsed) = crate::mention::mention(inner)
+                    && let Some(sel) = parsed.frame()
                     && let Some(from_id) = canonical_by_key.get(&name_key(parsed.name))
                 {
                     edges.push(DepEdge {

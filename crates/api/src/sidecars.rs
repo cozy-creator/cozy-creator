@@ -22,7 +22,10 @@ use std::{
 
 use platform::paths::Home;
 use serde::{Deserialize, Serialize};
-use strassen_kernels::catalog::{ARCH_SPECS, ArchSpec};
+use strassen_kernels::{catalog::{ARCH_SPECS, ArchSpec}, pins::{KernelPinsReport, OwnedKernelPin, is_valid_sha256_hex}};
+
+/// `KERNEL_PINS`' `sm` of each CUDA target's package of NVIDIA's libraries (`strassen_kernels_codegen::CUDA_RUNTIME_PIN_SM`).
+pub const CUDA_RUNTIME_PIN_SM: &str = "cuda-runtime";
 
 /// Filename of the universal Apple Silicon Metal shader library bundled in macOS Strassen releases.
 pub const STRASSEN_APPLE_METALLIB: &str = "strassen_kernels_apple.metallib";
@@ -612,6 +615,34 @@ pub fn resolve_dirs_for_version(
     })
 }
 
+/// Locked, shared, by whoever uses a folder of kernels or of NVIDIA's libraries: it stays as long.
+pub const IN_USE: &str = ".in-use";
+
+/// The digest of `pin`'s file, if the build of `pins` can tell it from others.
+pub fn pinned_sha<'a>(pins: &KernelPinsReport, pin: Option<&'a OwnedKernelPin>) -> Option<&'a str> {
+    let pin = pin.filter(|pin| is_valid_sha256_hex(&pin.sha256) && parse_schema_hash_hex(&pins.schema_hash) == Some(pin.schema_hash))?;
+    Some(&pin.sha256)
+}
+
+/// What the kernels of `pins`' build are called on `target`: one digest over those of its files. None: it has no list of them.
+pub fn kernel_set(pins: &KernelPinsReport, target: &str) -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+    let kernels = pins.pins.iter().filter(|pin| pin.target == target && pin.sm != CUDA_RUNTIME_PIN_SM);
+    let mut files: Vec<_> = kernels.filter_map(|pin| Some(format!("{} {}\n", pin.local_name, pinned_sha(pins, Some(pin))?.to_ascii_lowercase()))).collect();
+    files.sort();
+    (!files.is_empty()).then(|| hex::encode(Sha256::digest(files.concat())))
+}
+
+impl SidecarDirs {
+    /// With the folder that `pins`' build keeps its own kernels in, if it has a list of them. The others are only read then.
+    pub fn with_kernels_of(mut self, pins: &KernelPinsReport, target: &str, home: &Home) -> Self {
+        let Some(set) = kernel_set(pins, target) else { return self };
+        let before = std::mem::replace(&mut self.lib_dir, home.kernel_sets().join(set));
+        self.extra_lib_dirs.insert(0, before);
+        self
+    }
+}
+
 /// Whether nothing but Cozy's lies in `lib`, as in `/usr/local/lib/cozy/strassen`. The kernels take a cuDNN beside themselves first, so
 /// they don't go where a person may have one, such as `/usr/local/lib`.
 pub fn cozys_alone(lib: &Path) -> bool {
@@ -744,6 +775,7 @@ pub fn inspect_local(home: &Home, installed_exe: Option<&Path>) -> LocalSidecarS
             completeness: None,
         };
     };
+    let dirs = dirs.with_kernels_of(&strassen_kernels::pins::current_pins_report(), CURRENT_TARGET, home);
     let completeness = check_completeness_with(&dirs, CURRENT_TARGET, backend);
     LocalSidecarStatus {
         probe,

@@ -798,6 +798,11 @@ impl Updates {
         *self.strassen_sha256.lock().unwrap() = None;
     }
 
+    /// Whether another program than this one may start here next: this one's update isn't confirmed, or another is in its place.
+    pub(crate) fn may_be_taken_back(&self) -> bool {
+        self.has_pending_activation() || swapped()
+    }
+
     /// Whether an update activation (`pending.json`) is currently awaiting readiness commit.
     pub(crate) fn has_pending_activation(&self) -> bool {
         self.paths.update("pending.json").is_file()
@@ -815,17 +820,14 @@ impl Updates {
         self.ended.lock().unwrap().iter().any(is_bad)
     }
 
-    /// Stages a rollback-protected `cozy` binary + pinned kernel swap during pod boot
-    /// (`pending.json` + `status.json` in state `"starting"`, `.cozy-previous` / kernel backups,
-    /// atomic replace at `launch` and kernel targets). On failure, rolls back everything and
-    /// leaves the running binary + kernels untouched (`cr-404`).
+    /// Puts the `cozy` at `staged` in place during pod boot, to be taken back if it never serves (`pending.json` + `status.json` in state
+    /// `"starting"`, `.cozy-previous`, atomic replace at `launch`). Its kernels lie in a folder of their own already.
     pub(super) fn begin_boot_cozy_swap(
         &self,
         operation: &str,
         launch: &Path,
         staged: &Path,
         to_version: &str,
-        staged_kernels: &[StrassenSwapItem],
     ) -> io::Result<()> {
         if !swapped() {
             super::binary::keep(launch, !self.dev())?;
@@ -841,32 +843,18 @@ impl Updates {
             ..Status::default()
         };
         status.enter("starting");
-        let strassen_backups = if !staged_kernels.is_empty() {
-            let sha256_before = read_marker(&self.paths, STRASSEN_SHA256)?;
-            let backups = backup_strassen_targets(staged_kernels)?;
-            Some(StrassenPending {
-                backups,
-                sha256_before,
-            })
-        } else {
-            None
-        };
         let pending = Pending {
             status: status.clone(),
             binary: Some(launch.to_path_buf()),
             dev: false,
             manual_engine: false,
             manual_strassen: false,
-            strassen: strassen_backups.clone(),
+            strassen: None,
         };
         let previous_status = self.state.lock().unwrap().status.take();
         self.end(previous_status);
         self.record("pending.json", &pending)?;
         if let Err(error) = (|| -> io::Result<()> {
-            if let Some(sp) = &strassen_backups {
-                swap_strassen_items(staged_kernels, &sp.backups)?;
-                self.invalidate_strassen_sha256();
-            }
             super::binary::swap(launch, staged)?;
             self.record("status.json", &status)?;
             self.state.lock().unwrap().status = Some(status);
@@ -1424,9 +1412,9 @@ impl Updates {
             .as_ref()
             .map(|ps| ps.items.iter().map(|i| i.name.clone()).collect())
             .unwrap_or_default();
-        // Stage any missing or mismatched pinned kernels for the candidate `cozy` binary BEFORE
-        // draining (`cr-404`). Skips any SM file explicitly supplied via `--strassen <local.so>`.
-        let mut synced_sidecars = match &binary {
+        // The candidate's kernels go into their own folder now: nothing that runs looks there, and it finds them once it starts (cl-1969).
+        // Not those given by hand (`--strassen <local.so>`).
+        let laid = match &binary {
             Some(bin) => {
                 let candidate_exe = bin.staged.as_deref().unwrap_or(&bin.launch);
                 match self.ensure_candidate_engine_sidecars(
@@ -1434,7 +1422,7 @@ impl Updates {
                     &bin.version,
                     &explicit_strassen_names,
                 ) {
-                    Ok(staged) => staged,
+                    Ok(laid) => laid,
                     Err(error) => {
                         if let Some(ref ps) = prepared_strassen {
                             let _ = fs::remove_dir_all(&ps.staging_dir);
@@ -1443,7 +1431,7 @@ impl Updates {
                     }
                 }
             }
-            None => super::rc_autoupdate::StagedSidecarsForEngine::empty(),
+            None => vec![],
         };
         // Strassen-only fast path: zero Engine/pod restart!
         if !needs_restart {
@@ -1502,7 +1490,7 @@ impl Updates {
             self.set(|s| s.to = to.clone())?;
             let activation = self.drain()?;
             self.set(|s| s.enter("installing"))?;
-            if prepared_strassen.is_some() || !synced_sidecars.is_empty() {
+            if prepared_strassen.is_some() {
                 self.retire_native()?;
             }
             if request.gpu_memory_limit.is_some() || request.mode.is_some() {
@@ -1525,17 +1513,10 @@ impl Updates {
             }
         }
         let explicit_strassen_sha256 = prepared_strassen.as_ref().map(|ps| ps.sha256.clone());
-        let synced_names: Vec<String> = synced_sidecars
-            .items
-            .iter()
-            .map(|i| i.name.clone())
-            .collect();
-        let synced_commit = synced_sidecars.commit.clone();
         let mut all_strassen_items = Vec::new();
         if let Some(ps) = &mut prepared_strassen {
             all_strassen_items.append(&mut ps.items);
         }
-        all_strassen_items.append(&mut synced_sidecars.items);
         let sidecars_lock = if !all_strassen_items.is_empty() {
             self.sidecar_context
                 .get()
@@ -1578,7 +1559,6 @@ impl Updates {
             self.set(|s| s.enter("starting"))
         })();
         drop(sidecars_lock);
-        drop(synced_sidecars);
         if let Some(ref ps) = prepared_strassen {
             let _ = fs::remove_dir_all(&ps.staging_dir);
         }
@@ -1607,18 +1587,8 @@ impl Updates {
             }
             return Err(error);
         }
-        if !synced_names.is_empty() {
-            let short_input = synced_commit
-                .as_deref()
-                .map(|c| &c[..12.min(c.len())])
-                .unwrap_or("unpinned");
-            tracing::info!(
-                target: crate::config::MACHINE,
-                "update {}: co-updated pinned Strassen kernels [{}] (kernel_input {short_input}) alongside cozy {}",
-                request.operation,
-                synced_names.join(", "),
-                to.cozy
-            );
+        if !laid.is_empty() {
+            tracing::info!(target: crate::config::MACHINE, "update {}: the kernels of cozy {} are here: {}", request.operation, to.cozy, laid.join(", "));
         }
         tracing::info!(target: crate::config::MACHINE,
             "update {}: restarting on cozy {}",
@@ -1643,14 +1613,14 @@ impl Updates {
         candidate_exe: &Path,
         candidate_version: &str,
         skip_local_names: &[String],
-    ) -> io::Result<super::rc_autoupdate::StagedSidecarsForEngine> {
+    ) -> io::Result<Vec<String>> {
         let Some(ctx) = self.sidecar_context.get() else {
-            return Ok(super::rc_autoupdate::StagedSidecarsForEngine::empty());
+            return Ok(vec![]);
         };
         let required_sms =
             super::rc_autoupdate::required_kernel_sms_for_gpus(&ctx.gpus, platform::release::TARGET);
         if required_sms.is_empty() {
-            return Ok(super::rc_autoupdate::StagedSidecarsForEngine::empty());
+            return Ok(vec![]);
         }
         let _lock = super::local_sidecars::acquire_sidecars_lock(&ctx.home).map_err(|e| {
             io::Error::other(Coded {
@@ -1668,6 +1638,7 @@ impl Updates {
             self.has_manual_strassen_override() || self.allow_unpinned_kernels(),
             &ctx.runtime,
         )
+        .and_then(super::rc_autoupdate::StagedSidecarsForEngine::lay)
         .map_err(|e| {
             io::Error::other(Coded {
                 code: e.code,
@@ -2932,6 +2903,7 @@ mod tests {
         assert!(paths.update("pending.json").is_file());
 
         let mut callback_ran = false;
+        assert!(updates.may_be_taken_back(), "what the earlier program needs stays");
         updates
             .commit_and_ready(
                 || {

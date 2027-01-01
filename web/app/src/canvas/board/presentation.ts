@@ -219,7 +219,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   let note = ""
   if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (coming) note = "Uploading the file"
-  else if (!output && !words && asset) note = asset.fields?.character ? photosOf(view) || "Character" : isEdit(asset) ? "Timeline" : store.chatOf(name) ? "Chat" : { audio: "Audio", video: "Video", image: "Image", file: "A file" }[kind as string] ?? ""
+  else if (!output && !words && asset) note = asset.fields?.character ? photosOf(view) || "Character" : isEdit(asset) ? "Timeline" : store.chatOf(name) ? "Chat" : { audio: "Audio", video: "Video", image: "Image", file: "A file", scene: "Scene" }[kind as string] ?? ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)
   const struck = literalWords ? [] : mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)
   return {

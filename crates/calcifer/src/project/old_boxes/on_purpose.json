@@ -218,7 +218,7 @@
   }
  },
  "chat": {
-  "why": "A chat looks, reads and edits as a coding agent does, has fewer words to read, and plans a film (cl-1925, cl-1943, cl-1913).",
+  "why": "A chat looks, reads and edits as a coding agent does, has fewer words to read, and plans a film (cl-1925, cl-1943, cl-1913), and finds something in a film (cr-580).",
   "fields": {
    "/write/0/spec/payload/prompt/text": "What is on <Quay>?",
    "/write/0/spec/payload/tools/functions/0/description": "Lists the names and kinds of the project's boxes, those used last first.",
@@ -286,6 +286,41 @@
      },
      "required": [
       "names"
+     ],
+     "additionalProperties": false
+    }
+   },
+   "/write/0/spec/payload/tools/functions/13": {
+    "name": "find",
+    "description": "Finds a moment in what a video box made and shows you that whole frame, or tells you that nothing shows it. Say keep, and the frame stays with that take: other boxes then show the same by writing <box.name>, such as <Quay.robot>, and it's found again when the box is rendered anew.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": "string",
+       "description": "The box's name"
+      },
+      "query": {
+       "type": "string",
+       "description": "What the frame is to show, in plain words: the last moment where everybody can be seen; she laughs; the robot, seen best"
+      },
+      "from_s": {
+       "type": "number",
+       "description": "Look only from this second on. -2: in the last two seconds, to see how a shot ends"
+      },
+      "keep": {
+       "type": "string",
+       "description": "The name to keep it by"
+      },
+      "take": {
+       "type": "integer",
+       "minimum": 1,
+       "description": "Left out: the approved one, else the newest"
+      }
+     },
+     "required": [
+      "name",
+      "query"
      ],
      "additionalProperties": false
     }

@@ -97,7 +97,10 @@ impl Film {
     pub(super) async fn accepted(&self, number: u64) {
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let there = async { while !store.run_by_number(number).unwrap().is_some_and(|run| run.state == crate::store::State::Accepted) { tokio::time::sleep(Duration::from_millis(20)).await } };
-        tokio::time::timeout(Duration::from_secs(60), there).await.unwrap_or_else(|_| panic!("run {number} isn't there: {:?}", self.project.jobs.board().ended));
+        tokio::time::timeout(Duration::from_secs(60), there).await.unwrap_or_else(|_| {
+            let runs: Vec<_> = store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().map(|run| (run.target, run.state, run.machine)).collect();
+            panic!("run {number} isn't there, but {runs:?}; {:?}", self.project.jobs.board().ended)
+        });
     }
 
     /// Its machine has made run `number`'s film.
@@ -328,6 +331,41 @@ fn an_older_film_is_chosen_and_a_deleted_one_comes_back() {
         film.asks(Method::DELETE, "assets/Movie", json!({})).await;
         film.asks(Method::POST, "history/undo", json!({})).await;
         assert_eq!(film.takes(), [2, 1]);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A shot's film keeps all that its function was asked with, from the moment it's sent, and is read as a take is. One that's deleted isn't read any more.
+#[test]
+fn a_shots_film_keeps_what_was_sent() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Gulls in the light of <s1:last>.")).await;
+        film.renders().await;
+        film.accepted(1).await;
+        let first = film.sent(1).await;
+        let on_its_way: Vec<_> = film.project.folder.walk_now().unwrap().pending.values().filter_map(|sent| sent.version.request.clone()).collect();
+        assert_eq!(json!(on_its_way), json!([first]));
+        film.makes(1).await;
+        let second = film.sent(2).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        assert!(first["prompt"].to_string().contains("A ferry leaves the quay.") && second["prompt"].to_string().contains("sha256:"), "{first} {second}");
+        for (shot, sent) in [("s1", first), ("s2", second)] {
+            let id = &film.films(shot)[0];
+            let read = film.asks(Method::GET, &format!("assets/Movie/films/{id}"), json!({})).await;
+            assert_eq!((&read["request"], &read["id"], &read["seed"], &read["state"]), (&sent, &json!(id), &sent["seed"], &json!("done")), "{read}");
+            assert_eq!(read["fields"]["video_shot"], json!(shot), "{read}");
+            assert!(read["file"].is_string() && read["outputs"]["video"].is_string(), "{read}");
+        }
+        let id = film.films("s2").remove(0);
+        film.project.folder.update_lock(|lock| lock.asset_mut("Movie", "").films.iter_mut().for_each(|film| film.request = None)).unwrap();
+        assert_eq!(film.asks(Method::GET, &format!("assets/Movie/films/{id}"), json!({})).await.get("request"), None, "one from before this was kept");
+        film.asks(Method::DELETE, &format!("assets/Movie/films/{id}"), json!({})).await;
+        let gone = reqwest::get(format!("{}/assets/Movie/films/{id}", film.at)).await.unwrap();
+        assert_eq!(gone.status(), 404);
         film.api.down().await.unwrap();
     });
 }
@@ -692,6 +730,9 @@ fn nothing_is_left_of_a_deleted_videos_films() {
         let frame = files.iter().find(|file| file.extension().is_some_and(|end| end == "png") && file.file_name().unwrap().to_string_lossy().starts_with(super::folder::hex_of(&of))).expect("the frame cut for the second shot");
         let frame = std::fs::read(frame).unwrap();
         assert!(!holds(&made).is_empty() && !holds(&frame).is_empty());
+        // What the second was asked with names the frame, which holds it no longer than the film.
+        let named = film.project.folder.lock().unwrap().asset("Movie").unwrap().films_of("s2")[0].request.clone().unwrap();
+        assert!(json!(named).to_string().contains("sha256:"), "{named:?}");
 
         let folder = &film.project.folder;
         film.asks(Method::DELETE, "assets/Movie", json!({})).await;
@@ -735,12 +776,12 @@ impl Film {
         let run = self.run(number).await;
         let outcome = match picture {
             Err(()) => json!({"status": "failed"}),
-            Ok(None) => json!({"status": "succeeded", "result": {"of": []}, "outputs": []}),
+            Ok(None) => json!({"status": "succeeded", "result": {"of": [], "why": ["It isn't there."]}, "outputs": []}),
             Ok(Some(picture)) => {
                 let bytes = std::fs::read(picture).unwrap();
                 self.told.made.lock().unwrap().insert((run.sent_id().as_str().to_owned(), "pictures".to_owned()), bytes.clone().into());
                 let still = json!({"output": "pictures", "index": 1, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(picture).unwrap(), "media_type": "image/png"});
-                json!({"status": "succeeded", "result": {"of": [0]}, "outputs": [still]})
+                json!({"status": "succeeded", "result": {"of": [0], "at_s": [1.0], "why": [SEEN]}, "outputs": [still]})
             }
         };
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
@@ -751,6 +792,9 @@ impl Film {
 
     fn warnings(&self) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().versions.last().unwrap().warnings.clone() }
 }
+
+/// What a search says of the frame it found.
+pub(super) const SEEN: &str = "A heron stands on the third bollard.";
 
 const MARA: &str = "a woman of about 30, short black hair, red wool coat";
 
@@ -874,6 +918,7 @@ fn whom_a_shot_takes_over_is_cut_out_of_the_other_shots_film() {
         film.lands(1).await;
         assert_eq!((film.runs().await, film.warnings()), (3, Vec::<String>::new()));
         assert!(!film.project.folder.lock().unwrap().files.contains_key(&picture), "the picture stays among the project's files");
+        assert!(!matches!(film.project.folder.copies().unwrap(), super::copies::Copies::Owed { .. }), "nothing was deleted");
         let doc = super::Doc::load(&film.project.folder).unwrap();
         let missing = doc.missing_names(doc.find("Movie").unwrap(), &[], &film.project.folder.lock().unwrap());
         assert!(missing.is_empty(), "whom it takes over counts as a box that isn't there: {missing:?}");
@@ -923,9 +968,12 @@ fn whom_a_shot_takes_over_stays_in_an_encrypted_project() {
         film.searched(2, Ok(Some(&still))).await;
         film.accepted(3).await;
         assert_eq!(outside(), (vec![], true), "while the shot is made");
+        let keeps = |version: &super::folder::Version| json!(version.request).to_string().contains(MARA);
+        assert!(film.project.folder.walk_now().unwrap().pending.values().any(|sent| keeps(&sent.version)));
         film.makes(3).await;
         film.lands(1).await;
         assert_eq!(outside(), (vec![], true), "once it's made");
+        assert!(film.project.folder.lock().unwrap().asset("Movie").unwrap().films_of("s2").iter().any(|film| keeps(film)));
         film.api.down().await.unwrap();
     });
 }

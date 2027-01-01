@@ -19,6 +19,7 @@ use crate::types::{CallSpec, MediaInput, MediaOr, ModelRequest, PromptInput};
 pub const ALL_TARGETS: &[&str] = &[
     "birefnet/remove_background",
     "character/crop",
+    "character/find_frame",
     "character/find_in_video",
     "character/frames",
     "character/look",
@@ -84,6 +85,7 @@ pub mod targets {
     pub mod character {
         pub const PACKAGE: &str = "character";
         pub const CROP: &str = "character/crop";
+        pub const FIND_FRAME: &str = "character/find_frame";
         pub const FIND_IN_VIDEO: &str = "character/find_in_video";
         pub const FRAMES: &str = "character/frames";
         pub const LOOK: &str = "character/look";
@@ -230,6 +232,24 @@ impl ModelRequest for CharacterCropRequest {
     const TARGET: &'static str = "character/crop";
 }
 
+/// Request payload for `character/find_frame`: Ask for a moment of a video in plain words and get a whole frame that shows it, or nothing: "the last moment where everybody can be seen", "she laughs", "the robot, seen best".
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterFindFrameRequest {
+    pub video: MediaInput,
+    /// Each is answered by itself, all in one look.
+    pub queries: Vec<String>,
+    /// A question about the video that is answered in words, in the same look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also: Option<String>,
+    /// Look only from this second on. Less than 0 counts from the end: -2 is the last two seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_s: Option<f64>,
+}
+
+impl ModelRequest for CharacterFindFrameRequest {
+    const TARGET: &'static str = "character/find_frame";
+}
+
 /// Structured field payload for `CharacterFindInVideoLookForItem`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CharacterFindInVideoLookForItem {
@@ -256,6 +276,12 @@ impl ModelRequest for CharacterFindInVideoRequest {
 pub struct CharacterFramesRequest {
     pub video: MediaInput,
     pub at_s: Vec<f64>,
+    /// Their longer side, scaled down to this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<i64>,
+    /// Whether each has its number in its upper left corner, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numbered: Option<bool>,
 }
 
 impl ModelRequest for CharacterFramesRequest {
@@ -2165,6 +2191,15 @@ impl<'a> CharacterModels<'a> {
 
     /// Build a [`CallSpec`] for `character/crop` (for `CozyCtx::join_all` or memoized calls).
     pub fn crop_spec(&self, req: &CharacterCropRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `character/find_frame`.
+    pub async fn find_frame(&self, req: CharacterFindFrameRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/find_frame` (for `CozyCtx::join_all` or memoized calls).
+    pub fn find_frame_spec(&self, req: &CharacterFindFrameRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
     /// Invoke `character/find_in_video`.

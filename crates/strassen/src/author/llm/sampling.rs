@@ -714,6 +714,8 @@ pub(super) struct StreamAccumulator {
     pub(super) next_seq: u64,
     /// Reads calls out of the answer, where the prompt offers functions.
     pub(super) calls: Option<CallReader>,
+    /// How many bytes `Part::Calling` has said so far.
+    pub(super) called: usize,
 }
 
 impl StreamAccumulator {
@@ -735,6 +737,7 @@ impl StreamAccumulator {
             visible_text: String::new(),
             next_seq: 0,
             calls: None,
+            called: 0,
         }
     }
 
@@ -767,9 +770,14 @@ impl StreamAccumulator {
         if !chunk.trim().is_empty() {
             self.allow_thinking_open = false;
         }
-        match self.calls.as_mut().map(|calls| calls.read(chunk)) {
-            Some(heard) => self.emit_parts(heard, host),
-            None => self.emit_part(Part::Text(chunk.to_owned()), host),
+        let Some(calls) = &mut self.calls else { return self.emit_part(Part::Text(chunk.to_owned()), host) };
+        let (heard, writing) = (calls.read(chunk), calls.writing());
+        let mut host = host;
+        self.emit_parts(heard, host.as_deref_mut());
+        if let Some(line) = writing {
+            let at = self.called;
+            self.called += line.len();
+            self.say(0, at, Part::Calling(line), host);
         }
     }
 
@@ -793,10 +801,14 @@ impl StreamAccumulator {
                 0
             }
         };
+        self.say(self.parts.len() - 1, byte_offset, part, host);
+    }
+
+    fn say(&mut self, part_index: usize, byte_offset: usize, part: Part, host: Option<&mut (dyn RequestHost + '_)>) {
         if self.emit_events {
             let delta = TextDelta {
                 item: self.item,
-                part_index: self.parts.len() - 1,
+                part_index,
                 seq: self.next_seq,
                 byte_offset,
                 part,

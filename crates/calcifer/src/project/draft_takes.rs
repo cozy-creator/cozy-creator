@@ -26,7 +26,7 @@ use super::{
     crdt::{Prose, split_field_path},
     edits::{Merged, merged},
     folder::Lock,
-    format::{ASSET_TYPE, DRAFTS, ENHANCED, EnhancedPrompt, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, VIDEO_TIMELINE, digest, end_trimmed},
+    format::{ASSET_TYPE, DRAFTS, ENHANCED, EnhancedPrompt, NODE_KIND, PROMPT, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, SCENE, VIDEO_TIMELINE, digest, end_trimmed},
     unseen::{id_of, key_of},
     written::{Boxed, TOOL, Written},
 };
@@ -45,7 +45,7 @@ const SAID: &str = "made_said";
 /// That take.
 const MADE: &str = "made";
 /// What a box holds whichever draft is open.
-pub(super) const OF_BOX: [&str; 11] = [NODE_KIND, ASSET_TYPE, "description", "character", VIDEO_TIMELINE, STARRED, "approved", SELECTED_VERSION, SELECTED_VERSION_ID, "face_identity", DRAFTS];
+pub(super) const OF_BOX: [&str; 12] = [NODE_KIND, ASSET_TYPE, "description", "character", VIDEO_TIMELINE, SCENE, STARRED, "approved", SELECTED_VERSION, SELECTED_VERSION_ID, "face_identity", DRAFTS];
 
 /// Newer than any before it, a restart's too: by it a page tells which of two answers came later.
 pub(super) fn rev() -> u64 {
