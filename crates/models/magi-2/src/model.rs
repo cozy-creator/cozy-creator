@@ -155,7 +155,7 @@ impl<'g> Part<'g, '_> {
 }
 
 /// A head's experts read its slice of the rows. `x` is `[1, rows, experts' width / heads]`.
-fn experts<'g>(b: &Ops<'g>, c: &TransformerConfig, x: Value<'g>) -> Result<Value<'g>> {
+pub fn experts<'g>(b: &Ops<'g>, c: &TransformerConfig, x: Value<'g>) -> Result<Value<'g>> {
     let e = &c.experts;
     let router = Router { score: RouterScore::Sigmoid, renorm: true, scale: CanonicalF32::new(e.scale), ..Router::default() };
     let keys = MoeKeys { router: "gate".into(), shared_prefix: None, packed_experts: true, pick_bias: Some("expert_bias".into()), ..MoeKeys::default() };
