@@ -3,4 +3,7 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod film;
+pub mod kinds;
 pub mod solve;
+pub mod tell;

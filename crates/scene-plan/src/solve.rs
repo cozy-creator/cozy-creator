@@ -76,12 +76,12 @@ pub struct Thing {
 
 impl Thing {
     /// Half its width or depth, by the way it's turned.
-    fn half(&self, across: bool) -> f64 {
+    pub(crate) fn half(&self, across: bool) -> f64 {
         let sideways = self.turn.to_radians().sin().abs() > 0.7;
         self.size[usize::from(across == sideways)] / 2.
     }
 
-    fn halves(&self) -> Spot {
+    pub(crate) fn halves(&self) -> Spot {
         [self.half(true), self.half(false)]
     }
 
@@ -193,7 +193,16 @@ pub struct Solved {
     pub steps: Vec<(f64, f64, Vec<Done>)>,
 }
 
-fn near(a: Spot, b: Spot) -> f64 {
+/// The seat that `name` got where none stood. It's no thing that anybody names.
+pub(crate) fn seat_of(name: &str) -> String {
+    format!("seat_of_{name}")
+}
+
+pub(crate) fn is_seat(thing: &str) -> bool {
+    thing.starts_with("seat_of_")
+}
+
+pub(crate) fn near(a: Spot, b: Spot) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
@@ -201,11 +210,11 @@ fn angle(from: Spot, to: Spot) -> f64 {
     (to[0] - from[0]).atan2(from[1] - to[1]).to_degrees().rem_euclid(360.)
 }
 
-fn found<'a, T>(list: &'a [(String, T)], name: &str) -> Option<&'a T> {
+pub(crate) fn found<'a, T>(list: &'a [(String, T)], name: &str) -> Option<&'a T> {
     list.iter().find(|(held, _)| held == name).map(|(_, value)| value)
 }
 
-fn set<T>(list: &mut Vec<(String, T)>, name: &str, value: T) {
+pub(crate) fn set<T>(list: &mut Vec<(String, T)>, name: &str, value: T) {
     match list.iter_mut().find(|(held, _)| held == name) {
         Some(held) => held.1 = value,
         None => list.push((name.to_owned(), value)),
@@ -369,7 +378,7 @@ impl Solver<'_> {
             None => None,
         };
         let top = under.top();
-        let others: Vec<Thing> = self.source.things.iter().filter(|(held, _)| held != name && !self.busy.contains(held)).filter_map(|(held, given)| match (found(&self.things, held), given) {
+        let others: Vec<Thing> = self.source.things.iter().filter(|(held, _)| held != name && !is_seat(held) && !self.busy.contains(held)).filter_map(|(held, given)| match (found(&self.things, held), given) {
             (Some(there), _) => Some(there.clone()),
             (None, ThingIn::Is(there)) => Some(there.clone()),
             _ => None,
@@ -455,7 +464,7 @@ impl Solver<'_> {
 
     fn taken(&self, at: Spot, who: &str) -> bool {
         self.people.iter().any(|(name, body)| name != who && !body.gone && near(body.spot, at) < 0.5)
-            || self.things.iter().any(|(_, thing)| thing.held.is_none() && thing.z < 1. && thing.size[2] > 0.25 && thing.covers(at, 0.08))
+            || self.things.iter().any(|(name, thing)| !is_seat(name) && thing.held.is_none() && thing.z < 1. && thing.size[2] > 0.25 && thing.covers(at, 0.08))
             || self.source.room.is_some_and(|room| (0..2).any(|i| at[i].abs() > room[i] / 2. - 0.2))
     }
 
@@ -682,9 +691,7 @@ impl Solver<'_> {
             (None, Some(_)) if near(was.spot, next.spot) > 0.1 => angle(was.spot, next.spot),
             _ => was.turn,
         };
-        if go.faces.is_some() || go.to.is_some() {
-            next.look = self.look_of(name, go);
-        }
+        next.look = self.look_of(name, go);
         set(&mut self.people, name, next.clone());
 
         let enters = go.to.is_some() && was.gone;
@@ -696,7 +703,8 @@ impl Solver<'_> {
             }
             None => None,
         };
-        if next.seat && !seats.iter().any(|(held, ..)| held == name) {
+        let has_one = seats.iter().any(|(held, ..)| held == name) || self.source.things.iter().any(|(held, _)| *held == seat_of(name));
+        if next.seat && !has_one {
             seats.push((name.to_owned(), next.spot, next.z));
         }
         let edge = if next.spot[0] >= 0. { 1. } else { -1. };
