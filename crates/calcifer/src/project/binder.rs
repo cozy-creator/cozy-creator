@@ -2050,13 +2050,10 @@ impl<'a> Binder<'a> {
             let has_selection = ep.is_some_and(|e| {
                 !e.selected_references.is_empty() || !e.omitted_references.is_empty()
             });
-            let plan_refs = has_selection.then(|| {
-                ep.expect("checked above")
-                    .selected_references
-                    .iter()
-                    .map(|id| SelectedRef::new(id.clone()))
-                    .collect::<Vec<_>>()
-            });
+            // A rewrite kept from before may have chosen the edited video as a reference too.
+            let chosen: Vec<&String> = ep.into_iter().flat_map(|ep| &ep.selected_references)
+                .filter(|id| !self.mention_of(id).is_some_and(|mention| self.is_edited_clip(&mention))).collect();
+            let plan_refs = has_selection.then(|| chosen.iter().map(|id| SelectedRef::new((*id).clone())).collect::<Vec<_>>());
 
             // Strip any missing/deleted mentions recorded from Original AND normalize author
             // aliases (e.g. dotted-box `<hero.v1>` -> `<hero_v1>`, `<self.1>` -> `<Shot.1>`)
@@ -2127,7 +2124,7 @@ impl<'a> Binder<'a> {
             };
             bundle.lock_required_single_reference();
             // What it chose and can't be found is never left out: the person sees which, and nothing is sent.
-            let lost = ep.into_iter().flat_map(|ep| &ep.selected_references)
+            let lost = chosen.into_iter()
                 .find(|id| bundle.find_asset(id).is_none() && bundle.group_assets(id).is_empty() && !bundle.has_slot_only_asset(id));
             if let Some(id) = lost {
                 let why = format!("The enhanced prompt uses {id}, which your own prompt doesn't mention. Press Refresh at the enhanced prompt.");
@@ -7824,6 +7821,18 @@ mod tests {
             1,
             "sole required swap donor must not be dropped"
         );
+        // One kept from before, which has the edited clip as a reference too, sends it once.
+        let mut twice = single_fields.clone();
+        twice.insert("prompt".into(), json!("<Edit:Clip> Replace the dancer of <Clip> with <Donor>"));
+        let kept = EnhancedPrompt {
+            prompt: Some("subject_definitions:\n- <Donor>: dancer\ndetailed_description:\n[Shot 1] <Donor> dances in <Clip>.".into()),
+            selected_references: vec!["Donor".into(), "Clip".into()],
+            omitted_references: vec![],
+            ..Default::default()
+        };
+        let sent = bind(&Call { fields: &twice, enhanced: Some(&kept), ..single_call }).unwrap().payload;
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1, "{sent}");
+        assert!(sent["prompt"]["text"].as_str().unwrap().contains("dances in the guide video."), "{sent}");
 
         // 2. Multi-sheet character on `character_swap`: omitting ALL sheets (`[]`) is refused
         //    cleanly with `reference_required` before starting a run!
