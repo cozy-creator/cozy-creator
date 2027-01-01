@@ -91,9 +91,29 @@ fn main() {
             let look = film.join("../inside-truth.safetensors").exists();
             let graph = Ops::record_multi(&named, weights.as_ref(), |ops, v| {
                 let inside = std::cell::RefCell::new(Vec::new());
+                let asked = std::cell::Cell::new(0);
+                let tau = of("SPARSE").map(|tau| tau as f32);
                 let heads = Attn { approx: if card { Approx::Int8Dense } else { Approx::Exact }, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
                 let branch = Branch { given: [v[2], v[3], v[4]], turns: [v[5], v[6]], rows };
-                let made = transformer(ops, &c, &[branch], [v[0], v[1]], |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads), &inside)?;
+                let made = transformer(ops, &c, &[branch], [v[0], v[1]], |b, q, (k, v), sinks| {
+                    let layer = asked.get();
+                    asked.set(layer + 1);
+                    let Some(tau) = tau.filter(|_| c.has_experts(layer)) else { return b.attention_with_sinks(q, (k, v), sinks, &heads) };
+                    // Sound and words first. Eight times one query head of each group, so that each has its own keys.
+                    let (pictures, all, group) = (rows.by_kind()[0], rows.total(), c.heads() / c.kv_heads);
+                    let turned = |x| b.concat(&[b.slice(x, 1, pictures, all - pictures)?, b.slice(x, 1, 0, pictures)?], 1);
+                    let (k, v) = (turned(k)?, turned(v)?);
+                    let q = b.permute(b.reshape(turned(q)?, [all, c.kv_heads, group, c.head_dim])?, &[0, 2, 1, 3])?;
+                    let q = b.reshape(q, [1, all, group, c.kv_heads * c.head_dim])?;
+                    let each = Attn { approx: Approx::sol_block_sparse(all - pictures, tau), ..Attn::new(c.kv_heads, c.kv_heads, c.head_dim) };
+                    let made = (0..group).map(|i| {
+                        let q = b.reshape(b.slice(q, 2, i, 1)?, [1, all, c.kv_heads, c.head_dim])?;
+                        b.reshape(b.attention(q, &[(k, v)], &each)?, [1, all, 1, c.kv_heads * c.head_dim])
+                    });
+                    let made = b.reshape(b.concat(&made.collect::<Result<Vec<_>>>()?, 2)?, [all, group, c.kv_heads, c.head_dim])?;
+                    let made = b.reshape(b.permute(made, &[0, 2, 1, 3])?, [1, all, c.heads(), c.head_dim])?;
+                    b.concat(&[b.slice(made, 1, all - pictures, pictures)?, b.slice(made, 1, 0, all - pictures)?], 1)
+                }, &inside)?;
                 let mut out: Vec<_> = made.into_iter().flatten().collect();
                 for (name, x) in inside.borrow_mut().drain(..).filter(|_| look) {
                     names.borrow_mut().push(name);
