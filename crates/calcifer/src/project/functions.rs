@@ -1081,7 +1081,7 @@ async fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let boxed = read.written.get(&name).expect("a box just named");
     if let Some(scene) = boxed.get(scene_plan::FIELD).filter(|scene| !scene.is_null()) {
         let (output, sha256) = scene_plan::drawn(at.project, &name, scene, args.count("take").or(number)).await?;
-        let file = Some(Looked { name: name.clone(), kind: "image".into(), sha256 });
+        let file = Some(Looked { name: name.clone(), kind: "image".into(), sha256, of: None });
         return Ok(Doing { did: Did { output, said: format!("Looked at {name}"), file, ..Did::default() }, asks: None, then: Then::Read });
     }
     let held = read.lock.asset(&name);
