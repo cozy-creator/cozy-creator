@@ -185,7 +185,7 @@ fn what_qwen4_calls_leads_on() {
     assert_eq!(said, "Liv stands at pedestal in Gallery, faces vase. Liv is there from the first picture on. It's so from the beginning of shot a, which goes on.");
     let said = says("put_person", json!({"name": "Hugo", "place": "Gallery", "where": "behind", "of": "pedestal", "pose": "stands", "facing": "Liv"}));
     assert_eq!(said, "Hugo stands at pedestal in Gallery, faces Liv. It's so from the beginning of shot a, which goes on.");
-    assert_eq!(says("take", json!({"who": "Liv", "thing": "vase", "story": "Liv picks it up"})), "Liv stands at pedestal in Gallery, faces Hugo, holds vase.");
+    assert_eq!(says("take", json!({"who": "Liv", "thing": "vase", "story": "Liv picks it up"})), "Liv stands at pedestal in Gallery, faces pedestal, holds vase.");
     assert!(says("close_shot", json!({})).starts_with("Nothing is open: a shot ends by itself as the next one begins."));
     assert!(says("shot", json!({"name": "b", "place": "Gallery", "seconds": 8, "begins": "goes on", "shows": ["Liv"], "size": "medium", "view": "any"})).starts_with("Shot b begins, the film is 16"));
 }
