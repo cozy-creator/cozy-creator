@@ -118,9 +118,6 @@ impl<'g> Part<'g, '_> {
         let turned = |name: &str, x: Value<'g>| -> Result<Value<'g>> {
             let x = self.norm(outer, &b, name, x)?;
             let part = 2 * b.shape(turns[0])?[1];
-            if part == dim {
-                return b.rope(x, turns[0], turns[1], false, 10_000.0);
-            }
             let front = b.rope(b.slice(x, 3, 0, part)?, turns[0], turns[1], false, 10_000.0)?;
             b.concat(&[front, b.slice(x, 3, part, dim - part)?], 3)
         };
