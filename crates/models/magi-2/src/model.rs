@@ -76,6 +76,15 @@ impl<'g> Part<'g, '_> {
         let matrix = format!("mhc_phi_fused_{}", self.name);
         // `own` is a weight that a kind of row has for itself: the Preview's norm, the Flagship's matrix.
         let of = |own: &str, x: Value<'g>| -> Result<Value<'g>> {
+            // WIDE=1, on the check branch only: in 32 bits, as before.
+            if std::env::var_os("WIDE").is_some() {
+                let rows = b.shape(x)?[1];
+                let pieces = (0..rows).step_by(8192).map(|from| {
+                    let wide = b.cast(b.slice(x, 1, from, 8192.min(rows - from))?, DType::F32)?;
+                    if flagship { b.linear(own, b.rms_norm(own, wide, EPS)?, count) } else { b.linear(&matrix, b.rms_norm_zero_centered(own, wide, EPS)?, count) }
+                });
+                return b.concat(&pieces.collect::<Result<Vec<_>>>()?, 1);
+            }
             if flagship { b.linear(own, b.rms_norm(own, x, EPS)?, count) } else { b.linear(&matrix, b.rms_norm_zero_centered(own, x, EPS)?, count) }
         };
         let said = self.weighted(self.outer, b, if flagship { &matrix } else { "mhc_norm" }, flat, of)?;
