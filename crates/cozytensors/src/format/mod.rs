@@ -50,7 +50,6 @@ pub const GROUP_ADAPTER_STAGE_BASE: u32 = GROUP_STAGE_ONLY_BASE + 0x1000;
 pub const HEADER_FORMAT: &str = "cozytensors/1";
 pub const HEADER_FORMAT_V2: &str = "cozytensors/2";
 pub const MODEL_FORMAT: &str = "cozytensors.model/1";
-pub const LEGACY_MODEL_FORMAT: &str = "cozytensors.repo/1";
 /// The path a writer gives a commit's header.
 pub const HEADER_PATH: &str = "model.cozytensors";
 /// A commit: `{format, lane, files: {path: object}}`.

@@ -1383,17 +1383,17 @@ fn its_model_reads_what_each_call_did() {
         let did = chat.does("What's in shot_1?", &[("look_at", json!({"name": "shot_1"})), ("look_at", json!({"name": "sky", "take": 7}))]).await;
         assert!(did.iter().all(|did| did.failed && did.file.is_none()), "{did:?}");
         let id = chat.answers("And in sky?", &[("look_at", json!({"name": "sky"})), ("render", json!({"names": ["shot_2"], "takes": 2})), ("grep_search", json!({"pattern": "sky"}))]);
-        chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
+        // The question holds nothing up: the rest is done, and its model is asked on.
+        let (key, told) = next(&chat, &id).await;
 
         // They said yes, and one take of the two was made.
         Walk::new(&chat.api, &chat.project).record(None, "shot_2", "image", Version { id: id_of(8), number: 1, ..Default::default() }, "take", false, |_, _, _| {}).unwrap();
         chat.project.folder.update_lock(|lock| {
             let made = vec![api::calcifer::project::Made { box_id: String::new(), name: "shot_2".into(), takes: vec![id_of(8), id_of(9)] }];
             chat_work::turn_of(lock, "chat", &id).unwrap().did.insert("call_1".into(), Did { output: "On their way: shot_2 (2 takes).".into(), said: "Rendering shot_2".into(), made, later: true, ..Did::default() });
-            lock.walk.works.get_mut(&id).unwrap().rests = false;
         }).unwrap();
-        chat_work::go_on(&chat.api, &chat.project);
-        let (rests, told) = answered(&chat, &id, &in_words("It's blue.")).await;
+        let rests = chat.project.folder.walk_now().unwrap().pending[&key].job_of(&key).to_owned();
+        Walk::new(&chat.api, &chat.project).land(&key, &in_words("It's blue.")).unwrap();
         assert_eq!((&*told.told, &*next(&chat, &rests).await.1.told), ("", "[shot_2 take 1 is done. shot_2 didn't render: it was never sent.]"));
         let said = chat::view(&chat.project.folder, &chat.project.folder.lock().unwrap(), "chat", &id, &[], None).unwrap().messages;
         let roles: Vec<_> = said.iter().map(|said| said["role"].as_str().unwrap()).collect();
