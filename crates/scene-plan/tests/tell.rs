@@ -131,13 +131,13 @@ fn what_cannot_be_done_is_said_and_what_is_loosely_said_goes_through() {
         let mut plan = Plan::default();
         let last = one["calls"].as_array().unwrap().iter().map(|call| kept(&mut plan, call)).last().unwrap();
         let (ours, theirs) = (told(&last), told(one["last_says"].as_str().unwrap()));
-        let ours = plainer(ours, &theirs, one["calls"].as_array().unwrap().last().unwrap());
         // The same said otherwise, and what Calcifer says, which has the list.
         let theirs = match one["why"].as_str().unwrap() {
             "a thing put while the shot waits" => "door is at the left wall in Room, from the first picture on.".to_owned(),
             "a list that's too short" => "The film is to be 120 seconds long.".to_owned(),
             _ => theirs,
         };
+        let ours = plainer(ours, &theirs, one["calls"].as_array().unwrap().last().unwrap());
         if ours != theirs {
             wrong.push(format!("{}:\n  {ours}\n  {theirs}", one["why"]));
         }
@@ -158,7 +158,8 @@ fn a_finished_film_is_changed_in_one_place() {
         let (ours, theirs) = (told(&kept(&mut plan, one)), one["says"].as_str().unwrap());
         // What a call leaves out the pattern writes as undefined, and it says otherwise that nothing was told.
         let theirs = told(&theirs.replace(", pose: undefined", "").replace(", from: undefined", "").replace("Tilda,Benno", "Tilda, Benno"));
-        let same = ours.replace("Tilda,Benno", "Tilda, Benno") == theirs || theirs.starts_with("Nothing was told") && ours.contains("what's done in it stays as it was");
+        let ours = plainer(ours.replace("Tilda,Benno", "Tilda, Benno"), &theirs, one);
+        let same = ours == theirs || theirs.starts_with("Nothing was told") && ours.contains("what's done in it stays as it was");
         if !same {
             wrong.push(format!("{n} {} {}:\n  {ours}\n  {theirs}", one["name"], one["args"]));
         }
@@ -262,11 +263,9 @@ fn an_answer_says_where_it_is_now() {
     assert!(says("lay", json!({"who": "Samira", "thing": "box", "where": "in", "of": "bag", "story": "s"})).starts_with("box is in bag, which Samira holds. Samira stands"));
     says("shot", json!({"name": "b", "place": "office", "seconds": 15, "begins": "cut", "shows": ["Samira"], "size": "wide", "view": "any"}));
     let said = says("lay", json!({"who": "Samira", "thing": "bag", "where": "in front of", "of": "Brandt", "story": "s"}));
-    println!("{said}");
-    assert!(said.starts_with("bag is on the floor beside Brandt in office. Samira stands") || said.starts_with("bag is on desk in office. Samira stands"), "{said}");
+    assert!(said.starts_with("bag is on the floor beside Brandt in office. Samira stands"), "{said}");
     let (_, held) = plan.scene().unwrap();
-    let after = &held.last().unwrap().worked.after.things.iter().find(|held| held.0 == "bag").unwrap().1.thing;
-    assert_eq!(said.contains("on the floor"), after.z < 0.05, "{said}, at {}", after.z);
+    assert_eq!(held.last().unwrap().worked.after.things.iter().find(|held| held.0 == "bag").unwrap().1.thing.z, 0., "as it's said");
     let mut says = |name: &str, args: Value| kept(&mut plan, &json!({"name": name, "args": args}));
     assert!(says("go", json!({"who": "Brandt", "where": "at", "of": "bed", "pose": "lies", "story": "s"})).starts_with("Brandt lies on bed in office"));
 }
