@@ -937,6 +937,7 @@ fn question(mut parts: Vec<PlanPart>, text: &str, field: &str) -> Planned<Vec<Pl
     Ok(parts)
 }
 
+/// `prompt` as its model reads it: every word as written, and each file right after the first mention of its name. One that isn't mentioned comes first.
 fn prompt_input_parts(
     prompt: &PromptInput,
     name: &str,
@@ -949,33 +950,36 @@ fn prompt_input_parts(
         let file = staging.register_borrowed(&reference.media, &field, None)?;
         let mention = format!("<{}>", reference.name);
         match prompt.text.find(&mention) {
-            Some(at) => mentioned.push((at, mention.len(), file)),
+            Some(at) => mentioned.push((at, at + mention.len(), file)),
             None => parts.push(file),
         }
     }
+    if mentioned.is_empty() {
+        return question(parts, &prompt.text, name);
+    }
     mentioned.sort_by_key(|&(at, ..)| at);
+    let mut asks = false;
     let mut from = 0;
-    let push_text = |parts: &mut Vec<PlanPart>, words: &str| {
-        if !words.is_empty() {
+    for (at, end, file) in mentioned {
+        asks |= !prompt.text.get(from..at).unwrap_or("").trim().is_empty();
+        if let Some(words) = prompt.text.get(from..end).filter(|words| !words.is_empty()) {
             parts.push(PlanPart::Text {
                 text: words.to_owned(),
             });
         }
-    };
-    for (at, len, file) in mentioned {
-        push_text(&mut parts, prompt.text.get(from..at).unwrap_or(""));
         parts.push(file);
-        from = from.max(at + len);
+        from = from.max(end);
     }
     let rest = &prompt.text[from..];
-    if parts
-        .iter()
-        .any(|p| matches!(p, PlanPart::Text { text } if !text.trim().is_empty()))
-    {
-        push_text(&mut parts, rest);
-        return Ok(parts);
+    if !rest.trim().is_empty() {
+        parts.push(PlanPart::Text {
+            text: rest.to_owned(),
+        });
+    } else if !asks {
+        // Names alone ask nothing.
+        return question(parts, "", name);
     }
-    question(parts, rest, name)
+    Ok(parts)
 }
 
 /// The system turns of `messages`, and the conversation they open. A `user` turn whose `text` is a
@@ -1611,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn write_puts_each_file_where_the_prompt_mentions_it() {
+    fn write_puts_each_file_after_its_name_in_the_prompt() {
         let pkg = test_pkg();
         let staged = ["a", "b", "c"]
             .iter()
@@ -1654,19 +1658,23 @@ mod tests {
         };
         assert_eq!(
             read("Compare <b> with <a>", &["a", "b"]),
-            ["Compare ", "b.png", " with ", "a.png"]
+            ["Compare <b>", "b.png", " with <a>", "a.png"]
         );
         assert_eq!(
             read("Compare <a> with <b>", &["a", "b"]),
-            ["Compare ", "a.png", " with ", "b.png"]
+            ["Compare <a>", "a.png", " with <b>", "b.png"]
         );
         assert_eq!(
             read("Compare <b> with <a> and <b> again", &["a", "b"]),
-            ["Compare ", "b.png", " with ", "a.png", " and <b> again"]
+            ["Compare <b>", "b.png", " with <a>", "a.png", " and <b> again"]
         );
         assert_eq!(
             read("Compare <b> with <a>", &["a", "b", "c"]),
-            ["c.png", "Compare ", "b.png", " with ", "a.png"]
+            ["c.png", "Compare <b>", "b.png", " with <a>", "a.png"]
+        );
+        assert_eq!(
+            read("<a> <b>", &["a", "b"]),
+            ["<a>", "a.png", " <b>", "b.png", DEFAULT_CAPTION_PROMPT]
         );
         assert_eq!(
             read("", &["a", "b"]),
