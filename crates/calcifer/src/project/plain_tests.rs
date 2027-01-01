@@ -1343,9 +1343,9 @@ async fn a_frame_taken_holds_up_nobody_who_waits_for_the_project() {
     let root = project.root.clone();
     let reads = async { while vault::try_transition(&root).is_some() { tokio::time::sleep(Duration::from_millis(1)).await } };
     tokio::time::timeout(Duration::from_secs(30), reads).await.expect("the frame is being taken");
-    let waits = tokio::task::spawn_blocking(move || vault::reads_ended(&root));
-    let (taken, waited) = tokio::time::timeout(Duration::from_secs(30), async { (taken.await.unwrap(), waits.await) }).await.expect("each waits for the other");
-    waited.unwrap();
+    let waits = tokio::task::spawn_blocking(move || vault::reads_end_within(&root, Duration::from_secs(20)));
+    let (taken, waited) = (taken.await.unwrap(), waits.await.unwrap());
+    assert!(waited, "each waited for the other");
     let taken = folder::hex_of(&taken.unwrap()).to_owned();
     assert!(project.folder.dir.join(folder::FILES).read_dir().unwrap().any(|file| file.unwrap().file_name().to_string_lossy().starts_with(&taken)));
     api.down().await.unwrap();

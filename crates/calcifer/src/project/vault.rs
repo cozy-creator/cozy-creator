@@ -1526,6 +1526,13 @@ pub(super) fn reads_ended(root: &FsPath) {
     drop(off_the_workers(|| block_on(None, lock.write_owned())));
 }
 
+/// [`reads_ended`], given up after `bound`: whether they had.
+#[cfg(test)]
+pub(super) fn reads_end_within(root: &FsPath, bound: Duration) -> bool {
+    let lock = gates().entry(guarded(root)).or_default().lock.clone();
+    off_the_workers(|| block_on(Some(Instant::now() + bound), lock.write_owned())).is_some()
+}
+
 /// [`ProjectInspection`], waited for in order. Only from a blocking thread.
 fn inspection(root: &FsPath) -> Result<ProjectInspection, Error> {
     Ok(ProjectInspection { root: root.to_owned(), _read: read_gate_blocking(root)? })
