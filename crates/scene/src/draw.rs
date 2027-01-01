@@ -113,7 +113,7 @@ impl View {
 /// Which triangle each point of a picture shows.
 pub(crate) struct Drawing {
     pub(crate) view: View,
-    near: Vec<f32>,
+    pub(crate) near: Vec<f32>,
     shows: Vec<u32>,
 }
 

@@ -2,12 +2,11 @@
 //! from it, each time anew (`tell`). Places, people, things and shots are maps by name, so changes to different ones merge.
 use std::collections::BTreeMap;
 
-use scene::Pose;
+use scene::{Checked, Pose, RgbImage, Scene};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use scene::{RgbImage, Scene};
-
+use crate::camera;
 use crate::film::{Cast, pick};
 use crate::kinds;
 use crate::solve::Told;
@@ -294,20 +293,45 @@ impl Plan {
         self.cast_of(&self.film().shots())
     }
 
-    /// Shot `number` from above as it ends, or the last one, with its number, name and place.
-    pub fn above(&self, number: Option<usize>, width: usize, height: usize) -> Told<(usize, String, String, RgbImage)> {
+    /// The film in numbers, its shots with their cameras one after the other, and what each shot is. A shot whose camera finds nobody has none.
+    pub fn scene(&self) -> Told<(Checked, Vec<tell::Shot>)> {
         let shots = self.film().shots();
+        let cast = self.cast_of(&shots);
+        let mut from = 0.;
+        let filmed = shots.iter().zip(camera::cameras(&shots)).filter_map(|(shot, filmed)| {
+            let (begins, room) = (from, cast.places.iter().position(|place| *place == shot.place)?);
+            from += f64::from(shot.seconds);
+            let filmed = filmed?;
+            Some(scene::Shot { name: shot.name.clone(), room, from: begins, to: from, camera: filmed.camera, even: filmed.even })
+        }).collect();
+        Ok((Scene { rooms: cast.rooms, people: cast.people, things: cast.things, shots: filmed }.checked()?, shots))
+    }
+
+    /// Shot `number`, or the last one, in one picture of twice `width` and `height`: through its camera as it begins, in its middle and as it ends, and
+    /// from above as it ends. With its number, name and place.
+    pub fn picture(&self, number: Option<usize>, width: usize, height: usize) -> Told<(usize, String, String, RgbImage)> {
+        let (scene, shots) = self.scene()?;
         if shots.is_empty() {
             return Err("It has no shot yet.".into());
         }
         let number = number.unwrap_or(shots.len());
         let shot = number.checked_sub(1).and_then(|i| shots.get(i)).ok_or_else(|| format!("It has no shot {number}, only {}.", shots.len()))?;
-        let cast = self.cast_of(&shots);
-        let room = cast.places.iter().position(|place| *place == shot.place).expect("a shot's place is one of its film's");
-        let end: f64 = shots[..number].iter().map(|shot| f64::from(shot.seconds)).sum();
-        let scene = Scene { rooms: cast.rooms, people: cast.people, things: cast.things, shots: vec![] }.checked()?;
+        let filmed = scene.shots.iter().find(|filmed| filmed.name == shot.name).ok_or_else(|| format!("Nobody and nothing that shot {} is to show is there.", shot.name))?;
         // Just before the next one puts everybody where it begins.
-        Ok((number, shot.name.clone(), shot.place.clone(), scene.plan(room, end - 0.001, width, height)))
+        let (begins, ends) = (filmed.from + 0.05, filmed.to - 0.05);
+        let seen = |t: f64| scene.draw(filmed.room, t, &filmed.camera(t), width, height);
+        let four = [seen(begins), seen((begins + ends) / 2.), seen(ends), scene.plan(filmed.room, ends, width, height)];
+        let row = |pair: &[RgbImage]| (0..height).flat_map(|y| pair.iter().flat_map(move |picture| picture.data[y * width * 3..(y + 1) * width * 3].iter().copied())).collect::<Vec<u8>>();
+        let data = [row(&four[..2]), row(&four[2..])].concat();
+        Ok((number, shot.name.clone(), shot.place.clone(), RgbImage { width: width * 2, height: height * 2, data }))
+    }
+
+    /// What shot `name`'s picture shows at second `t` of it, below 0 from its end. None: nobody and nothing that it's to show is there.
+    fn sight(shots: &[tell::Shot], name: &str, t: f64) -> Option<String> {
+        let at = shots.iter().position(|shot| shot.name == name)?;
+        let filmed = camera::cameras(&shots[..=at]).pop()??;
+        let t = if t < 0. { f64::from(shots[at].seconds) + t } else { t };
+        camera::sight(&shots[at], &filmed, t).filter(|_| !filmed.lost)
     }
 
     fn cast_of(&self, shots: &[tell::Shot]) -> Cast {
@@ -467,6 +491,12 @@ impl Plan {
                 let now = plan.film().teller.call(&Call::WhoIsWhere)?;
                 return Ok((plan, format!("{said} {now}")));
             }
+            "what_shows" => {
+                let shot = self.shot_named(&named("shot")?)?;
+                let shots = self.film().shots();
+                let sight = |t: f64| Self::sight(&shots, &shot, t).unwrap_or_else(|| "Nobody and nothing that it's to show is there.".to_owned());
+                return Ok((self.clone(), format!("As it begins: {} As it ends: {}", sight(0.05), sight(-0.05))));
+            }
             "tell_shot" => return Ok((self.clone(), self.tells(&self.shot_named(&named("shot")?)?))),
             "who_is_where" | "finish" => {
                 let call = if name == "finish" { Call::Finish } else { Call::WhoIsWhere };
@@ -475,7 +505,19 @@ impl Plan {
             }
             other => return Err(format!("There's no function called {other}.")),
         };
-        let said = plan.film_to(Some(&at)).of(&at).expect("it's in the plan").clone()?;
+        let film = plan.film_to(Some(&at));
+        let mut said = film.of(&at).expect("it's in the plan").clone()?;
+        // What the camera makes of it is read from the picture.
+        let (shot, t) = match (&at, name) {
+            (At::Shot(shot), _) => (shot, 0.05),
+            (At::Does(shot, _), "camera") => (shot, -0.05),
+            _ => return Ok((plan, said)),
+        };
+        match Self::sight(&film.shots(), shot, t) {
+            Some(sight) => said = format!("{said} {sight}"),
+            None if name == "camera" => return Err(format!("Nobody and nothing of {} is here in this shot.", list("shows").unwrap_or_default().join(", "))),
+            None => {}
+        }
         Ok((plan, said))
     }
 

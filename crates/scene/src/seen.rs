@@ -53,7 +53,7 @@ fn turned(at: [f64; 2], turn: f64, eye: V) -> f64 {
 }
 
 impl Part {
-    fn of(self) -> What {
+    pub(crate) fn of(self) -> What {
         match self {
             Self::Body(i) | Self::Head(i) => What::Person(i),
             Self::Thing(i) => What::Thing(i),

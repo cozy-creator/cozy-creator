@@ -11,6 +11,7 @@ mod check;
 mod clip;
 mod draw;
 mod figures;
+mod glance;
 mod now;
 mod plan;
 mod seen;
@@ -18,6 +19,7 @@ mod vector;
 
 pub use check::Checked;
 pub use clip::FPS;
+pub use glance::Glance;
 pub use now::Places;
 pub use seen::{Seen, What};
 pub use strassen_media::RgbImage;

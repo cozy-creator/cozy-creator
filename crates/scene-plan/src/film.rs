@@ -233,7 +233,7 @@ pub(crate) fn distance(at: Spot, thing: &Thing) -> f64 {
     beyond(0).hypot(beyond(1))
 }
 
-fn room_of(room: Option<[f64; 3]>) -> Room {
+pub(crate) fn room_of(room: Option<[f64; 3]>) -> Room {
     let [width, depth, height] = room.unwrap_or([30., 30., 0.]);
     Room { width, depth, height }
 }

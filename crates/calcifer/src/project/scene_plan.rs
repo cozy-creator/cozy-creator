@@ -37,7 +37,7 @@ pub(super) fn any(boxes: &[super::format::Asset]) -> bool {
     boxes.iter().any(|held| held.node_kind.as_deref() == Some(FIELD))
 }
 
-/// A shot of the Scene from above, as one of the project's files, and what to say with it.
+/// A shot of the Scene in pictures, as one of the project's files, and what to say with it.
 pub(super) async fn drawn(project: &Project, name: &str, scene: &Value, number: Option<u32>) -> Result<(String, String), Error> {
     let plan = plan::read(scene).map_err(|_| wrong(format!("{name} can't be drawn as it stands.")))?;
     let access = vault::admit_work(project).await?;
@@ -52,7 +52,7 @@ pub(super) async fn drawn(project: &Project, name: &str, scene: &Value, number: 
         part.write_all(&png).map_err(io)?;
         Ok::<_, Error>((number, shot, place, project.folder.keep(part.path())?))
     })?;
-    Ok((format!("{name}, shot {number} \"{shot}\" in {place}, from above as it ends. The front is below, and an arrow shows where somebody looks:"), sha256))
+    Ok((format!("{name}, shot {number} \"{shot}\" in {place}, four pictures: as it begins, in its middle, and below as it ends and from above then. From above the front is below, and an arrow shows where somebody looks:"), sha256))
 }
 
 /// Name, what a model reads of it, its arguments and those it needs.
@@ -87,6 +87,7 @@ pub(super) fn rows() -> Vec<Row> {
         ("leave", "Somebody walks to the door and goes out of this place.", json!({"who": text("Who"), "by": text("The door or thing they leave by"), "story": story()}), &["who", "story"]),
         ("camera", "The camera moves on to another view, in this shot.", json!({"shows": names("Whom and what it shows then"), "size": size(), "view": one(&views, "How we see the first of them")}), &["shows", "size", "view"]),
         ("who_is_where", "Says where everybody is now and what they hold.", json!({}), &[]),
+        ("what_shows", "Says what a shot shows.", json!({"shot": text("Its name")}), &["shot"]),
         ("take_back", "Takes back the last thing done in the last shot, or that shot if nothing is done in it.", json!({}), &[]),
         ("open_shot", "Opens a shot of the finished film to change it. Everything done in it is taken out and told anew with go, change, take, lay, leave and camera; its name, length and view can be given anew too. Nothing else changes. Close it with close_shot.", json!({"shot": text("Its name, or: the beginning, to change where people and things are before the first shot"), "seconds": seconds("Only if it changes"), "begins": one(&["cut", "goes on"], "Only if it changes"), "shows": names("Only if it changes: whom and what the picture is to show"), "size": one(&sizes, "Only if it changes"), "view": one(&views, "Only if it changes")}), &["shot"]),
         ("close_shot", "Closes what open_shot opened, and only that: any other shot ends by itself as the next one begins. Answers what the shots after it make of the change.", json!({}), &[]),

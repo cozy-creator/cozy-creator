@@ -64,7 +64,8 @@ pub struct Shot {
     pub room: Option<[f64; 3]>,
     pub seconds: u32,
     pub goes_on: bool,
-    pub view: View,
+    /// What the picture is to show, and from which second on: the first from 0.
+    pub views: Vec<(f64, View)>,
     deeds: Vec<Deed>,
     steps: Vec<Step>,
     /// What's done and when, for the line under the picture.
@@ -365,12 +366,16 @@ impl Teller {
         let k = (f64::from(shot.seconds) - 1.) / all;
         let mut t = 0.5;
         (shot.steps, shot.stories) = (vec![], vec![]);
+        shot.views.truncate(1);
         for deed in &shot.deeds {
             let long = deed.lasts();
-            if let Deed::Done { acts, story, .. } = deed {
-                shot.steps.push(Step { t: round2(t), lasts: round2((long * k * 0.85).min(long * 1.2)), acts: acts.clone() });
-                if !story.is_empty() {
-                    shot.stories.push((round2(t), story.clone()));
+            match deed {
+                Deed::Camera(view) => shot.views.push((round2(t + (long * k * 0.5).min(1.)), view.clone())),
+                Deed::Done { acts, story, .. } => {
+                    shot.steps.push(Step { t: round2(t), lasts: round2((long * k * 0.85).min(long * 1.2)), acts: acts.clone() });
+                    if !story.is_empty() {
+                        shot.stories.push((round2(t), story.clone()));
+                    }
                 }
             }
             t += long * k;
@@ -527,7 +532,7 @@ impl Teller {
             format!("{begins}{unknown}{elsewhere}{off}")
         };
         let room = self.room(&place);
-        self.current = Some(Shot { name: name.to_owned(), place, room, seconds, goes_on, view: view.clone(), deeds: vec![], steps: vec![], stories: vec![], worked });
+        self.current = Some(Shot { name: name.to_owned(), place, room, seconds, goes_on, views: vec![(0., view.clone())], deeds: vec![], steps: vec![], stories: vec![], worked });
         Ok(said)
     }
 
