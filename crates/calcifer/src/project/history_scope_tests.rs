@@ -923,7 +923,7 @@ async fn two_notes(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, Page) {
 }
 
 fn says(project: &Project, name: &str) -> String {
-    project.folder.reading_boxes(|written| written.get(name).unwrap().get("text").unwrap().as_str().unwrap().to_owned()).unwrap()
+    project.folder.reading_boxes(|written| written.get(name).map_or("its box is gone", |held| held.get("text").unwrap().as_str().unwrap()).to_owned()).unwrap()
 }
 
 /// What can be seen can be undone: whoever asks at once for the last step back gets the one that's just there, and not the one before or none.
