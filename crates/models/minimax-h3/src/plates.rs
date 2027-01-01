@@ -1297,7 +1297,7 @@ mod tests {
 
     #[test]
     fn plate_modes_and_exact_case_triggers() {
-        assert_eq!(plate_mode_registry().len(), 5);
+        assert_eq!(plate_mode_registry().len(), PlateMode::ALL.len());
         assert_eq!(PlateMode::parse("body-swap").unwrap(), PlateMode::CharacterSwap);
         assert_eq!(Orb360Spec::default().trigger, H3_ORB360_TRIGGER);
         assert_eq!(inject_plate_trigger("snow falls", PlateMode::VfxEdit), "vfx_edit: snow falls");
