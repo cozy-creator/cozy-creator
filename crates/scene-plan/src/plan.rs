@@ -6,6 +6,8 @@ use scene::Pose;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use scene::{RgbImage, Scene};
+
 use crate::film::{Cast, pick};
 use crate::kinds;
 use crate::solve::Told;
@@ -220,6 +222,24 @@ impl Film {
 
 impl Plan {
     /// Its shots in the order they follow each other.
+    /// It in words: who and what there is, and a line for each shot with what happens in it.
+    pub fn words(&self) -> String {
+        let names = |what: &str, names: Vec<String>| if names.is_empty() { String::new() } else { format!("{what}: {}\n", names.join(", ")) };
+        let long: u32 = self.shots.values().map(|shot| shot.seconds).sum();
+        let mut words = format!("{long} of {} seconds\n", self.seconds.unwrap_or(long));
+        words += &names("Places", self.places.iter().map(|(name, place)| format!("{name} ({})", place.light)).collect());
+        words += &names("People", self.people.keys().cloned().collect());
+        words += &names("Things", self.things.keys().cloned().collect());
+        for (i, (name, shot)) in self.in_order().into_iter().enumerate() {
+            let does: Vec<&str> = shot.does.iter().filter_map(|does| match does {
+                Does::Go { story, .. } | Does::Change { story, .. } | Does::Take { story, .. } | Does::Lay { story, .. } | Does::Leave { story, .. } => Some(story.as_str()),
+                Does::Camera { .. } => None,
+            }).collect();
+            words += &format!("{}. {name}, in {}, {} s: {}\n", i + 1, shot.place, shot.seconds, if does.is_empty() { "nothing is done".to_owned() } else { does.join("; ") });
+        }
+        words
+    }
+
     pub fn in_order(&self) -> Vec<(&String, &Shot)> {
         let mut shots: Vec<_> = self.shots.iter().collect();
         shots.sort_by(|a, b| a.1.nth.total_cmp(&b.1.nth));
@@ -266,7 +286,27 @@ impl Plan {
 
     /// Everybody and everything of it in numbers, each figure in that person's own colour.
     pub fn cast(&self) -> Cast {
-        Cast::of(&self.film().shots()).dressed(|name| crate::colour(self.people.get(name)?.colour.as_ref()?))
+        self.cast_of(&self.film().shots())
+    }
+
+    /// Shot `number` from above as it ends, or the last one, with its number, name and place.
+    pub fn above(&self, number: Option<usize>, width: usize, height: usize) -> Told<(usize, String, String, RgbImage)> {
+        let shots = self.film().shots();
+        if shots.is_empty() {
+            return Err("It has no shot yet.".into());
+        }
+        let number = number.unwrap_or(shots.len());
+        let shot = number.checked_sub(1).and_then(|i| shots.get(i)).ok_or_else(|| format!("It has no shot {number}, only {}.", shots.len()))?;
+        let cast = self.cast_of(&shots);
+        let room = cast.places.iter().position(|place| *place == shot.place).expect("a shot's place is one of its film's");
+        let end: f64 = shots[..number].iter().map(|shot| f64::from(shot.seconds)).sum();
+        let scene = Scene { rooms: cast.rooms, people: cast.people, things: cast.things, shots: vec![] }.checked()?;
+        // Just before the next one puts everybody where it begins.
+        Ok((number, shot.name.clone(), shot.place.clone(), scene.plan(room, end - 0.001, width, height)))
+    }
+
+    fn cast_of(&self, shots: &[tell::Shot]) -> Cast {
+        Cast::of(shots).dressed(|name| crate::colour(self.people.get(name)?.colour.as_ref()?))
     }
 
     /// The film until `last` is done, that included.

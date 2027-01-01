@@ -20,6 +20,7 @@ pub use check::Checked;
 pub use clip::FPS;
 pub use now::Places;
 pub use seen::{Seen, What};
+pub use strassen_media::RgbImage;
 
 pub type Rgb = [u8; 3];
 

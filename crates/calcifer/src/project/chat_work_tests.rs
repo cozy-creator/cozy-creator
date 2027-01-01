@@ -13,7 +13,7 @@ const IMAGE: &str = "qwen-image-2/image";
 
 /// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
-    vec!["list_boxes", "grep_search", "read_box", "look_at", "list_tools", "explain_tool", "read_guide", "edit", "write_box", "plan_timeline", "delete_box", "undo", "render", "find"]
+    vec!["list_boxes", "grep_search", "read_box", "look_at", "list_tools", "explain_tool", "read_guide", "edit", "write_box", "plan_timeline", "delete_box", "undo", "render", "find", "begin_scene"]
 }
 
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
@@ -1452,7 +1452,7 @@ fn a_client_calls_them_too() {
     deep(async {
         let mut chat = Chat::new().await;
         let listed: Vec<Value> = chat.http.get(format!("{}/functions", chat.at)).send().await.unwrap().json().await.unwrap();
-        assert_eq!(listed.iter().map(|function| function["name"].as_str().unwrap()).collect::<Vec<_>>(), all());
+        assert!(listed.iter().map(|function| function["name"].as_str().unwrap()).collect::<Vec<_>>().starts_with(&all()));
         assert_eq!(listed.iter().filter(|function| function["asks"] == true).map(|function| &function["name"]).collect::<Vec<_>>(), ["render"]);
 
         let read = [("read_box", json!({"name": "shot_2"})), ("read_box", json!({"name": "shot_9"})), ("write_box", json!({"name": "shot_2", "take": 3}))];

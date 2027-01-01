@@ -6,13 +6,14 @@ use api::{
 };
 use scene_plan::{kinds, plan};
 use serde_json::{Map, Value, json};
+use std::io::Write as _;
+use strassen_media::image::encode_png_rgb;
 
 use super::{
     apply,
     folder::NodeSnapshot,
     functions::{At, Args, Written as Wrote},
-    graph,
-    history,
+    Project, graph, history, vault,
     written::Boxed,
 };
 
@@ -34,6 +35,24 @@ fn is_scene(held: &Boxed) -> bool {
 /// Whether the project has one: only then a chat is offered what changes it.
 pub(super) fn any(boxes: &[super::format::Asset]) -> bool {
     boxes.iter().any(|held| held.node_kind.as_deref() == Some(FIELD))
+}
+
+/// A shot of the Scene from above, as one of the project's files, and what to say with it.
+pub(super) async fn drawn(project: &Project, name: &str, scene: &Value, number: Option<u32>) -> Result<(String, String), Error> {
+    let plan = plan::read(scene).map_err(|_| wrong(format!("{name} can't be drawn as it stands.")))?;
+    let (number, shot, place, picture) = plan.above(number.map(|number| number as usize), 1280, 720).map_err(|why| wrong(format!("{name}: {why}")))?;
+    let png = encode_png_rgb(&picture.data, picture.width as u32, picture.height as u32).map_err(|why| Error::new(Kind::Internal, "scene_picture", why.to_string()))?;
+    let access = vault::admit_work(project).await?;
+    let sha256 = tokio::task::block_in_place(|| {
+        let _read = access.here();
+        // Beside its other files and nowhere else: an encrypted project's are encrypted there.
+        let dir = &project.folder.dir;
+        let io = |why: std::io::Error| Error::new(Kind::Internal, "scene_picture", why.to_string());
+        let mut part = tempfile::Builder::new().suffix(".png").tempfile_in(dir).map_err(io)?;
+        part.write_all(&png).map_err(io)?;
+        project.folder.keep(part.path())
+    })?;
+    Ok((format!("{name}, shot {number} \"{shot}\" in {place}, from above as it ends. The front is below, and an arrow shows where somebody looks:"), sha256))
 }
 
 /// Name, what a model reads of it, its arguments and those it needs.

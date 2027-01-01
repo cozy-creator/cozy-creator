@@ -164,7 +164,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             asks: false,
             does: "look at {}",
             of_scene: false,
-            run: |at, args| Box::pin(async move { look_at(at, args) }),
+            run: |at, args| Box::pin(look_at(at, args)),
         },
         Function {
             name: "list_tools",
@@ -992,6 +992,9 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         said.extend(film);
         shots = words;
     }
+    if let Some(words) = set.get(scene_plan::FIELD).and_then(|scene| scene_plan::read(scene).ok()) {
+        shots = words.words();
+    }
     let films = at.project.folder.reading_boxes(|written| timeline_plan::films_of(written, &name))?;
     if !films.is_empty() {
         said.insert("in_films".into(), films.into_iter().map(|(film, clips)| (film, json!(clips))).collect::<Map<_, _>>().into());
@@ -1070,11 +1073,16 @@ async fn find(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     Ok(Doing { did: Did { output, said: format!("Found \"{query}\" in {name}"), file, ..Did::default() }, asks: None, then })
 }
 
-fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+async fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
     let read = folder.node_snapshot()?;
     let (name, number) = nodes::named(&read.written, args.name("name")?)?;
     let boxed = read.written.get(&name).expect("a box just named");
+    if let Some(scene) = boxed.get(scene_plan::FIELD).filter(|scene| !scene.is_null()) {
+        let (output, sha256) = scene_plan::drawn(at.project, &name, scene, args.count("take").or(number)).await?;
+        let file = Some(Looked { name: name.clone(), kind: "image".into(), sha256 });
+        return Ok(Doing { did: Did { output, said: format!("Looked at {name}"), file, ..Did::default() }, asks: None, then: Then::Read });
+    }
     let held = read.lock.asset(&name);
     let (version, sha256) = match args.count("take").or(number).or_else(|| nodes::view(boxed, &read.lock, folder).approved) {
         Some(number) => {

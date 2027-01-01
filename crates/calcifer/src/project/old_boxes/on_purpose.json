@@ -218,7 +218,7 @@
   }
  },
  "chat": {
-  "why": "A chat looks, reads and edits as a coding agent does, has fewer words to read, and plans a film (cl-1925, cl-1943, cl-1913), and finds something in a film (cr-580).",
+  "why": "A chat looks, reads and edits as a coding agent does, has fewer words to read, and plans a film (cl-1925, cl-1943, cl-1913), finds something in a film (cr-580), and plans a Scene (cl-1957).",
   "fields": {
    "/write/0/spec/payload/prompt/text": "What is on <Quay>?",
    "/write/0/spec/payload/tools/functions/0/description": "Lists the names and kinds of the project's boxes, those used last first.",
@@ -551,6 +551,30 @@
        }
       }
      }
+    }
+   },
+   "/write/0/spec/payload/tools/functions/14": {
+    "name": "begin_scene",
+    "description": "Begins a Scene: a film planned as a crude 3D play before anything is rendered, when several shots share a place and it matters who is where. Answers how it's told.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": "string",
+       "description": "A name for it, as a box"
+      },
+      "seconds": {
+       "type": "integer",
+       "minimum": 5,
+       "maximum": 600,
+       "description": "How long the film is to be, as it was asked for"
+      }
+     },
+     "required": [
+      "name",
+      "seconds"
+     ],
+     "additionalProperties": false
     }
    }
   }

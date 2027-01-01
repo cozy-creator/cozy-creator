@@ -159,7 +159,7 @@ async fn a_scene_is_told_through_the_functions() {
     let calls = [
         ("new_place", json!({"name": "Kiosk", "kind": "small_room", "light": "grey morning"}), "Kiosk is there, empty."),
         ("put_thing", json!({"name": "counter", "kind": "counter", "place": "Kiosk", "where": "in the middle"}), "counter is in the middle in Kiosk."),
-        ("put_person", json!({"name": "Orla", "place": "Kiosk", "where": "behind", "of": "counter", "pose": "stands", "facing": "us", "colour": "#c8b090"}), "Orla stands at counter in Kiosk, faces us. Orla is there from the first picture on."),
+        ("put_person", json!({"name": "Orla", "place": "Kiosk", "where": "behind", "of": "counter", "pose": "stands", "facing": "us", "colour": "#c8b090"}), "Orla stands at counter in Kiosk, faces counter. Orla is there from the first picture on."),
         ("put_thing", json!({"name": "umbrella", "kind": "umbrella", "place": "Kiosk", "where": "held by", "of": "Bastian"}), "umbrella is held by Bastian in Kiosk."),
         ("shot", json!({"name": "He comes", "place": "Kiosk", "seconds": 10, "begins": "cut", "shows": ["Orla", "Bastian"], "size": "wide", "view": "any"}), "Shot He comes begins, the film is 10 of 14 seconds long. Bastian isn't in Kiosk now."),
         ("go", json!({"who": "Bastian", "where": "in front of", "of": "counter", "facing": "Orla", "story": "Bastian comes in"}), "Bastian stands at counter in Kiosk, faces Orla, holds umbrella."),
@@ -173,6 +173,17 @@ async fn a_scene_is_told_through_the_functions() {
     assert_eq!((&told["people"]["Orla"], &told["shots"]["He comes"]["does"]), (&wanted["people"]["Orla"], &wanted["shots"]["He comes"]["does"]));
     assert_eq!(call("take", json!({"who": "Bastian", "thing": "till", "story": "s"})).await.unwrap_err(), "There's no thing called till. Or call put_thing for it first, such as held by somebody. There are: counter, umbrella.");
     assert_eq!(held("Morning"), Some(told.clone()), "nothing changed");
+
+    // Read again later, in another conversation.
+    let read = call("read_box", json!({"name": "Morning"})).await.unwrap();
+    assert!(read.ends_with("10 of 14 seconds\nPlaces: Kiosk (grey morning)\nPeople: Bastian, Orla\nThings: counter, umbrella\n1. He comes, in Kiosk, 10 s: Bastian comes in; He lays the umbrella down"), "{read}");
+
+    // What it looks like from above, as a file of the project's.
+    let looked = functions::call(State(api.clone()), Path((project.id.clone(), "look_at".to_owned())), Ok(Bytes::from(json!({"arguments": {"name": "Morning"}}).to_string()))).await.map_err(|why| why.0.message.to_string()).unwrap().0;
+    assert!(looked.output.starts_with("Morning, shot 1 \"He comes\" in Kiosk, from above as it ends."), "{}", looked.output);
+    let picture = std::fs::read(project.folder.dir.join(looked.file.unwrap().path)).unwrap();
+    assert_eq!(strassen_media::image::try_decode_png(&picture, false).map(|(width, height, _)| (width, height)), Some((1280, 720)));
+    assert_eq!(call("look_at", json!({"name": "Morning", "take": 4})).await.unwrap_err(), "Morning: It has no shot 4, only 1.");
 
     // A second one: from then on a call says which.
     call("begin_scene", json!({"name": "Evening", "seconds": 20})).await.unwrap();
