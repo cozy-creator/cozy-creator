@@ -420,46 +420,54 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
     }
 }
 
-/// A chat names a picture whose box was deleted for good on A. It doesn't come back to A from B, nor reach a clone, and both say of it that it's gone.
-/// B says it too as soon as its own file is.
+/// A chat names a picture whose box was deleted for good on A, and was shown a moment of a film that was too. Neither comes back to A from B, nor reaches a
+/// clone, and both say of them that they're gone. B says it too as soon as its own files are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chats_picture_deleted_for_good_stays_gone_after_a_sync() {
-    use crate::project::{now_ms, purge};
+    use crate::project::{chat::{Did, Looked, Turn}, now_ms, purge};
     let f = Fixture::new().await;
-    let hex = write_media(&f.a, "png", b"a face");
-    let face = format!("sha256:{hex}");
+    let files = [("png", &b"a face"[..]), ("mp4", b"a film"), ("png", b"a moment of it")].map(|(ext, bytes)| (write_media(&f.a, ext, bytes), ext));
+    let [face, clip, moment] = [0, 1, 2].map(|n| format!("sha256:{}", files[n].0));
     edit(&f.a, |lock, written| {
         written.stamp_vocab();
-        lock.files.insert(face.clone(), folder::File { path: format!("files/{hex}.png"), ext: ".png".into(), row: true, ..Default::default() });
+        for (hex, ext) in &files {
+            lock.files.insert(format!("sha256:{hex}"), folder::File { path: format!("files/{hex}.{ext}"), ext: format!(".{ext}"), row: true, ..Default::default() });
+        }
     });
     f.replicas().await;
     let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
-    for made in [json!({"name": "actor", "exact": true, "kind": "image"}), json!({"name": "chat", "exact": true, "kind": "text", "fields": {"text": "Words."}})] {
-        let (status, said) = ask("POST", &a, "assets", made).await;
+    for (name, kind) in [("actor", "image"), ("quay", "video"), ("chat", "text")] {
+        let (status, said) = ask("POST", &a, "assets", json!({"name": name, "exact": true, "kind": kind, "fields": if kind == "text" { json!({"text": "Words."}) } else { json!({}) }})).await;
         assert_eq!(status, 201, "{said}");
     }
     a.0.folder.update_lock(|lock| {
-        lock.asset_mut("actor", "image").list(folder::Version { number: 1, files: [("image".to_owned(), face.clone())].into(), ..Default::default() });
+        for (name, kind, file) in [("actor", "image", &face), ("quay", "video", &clip)] {
+            lock.asset_mut(name, kind).list(folder::Version { number: 1, files: [(kind.to_owned(), file.clone())].into(), ..Default::default() });
+        }
         let prompt = json!({"text": "Who is <actor>?", "references": [{"key": "actor", "type": "image", "file": face}]});
-        lock.asset_mut("chat", "text").list(folder::Version { number: 1, turn: Some(crate::project::chat::Turn { prompt, ..Default::default() }), ..Default::default() });
+        let shown = Did { file: Some(Looked { name: "quay".into(), kind: "image".into(), sha256: moment.clone(), of: Some(clip.clone()) }), ..Default::default() };
+        let turn = Turn { prompt, did: [("call".to_owned(), shown)].into(), ..Default::default() };
+        lock.asset_mut("chat", "text").list(folder::Version { number: 1, turn: Some(turn), ..Default::default() });
     }).unwrap();
-    let at = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.png"));
+    let at = |dir: &FsPath| files.iter().map(|(hex, ext)| dir.join(folder::FILES).join(format!("{hex}.{ext}"))).collect::<Vec<_>>();
+    let here = |dir: &FsPath| at(dir).iter().map(|file| file.exists()).collect::<Vec<_>>();
     let gone = |held: &folder::Folder| {
         let lock = held.lock().unwrap();
-        held.gone(&lock, lock.assets.values().flat_map(folder::Asset::seen)).unwrap().contains(&face)
+        let gone = held.gone(&lock, lock.assets.values().flat_map(folder::Asset::seen)).unwrap();
+        [&face, &moment].map(|file| gone.contains(file))
     };
     for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
-    assert!(at(&f.a).exists() && at(&f.b).exists() && !gone(&a.0.folder) && !gone(&b.0.folder));
+    assert_eq!((here(&f.a), here(&f.b), gone(&a.0.folder), gone(&b.0.folder)), (vec![true; 3], vec![true; 3], [false; 2], [false; 2]));
 
-    assert!(ask("DELETE", &a, "assets/actor", Value::Null).await.0 < 300);
+    for name in ["actor", "quay"] { assert!(ask("DELETE", &a, &format!("assets/{name}"), Value::Null).await.0 < 300); }
     purge::purge(&a.0.folder, now_ms() + purge::window_ms() + 1).unwrap();
     for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
     let c = f.home.path().join("C");
     f.clone_to(&c).await;
-    assert!(!at(&f.a).exists() && !at(&c).exists());
-    assert!(gone(&a.0.folder) && gone(&folder::Folder::at(&c)));
-    if at(&f.b).exists() { std::fs::remove_file(at(&f.b)).unwrap(); }
-    assert!(gone(&folder::Folder::at(&f.b)));
+    assert_eq!((here(&f.a), here(&c)), (vec![false; 3], vec![false; 3]));
+    assert_eq!((gone(&a.0.folder), gone(&folder::Folder::at(&c))), ([true; 2], [true; 2]));
+    at(&f.b).iter().filter(|file| file.exists()).for_each(|file| std::fs::remove_file(file).unwrap());
+    assert_eq!(gone(&folder::Folder::at(&f.b)), [true; 2]);
 }
 
 /// An older entry asked for by its id takes no later edit with it: it goes back whole, or is refused until its turn.
