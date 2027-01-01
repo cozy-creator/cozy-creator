@@ -134,11 +134,16 @@ mod tests {
     fn stable_audio_gives_up_all_but_its_decoder_only_beside_magi_2() {
         let sound = || group("audio_vae", &[("pretransform.model.decoder.layers.1.layers.0.alpha", &[1]), ("model.model.transformer.layers.0.weight", &[1])]);
         let keys = |group: &Group| group.tensors.keys().cloned().collect::<Vec<_>>();
-        let mut alone = SourceSet { groups: vec![sound()], ..SourceSet::default() };
+        let set = |groups: Vec<Group>| {
+            let mut set = SourceSet::default();
+            set.groups = groups;
+            set
+        };
+        let mut alone = set(vec![sound()]);
         assert!(!split(&mut alone));
         assert_eq!(keys(&alone.groups[0]), keys(&sound()));
         let transformer = group("transformer", &[(STREAMS, &[32, 24]), ("block.layers.0.attention.q_norm.weight", &[12])]);
-        let mut beside = SourceSet { groups: vec![sound(), transformer], ..SourceSet::default() };
+        let mut beside = set(vec![sound(), transformer]);
         assert!(split(&mut beside));
         assert_eq!(keys(&beside.groups[0]), ["decoder.layers.1.layers.0.alpha"]);
         assert!(beside.groups[1].tensors.contains_key(MARK));
