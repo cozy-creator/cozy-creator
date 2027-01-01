@@ -2827,6 +2827,10 @@ fn a_shot_says_how_it_follows() {
         // One that no box has is said, and what only counts or is spoken isn't one.
         let gone = chat.does("Somebody else", &[("plan_timeline", json!({"name": "Early", "shots": [made("Stairs", "<Old Tom> says <d>[English] Hello.</d>", json!({"expanded": "subject_definitions:\n<Subject 1> is <Old Tom>."}))]}))]).await;
         assert!(!gone[0].failed && gone[0].output.contains("Stairs names what no box is called: <Old Tom>."), "{gone:?}");
+        // Given again with what it goes on from and ends on, a shot says both once, and nothing is left of them in its words.
+        let on = |words: &str| ("plan_timeline", json!({"name": "Early", "shots": [made("Onward", words, json!({"follows": "goes_on", "after": "Gate", "picture": "shot_2"}))]}));
+        chat.does("Onward", &[on("She walks on."), on("<pickup:Gate> She walks on, slowly.")]).await;
+        assert_eq!(chat.field("Onward", "prompt"), "<last-frame:shot_2> <pickup:Gate> She walks on, slowly.");
         // Its picture given again leaves no hole where the words name it, and whom only the short words name is said.
         let gate = |more: Value| ("plan_timeline", json!({"name": "Early", "shots": [made("Arch", "She walks through <shot_2>, slowly.", more)]}));
         let twice = chat.does("Through the arch", &[gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_1", "expanded": "summary:\n[video continuation] She walks."}))]).await;
