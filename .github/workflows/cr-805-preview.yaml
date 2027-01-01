@@ -37,3 +37,6 @@ jobs:
           export MAGI2_PREVIEW_UPSTREAM=/tmp/up; mkdir -p /tmp/t/weights; cd toy
           /tmp/v/bin/python toy.py /tmp/t --shape 2 4 6 && mv /tmp/t/model.safetensors /tmp/t/weights/ && /tmp/v/bin/python truth.py /tmp/t && /tmp/v/bin/python ours.py /tmp/t/weights/model.safetensors /tmp/t/config.json /tmp/t/ours.safetensors
           cd ..; timeout 2400 target/release/examples/toy /tmp/t
+      - run: |
+          cargo build --release -p tensorfs-tools --bin tfs 2>&1 | grep -A9 -E '^error' | head -40; T=target/release/tfs; $T --help 2>&1 | grep -iE 'root|store' | head -5
+          export HOME=/tmp/h; mkdir -p /tmp/h; $T import /tmp/t/weights --name local/toy 2>&1 | tail -5; $T inspect local/toy 2>&1 | head -c 1500; $T export local/toy /tmp/out --safetensors 2>&1 | tail -3; /tmp/v/bin/python toy/same.py /tmp/out /tmp/t/ours.safetensors
