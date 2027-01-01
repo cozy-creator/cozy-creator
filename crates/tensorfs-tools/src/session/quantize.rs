@@ -371,16 +371,17 @@ impl Writer {
             let is_ggml = spec.strategy == encode::GGML_REF_STRATEGY
                 && encode::ggml_written(&spec.encoding.scheme)
                     .is_some_and(|ty| spec.encoding == ty.encoding());
+            let stacks = is_ggml || spec.encoding.scheme.ends_with(".convrot");
             let (lead, rows, cols): (&[u64], u64, u64) = match spec.shape.as_slice() {
                 [rows, cols] => (&spec.shape[..1], *rows, *cols),
-                [experts, out, cols] if is_ggml && *experts > 1 && *out > 1 => {
+                [experts, out, cols] if stacks && *experts > 1 && *out > 1 => {
                     let total_rows = checked(experts.checked_mul(*out))?;
                     (&spec.shape[..2], total_rows, *cols)
                 }
                 _ => {
                     return fail(
                         Kind::Invalid,
-                        "native quantization needs a rank-2 matrix or rank-3 GGML packed MoE tensor ([E>1, out>1, cols])",
+                        "native quantization needs a rank-2 matrix or rank-3 GGML or ConvRot packed MoE tensor ([E>1, out>1, cols])",
                     );
                 }
             };
@@ -1422,9 +1423,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            for (scheme_name, block, block_size, max_rel_err) in [
-                ("ggml.q8_0", 32u64, 34u64, 0.02f64),
-                ("ggml.q4_k", 256u64, 144u64, 0.12f64),
+            let [e, o, i] = [experts, out_dim, in_dim].map(|n| n as u64);
+            let named: &[&str] = &["model.blk.0.ffn_gate_exps.weight", "model.blk.3.attn_output.weight"];
+            for (scheme_name, includes, stored, max_rel_err) in [
+                ("ggml.q8_0", &[][..], ("blocks", vec![e, o, i / 32, 34]), 0.02f64),
+                ("ggml.q4_k", &[][..], ("blocks", vec![e, o, i / 256, 144]), 0.12),
+                ("int8.convrot", named, ("weight", vec![e, o, i]), 0.02),
+                ("w4a8.convrot", named, ("weight", vec![e, o, i / 2]), 0.12),
             ] {
                 let scheme = SchemeSpec::parse(scheme_name).unwrap();
                 let selected = select_tensors(
@@ -1433,7 +1438,7 @@ mod tests {
                         default_scheme: &scheme,
                         overrides: &[],
                         components: &["model"],
-                        includes: &[],
+                        includes,
                         excludes: &[],
                         output_precision: "preserve",
                         strict_includes: false,
@@ -1498,12 +1503,7 @@ mod tests {
                 match &t.body {
                     Body::Encoded { encoding, parts } => {
                         assert_eq!(encoding.scheme, scheme_name);
-                        assert_eq!(parts.len(), 1);
-                        assert_eq!(parts[0].role, "blocks");
-                        assert_eq!(
-                            parts[0].shape,
-                            vec![experts as u64, out_dim as u64, in_dim as u64 / block, block_size]
-                        );
+                        assert_eq!((parts[0].role.as_str(), &parts[0].shape), (stored.0, &stored.1));
                     }
                     Body::Data(_) => panic!("expected encoded rank-3 MoE tensor"),
                 }
