@@ -111,6 +111,6 @@ mod tests {
         // 10 s: 32 latent frames of 32 by 56, 250 rows of sound, 125 pictures.
         let ten = clip(10.0, 16.0 / 9.0);
         assert_eq!((ten.picture, ten.sound, ten.pictures()), ([32, 32, 56], 250, 125));
-        assert_eq!(clip(5.0, 1.0).picture, [16, 42, 42]);
+        assert_eq!(clip(10.0, 1.0).picture, [32, 42, 42]);
     }
 }
