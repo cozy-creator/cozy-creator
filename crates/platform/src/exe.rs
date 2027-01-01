@@ -60,9 +60,18 @@ impl Launch {
     }
 }
 
+/// `program`, or this very build if `program` is the file it was started from: by now that may hold another (`running`).
+pub fn or_running(program: &Path) -> Result<PathBuf> {
+    match launch() {
+        // Homebrew's link leads to the next version's file once it's there.
+        Some(launch) if [&launch.path, &launch.file].iter().any(|own| *own == program) || launch.path.canonicalize().is_ok_and(|now| now == program) => running(),
+        _ => Ok(program.to_owned()),
+    }
+}
+
 /// A path that runs this very build, to start it again or read it: on Linux `/proc/self/exe`, the running file however it was
 /// replaced; elsewhere the file it started from while that is still this build, or, replaced, while the file there says this
-/// build's version (the same release installed again). [`Error::Updated`] once another build is there: a child of it would not
+/// build's version (the same release installed again), else what an update kept of it. [`Error::Updated`] once neither is there: a child of it would not
 /// be this one's.
 pub fn running() -> Result<PathBuf> {
     if cfg!(target_os = "linux") {
@@ -74,8 +83,26 @@ pub fn running() -> Result<PathBuf> {
     if FileId::at(&launch.file).is_ok_and(|id| id == launch.id) {
         return Ok(launch.file.clone());
     }
-    match [&launch.file, &launch.path].into_iter().find(|file| launch.says_this_build(file)) {
+    // An update keeps the one it replaces beside it.
+    let previous = launch.path.with_file_name(".cozy-previous");
+    match [&launch.file, &launch.path, &previous].into_iter().find(|file| launch.says_this_build(file)) {
         Some(file) => Ok(file.clone()),
         None => Err(Error::Updated { path: launch.path.clone() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a process starts of itself is its own build, whatever an update has put where it lay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_starts_itself_and_not_what_took_its_place() {
+        let launch = record("0.0.0-test").unwrap();
+        for own in [&launch.path, &launch.file] {
+            assert_eq!(or_running(own).unwrap(), Path::new("/proc/self/exe"));
+        }
+        assert_eq!(or_running(Path::new("/bin/true")).unwrap(), Path::new("/bin/true"));
     }
 }

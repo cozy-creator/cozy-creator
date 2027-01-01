@@ -57,6 +57,7 @@ class ModelSpecMeta(TypedDict):
 ModelTarget: TypeAlias = Literal[
     "birefnet/remove_background",
     "character/crop",
+    "character/find_frame",
     "character/find_in_video",
     "character/frames",
     "character/look",
@@ -114,6 +115,7 @@ ModelTarget: TypeAlias = Literal[
 
 BIREFNET_REMOVE_BACKGROUND: Final[Literal["birefnet/remove_background"]] = "birefnet/remove_background"
 CHARACTER_CROP: Final[Literal["character/crop"]] = "character/crop"
+CHARACTER_FIND_FRAME: Final[Literal["character/find_frame"]] = "character/find_frame"
 CHARACTER_FIND_IN_VIDEO: Final[Literal["character/find_in_video"]] = "character/find_in_video"
 CHARACTER_FRAMES: Final[Literal["character/frames"]] = "character/frames"
 CHARACTER_LOOK: Final[Literal["character/look"]] = "character/look"
@@ -171,6 +173,7 @@ SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscal
 ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     BIREFNET_REMOVE_BACKGROUND,
     CHARACTER_CROP,
+    CHARACTER_FIND_FRAME,
     CHARACTER_FIND_IN_VIDEO,
     CHARACTER_FRAMES,
     CHARACTER_LOOK,
@@ -247,6 +250,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "runtime": "strassen",
         "output": "image",
         "internal": True,
+        "aliases": (),
+    },
+    CHARACTER_FIND_FRAME: {
+        "target": CHARACTER_FIND_FRAME,
+        "package": "character",
+        "function": "find_frame",
+        "title": "Character",
+        "summary": "Ask for a moment of a video in plain words and get a whole frame that shows it, or nothing: \"the last moment where everybody can be seen\", \"she laughs\", \"the robot, seen best\".",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
         "aliases": (),
     },
     CHARACTER_FIND_IN_VIDEO: {
@@ -853,6 +867,15 @@ class CharacterCropRequest(TypedDict, total=False):
     side: int | None
 
 
+class CharacterFindFrameRequest(TypedDict, total=False):
+    """Request payload for `character/find_frame`: Ask for a moment of a video in plain words and get a whole frame that shows it, or nothing: "the last moment where everybody can be seen", "she laughs", "the robot, seen best"."""
+
+    video: MediaInput
+    queries: Sequence[str]
+    also: str | None
+    from_s: float | None
+
+
 class CharacterFindInVideoLookForItem(TypedDict, total=False):
     looks: str
     place: bool
@@ -872,6 +895,8 @@ class CharacterFramesRequest(TypedDict, total=False):
 
     video: MediaInput
     at_s: Sequence[float]
+    side: int | None
+    numbered: bool | None
 
 
 class CharacterLookRequest(TypedDict, total=False):
@@ -1930,6 +1955,39 @@ class CharacterModels:
         """Invoke `character/crop`."""
         return self._client.run(
             CHARACTER_CROP,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def find_frame(
+        self,
+        request: CharacterFindFrameRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `character/find_frame`."""
+        return self._client.run(
+            CHARACTER_FIND_FRAME,
             request,
             project=project,
             on=on,
@@ -3841,11 +3899,13 @@ __all__: list[str] = [
     "BirefnetModels",
     "BirefnetRemoveBackgroundRequest",
     "CHARACTER_CROP",
+    "CHARACTER_FIND_FRAME",
     "CHARACTER_FIND_IN_VIDEO",
     "CHARACTER_FRAMES",
     "CHARACTER_LOOK",
     "CHARACTER_PREPARE",
     "CharacterCropRequest",
+    "CharacterFindFrameRequest",
     "CharacterFindInVideoLookForItem",
     "CharacterFindInVideoRequest",
     "CharacterFramesRequest",

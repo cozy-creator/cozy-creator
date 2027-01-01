@@ -45,11 +45,12 @@ const PREVIEW_RUNS: usize = 1024;
 /// in its result.
 const TEXT_BYTES: usize = 8 << 20;
 
-/// What a model says of a text output: its thinking comes first, then its answer.
+/// What a model says of a text output: its thinking comes first, then its answer; and what the calls are that it's writing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Said {
     Thinking,
     Answer,
+    Calling,
 }
 
 /// A text output's words: the output, its item, and which of the two they are.
@@ -3927,6 +3928,7 @@ impl Engine {
         let said = match frame.part_kind.as_str() {
             "" | "text" => Said::Answer,
             "thinking" => Said::Thinking,
+            "calling" => Said::Calling,
             _ => return,
         };
         {

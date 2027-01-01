@@ -73,7 +73,7 @@ function isKnownMediaSlotPrefix(head: string): boolean {
 }
 
 /** Single-frame / timestamp selector (`seg1:7.2s`, `seg1:172`, `seg1:last`, `Video1:7.2s`, `first-frame:seg1:7.2s`).
- *  Mirrors Rust `strassen_media::timeline::parse_inline_frame_mention`: rejects all-digit bases (`16:9`, `3:00`),
+ *  Mirrors Rust `strassen_media::mention::mention`: rejects all-digit bases (`16:9`, `3:00`),
  *  leading-zero frame indices (`0:07`, `seg1:07`), URLs (`https://...`), and media slot prefixes (`first-frame:last`). */
 export function framePointOf(mention: string): FramePoint | null {
   if (rangeOf(mention) || angleOf(mention)) return null

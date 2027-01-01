@@ -60,23 +60,16 @@ use platform::{
 use super::{
     rc_autoupdate::file_sha256,
     receipt::Gpu,
-    update::{
-        backup_strassen_targets, cleanup_strassen_backups, swap_strassen_items, Paths,
-        StrassenSwapItem, Updates,
-    },
+    update::{Paths, Updates},
 };
-
-/// `KERNEL_PINS` `sm` key of each CUDA target's CUDA runtime, cuBLAS, NVRTC and cuDNN library
-/// bundle (`strassen_kernels_codegen::CUDA_RUNTIME_PIN_SM`), a flat `.tar.gz` of shared libraries.
-const CUDA_RUNTIME_PIN_SM: &str = "cuda-runtime";
 
 /// Maximum size of a single archive or sidecar download (2 GiB safety cap).
 const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
 
 pub(crate) use ::api::sidecars::{CompletenessReport, GpuBackend, SidecarDirs};
 use ::api::sidecars::{
-    ProvisionOptions, ProvisionOutcome, ProvisionStatus, classify_gpu_capabilities,
-    cozys_alone, cuda_runtime, cuda_runtimes, kernel_pin_targets_for_backend, missing_cuda_libs, missing_cuda_runtime,
+    CUDA_RUNTIME_PIN_SM, ProvisionOptions, ProvisionOutcome, ProvisionStatus, classify_gpu_capabilities,
+    cozys_alone, cuda_runtime, cuda_runtimes, kernel_pin_targets_for_backend, kernel_set, pinned_sha, missing_cuda_libs, missing_cuda_runtime,
     parse_schema_hash_hex, resolve_pin_download_url, sidecar_asset_and_local_name,
 };
 #[cfg(test)]
@@ -132,24 +125,32 @@ pub(crate) struct ProvisionedEnv {
 impl ProvisionedEnv {
     /// What an executor of this build starts on. A package in the home stays while this process runs ([`tidy_cuda_runtimes`]).
     fn of(home: &Home, dirs: &SidecarDirs, backend: &GpuBackend, pins: &KernelPinsReport) -> Self {
-        static USED: Mutex<BTreeMap<PathBuf, platform::lock::Held>> = Mutex::new(BTreeMap::new());
         let cuda_runtime = cuda_runtime(dirs, release::TARGET, cuda_runtime_pin(pins, release::TARGET).map(|pin| pin.sha256.as_str()));
         if let Some(package) = cuda_runtime.as_ref().filter(|package| package.starts_with(home.cuda_runtimes())) {
-            let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
-            if !used.contains_key(package) {
-                match in_use(package).lock(platform::lock::Kind::Shared) {
-                    Ok(held) => drop(used.insert(package.clone(), held)),
-                    Err(err) => tracing::warn!(target: crate::config::MACHINE, "can't mark {} as used: {err}", package.display()),
-                }
-            }
+            uses(package);
         }
-        Self { lib_dir: resolve_active_lib_dir(dirs, release::TARGET, backend), cuda_runtime, backend: backend.clone(), target_os: std::env::consts::OS }
+        let kernels = folder_of_kernels(&dirs.all_lib_dirs(), release::TARGET, backend, pins).filter(|_| !allow_unpinned_kernels_for_executors());
+        let lib_dir = kernels.map_or_else(|| resolve_active_lib_dir(dirs, release::TARGET, backend), Path::to_path_buf);
+        if lib_dir.starts_with(home.kernel_sets()) { uses(&lib_dir); }
+        Self { lib_dir, cuda_runtime, backend: backend.clone(), target_os: std::env::consts::OS }
+    }
+}
+
+/// `package` stays while this process runs ([`tidy`]).
+pub(super) fn uses(package: &Path) {
+    static USED: Mutex<BTreeMap<PathBuf, platform::lock::Held>> = Mutex::new(BTreeMap::new());
+    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+    if !used.contains_key(package) {
+        match in_use(package).lock(platform::lock::Kind::Shared) {
+            Ok(held) => drop(used.insert(package.to_owned(), held)),
+            Err(err) => tracing::warn!(target: crate::config::MACHINE, "can't mark {} as used: {err}", package.display()),
+        }
     }
 }
 
 /// Shared by every engine that uses `package`.
 fn in_use(package: &Path) -> platform::lock::LockFile {
-    platform::lock::LockFile::new(package.join(".in-use"))
+    platform::lock::LockFile::new(package.join(::api::sidecars::IN_USE))
 }
 
 /// Real on-disk identity of the active local GPU kernel sidecar library (`cl-1446`).
@@ -551,7 +552,7 @@ where
             continue;
         };
         let is_metal = local_name == STRASSEN_APPLE_METALLIB;
-        match find_existing_file(&lib_dirs, &local_name) {
+        match find_kernel(&lib_dirs, &local_name, pinned_sha(pins, pin).filter(|_| !manual_strassen_override)) {
             None => missing_sm.push(sm),
             Some(existing_path) => {
                 if !manual_strassen_override {
@@ -603,10 +604,27 @@ where
         }
     }
 
+    // A worker gets one folder, so its kernels lie in one.
+    if missing_sm.is_empty() && !manual_strassen_override && kernel_set(pins, target).is_some() && folder_of_kernels(&lib_dirs, target, backend, pins).is_none() {
+        missing_sm = kernel_pin_targets_for_backend(target, backend);
+    }
+
     CompletenessReport {
         missing_runtime_items: missing_cuda_runtime(dirs, target),
         missing_sm_arches: missing_sm,
     }
+}
+
+/// The first of `dirs` that holds all kernels `backend` needs of `pins`' build, by their digests.
+fn folder_of_kernels<'a>(dirs: &[&'a Path], target: &str, backend: &GpuBackend, pins: &KernelPinsReport) -> Option<&'a Path> {
+    let sms = kernel_pin_targets_for_backend(target, backend);
+    let needed: Option<Vec<_>> = sms.iter().map(|sm| {
+        let pin = pins.pins.iter().find(|pin| pin.target == target && pin.sm == *sm)?;
+        Some((&pin.local_name, pinned_sha(pins, Some(pin))?))
+    }).collect();
+    let needed = needed.filter(|needed| !needed.is_empty())?;
+    let holds = |dir: &Path| needed.iter().all(|(name, sha256)| file_sha256(&dir.join(name)).ok().flatten().is_some_and(|found| found.eq_ignore_ascii_case(sha256)));
+    dirs.iter().copied().find(|dir| holds(dir))
 }
 
 /// Whether the CUDA runtime here is another bundle of ours than this build's. It works, so it counts as complete and no job waits for
@@ -619,6 +637,12 @@ fn is_earlier_cuda_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsRe
 /// The CUDA runtime this build downloads. A build without pins has none.
 fn cuda_runtime_pin<'a>(pins: &'a KernelPinsReport, target: &str) -> Option<&'a strassen_kernels::pins::OwnedKernelPin> {
     pins.pins.iter().find(|p| p.target == target && p.sm == CUDA_RUNTIME_PIN_SM && is_valid_sha256_hex(&p.sha256))
+}
+
+/// `name` in `dirs`: the file with digest `sha256` where there is one, else the first.
+fn find_kernel(dirs: &[&Path], name: &str, sha256: Option<&str>) -> Option<PathBuf> {
+    let is = |path: &PathBuf| sha256.is_some_and(|sha256| file_sha256(path).ok().flatten().is_some_and(|found| found.eq_ignore_ascii_case(sha256)));
+    dirs.iter().map(|dir| dir.join(name)).find(is).or_else(|| find_existing_file(dirs, name))
 }
 
 fn find_existing_file(dirs: &[&Path], name: &str) -> Option<PathBuf> {
@@ -683,7 +707,8 @@ where
         }
     };
 
-    let mut pending_downloads: Vec<&OwnedKernelPin> = Vec::new();
+    // What lies elsewhere comes from there, so that they're all in one folder.
+    let mut pending: Vec<(&OwnedKernelPin, Option<PathBuf>)> = Vec::new();
     for sm in &required_sms {
         let pin = pins.pins.iter().find(|p| p.target == target && p.sm == *sm);
         let local_name = pin
@@ -695,7 +720,7 @@ where
                     format!("no kernel sidecar mapping for ({target}, {sm})"),
                 )
             })?;
-        let existing = find_existing_file(&all_lib_dirs, &local_name);
+        let existing = find_kernel(&all_lib_dirs, &local_name, pinned_sha(pins, pin).filter(|_| !manual_strassen_override));
 
         if manual_strassen_override {
             match existing {
@@ -743,10 +768,13 @@ where
                     })?
                     .is_some_and(|sha| sha.eq_ignore_ascii_case(&pin.sha256));
                 if sha_ok && validate_installed(existing_path, &pin.local_name).is_ok() {
+                    if existing_path.parent() != Some(dirs.lib_dir.as_path()) {
+                        pending.push((pin, Some(existing_path.clone())));
+                    }
                     continue;
                 }
             }
-            pending_downloads.push(pin);
+            pending.push((pin, None));
         } else if pins.strict {
             return Err(ProvisionError::new(
                 "kernel_pin_invalid",
@@ -789,7 +817,7 @@ where
         }
     }
 
-    if pending_downloads.is_empty() {
+    if pending.is_empty() || pending.iter().all(|(_, from)| from.is_some()) && folder_of_kernels(&all_lib_dirs, target, backend, pins).is_some() {
         return Ok(Vec::new());
     }
 
@@ -805,8 +833,14 @@ where
     }
     let probe_lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
 
-    let mut swap_items = Vec::with_capacity(pending_downloads.len());
-    for pin in pending_downloads {
+    fs::create_dir_all(&dirs.lib_dir).map_err(|e| ProvisionError::new("io_error", format!("{}: {e}", dirs.lib_dir.display())))?;
+    let mut laid = Vec::with_capacity(pending.len());
+    for (pin, from) in pending {
+        let staged = staging_dir.join(&pin.local_name);
+        if let Some(from) = from {
+            // No link: whoever writes over the other file would change this one.
+            fs::copy(&from, &staged).map_err(|e| ProvisionError::new("io_error", format!("{}: {e}", staged.display())))?;
+        } else {
         let url = resolve_pin_download_url(pin, download_url_override);
         let loopback_ok = allow_http_loopback
             && (url.starts_with("http://127.0.0.1:")
@@ -821,9 +855,9 @@ where
         }
 
         let part = fetch_pin(transport, &url, pin, staging_parent)?;
-        let staged = staging_dir.join(&pin.local_name);
         fs::rename(&part, &staged)
             .map_err(|e| ProvisionError::new("io_error", format!("{}: {e}", staged.display())))?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -839,24 +873,13 @@ where
                 ProvisionError::new("sidecar_abi_mismatch", format!("{}: {why}", pin.local_name))
             })?;
         }
-        swap_items.push(StrassenSwapItem {
-            name: pin.local_name.clone(),
-            kind: StrassenFileKind::Library,
-            staged,
-            symlink_target: None,
-            target: dirs.lib_dir.join(&pin.local_name),
-        });
+        laid.push((pin.local_name.clone(), staged));
     }
-
-    let backups = backup_strassen_targets(&swap_items).map_err(|e| {
-        ProvisionError::new("swap_backup_failed", format!("backup before swap failed: {e}"))
-    })?;
-    swap_strassen_items(&swap_items, &backups).map_err(|e| {
-        ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
-    })?;
-    cleanup_strassen_backups(&backups);
-
-    Ok(swap_items.into_iter().map(|i| i.name).collect())
+    for (name, staged) in &laid {
+        let target = dirs.lib_dir.join(name);
+        platform::durable::place_program(&target, staged).map_err(|e| ProvisionError::new("io_error", format!("{}: {e}", target.display())))?;
+    }
+    Ok(laid.into_iter().map(|(name, _)| name).collect())
 }
 
 /// Verifies that every required GPU kernel sidecar on disk in `dirs` satisfies the active
@@ -894,7 +917,7 @@ where
                     format!("no kernel sidecar mapping for ({target}, {sm})"),
                 )
             })?;
-        let Some(existing_path) = find_existing_file(&lib_dirs, &local_name) else {
+        let Some(existing_path) = find_kernel(&lib_dirs, &local_name, pinned_sha(pins, pin).filter(|_| !manual_strassen_override)) else {
             return Err(ProvisionError::new(
                 "sidecar_abi_mismatch",
                 format!("required kernel sidecar {local_name} for ({target}, {sm}) is missing"),
@@ -1135,10 +1158,15 @@ fn put_cuda_runtime(staged: &Path, package: &Path) -> io::Result<()> {
 }
 
 /// Removes what no start needs, under the sidecars lock: a package that was never finished, and once `pin`'s is here each other one that
-/// no engine uses. So the first start after an update keeps the earlier one, in case the update is taken back.
+/// no engine uses. Not while an update may still be taken back: the earlier program needs its own.
 fn tidy_cuda_runtimes(dirs: &SidecarDirs, target: &str, pin: Option<&str>) {
     let ours = pin.filter(|pin| dirs.cuda_runtimes.iter().any(|place| missing_cuda_libs(&place.join(pin), target).is_empty()));
-    for entry in fs::read_dir(&dirs.cuda_runtimes[0]).into_iter().flatten().flatten() {
+    tidy(&dirs.cuda_runtimes[0], ours);
+}
+
+/// The same of the folders in `place`, `ours` being the one that's needed.
+fn tidy(place: &Path, ours: Option<&str>) {
+    for entry in fs::read_dir(place).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
         let unfinished = name.starts_with('.');
         let unused = || ours.is_some_and(|ours| name != ours) && matches!(in_use(&path).try_lock(platform::lock::Kind::Exclusive), Ok(Some(_)));
@@ -1465,6 +1493,7 @@ pub(crate) fn ensure_on_boot(
     let manual_override = updates.has_manual_strassen_override() || allow_unpinned_kernels;
     set_allow_unpinned_kernels_for_executors(manual_override);
     let pins = current_pins_report();
+    let dirs = if manual_override { dirs } else { dirs.with_kernels_of(&pins, release::TARGET, home) };
 
     let _lock = match acquire_sidecars_lock(home) {
         Ok(lock) => lock,
@@ -1496,7 +1525,11 @@ pub(crate) fn ensure_on_boot(
     let _ = fs::remove_dir_all(paths.update("local-sidecars"));
     let staging_parent = staging_parent(home, &pins);
     let pin = cuda_runtime_pin(&pins, release::TARGET).map(|pin| pin.sha256.as_str());
-    tidy_cuda_runtimes(&dirs, release::TARGET, pin);
+    if !updates.may_be_taken_back() {
+        tidy_cuda_runtimes(&dirs, release::TARGET, pin);
+        let set = kernel_set(&pins, release::TARGET).filter(|_| folder_of_kernels(&[&dirs.lib_dir], release::TARGET, &backend, &pins).is_some());
+        tidy(&home.kernel_sets(), set.as_deref());
+    }
     // A build without pins can't fetch them again. A rental's folder is in the loader's path for every program there.
     let flat = if pin.is_none() { Flat::Stays } else if rental { Flat::Goes } else { Flat::GoesNext };
     move_flat_cuda_runtime(&dirs, release::TARGET, pin, flat);
@@ -1737,6 +1770,7 @@ fn provision_local_blocking(
     })?;
 
     let pins = current_pins_report();
+    let dirs = dirs.with_kernels_of(&pins, release::TARGET, home);
     tidy_cuda_runtimes(&dirs, release::TARGET, None);
     // An engine from before the move may still use them there.
     move_flat_cuda_runtime(&dirs, release::TARGET, cuda_runtime_pin(&pins, release::TARGET).map(|pin| pin.sha256.as_str()), Flat::Stays);
@@ -1959,6 +1993,7 @@ impl SidecarHealer {
         let Ok(dirs) = resolve_dirs(&self.paths, &self.home) else {
             return (Ok(None), false);
         };
+        let dirs = if manual_override { dirs } else { dirs.with_kernels_of(&current_pins_report(), release::TARGET, &self.home) };
         let current_stamps = collect_sidecar_stamps(&dirs, release::TARGET, &self.backend);
 
         if !force
@@ -3095,6 +3130,55 @@ mod tests {
                 .is_complete()
         );
 
+    }
+
+    /// Two builds find kernels in the same image. Whatever one of them lays or repairs, the other's stay, and so does what a person put there.
+    #[test]
+    fn a_start_or_a_repair_writes_only_into_the_builds_own_folder() {
+        const TARGET: &str = "x86_64-unknown-linux-gnu";
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, image) = (Home::under(tmp.path()), tmp.path().join("image/cozy/strassen"));
+        fs::create_dir_all(&image).unwrap();
+        let sms = ["sm89", "sm90"];
+        let (file, says) = (|sm: &str| format!("libstrassen_kernels_{sm}.so"), |build: &str, sm: &str| format!("{build} {sm}").into_bytes());
+        let pins = |build: &str| KernelPinsReport {
+            abi_version: 4,
+            schema_hash: "0x0000000000000007".into(),
+            kernel_input_hash: String::new(),
+            strict: false,
+            pins: sms.map(|sm| strassen_kernels::pins::OwnedKernelPin {
+                target: TARGET.into(), os: "linux".into(), arch: "x86_64".into(), sm: sm.into(), local_name: file(sm), asset_name: file(sm),
+                sha256: sha256_bytes(&says(build, sm)), schema_hash: 7, kernel_input_hash: String::new(), url: format!("https://github.com/{build}/{sm}"),
+            }).into(),
+        };
+        let backend = GpuBackend::Cuda(sms.map(str::to_owned).into());
+        let dirs = |build: &str| SidecarDirs { bin_dir: image.clone(), lib_dir: image.clone(), extra_bin_dirs: vec![], extra_lib_dirs: vec![], cuda_runtimes: vec![home.cuda_runtimes()] }
+            .with_kernels_of(&pins(build), TARGET, &home);
+        let lacks = |build: &str| check_completeness_with_pins(&dirs(build), TARGET, &backend, &pins(build), false, |_, _| Ok(()), |_| Ok(())).missing_sm_arches;
+        // What it downloads, in the order of the cards.
+        let starts = |build: &str| {
+            let transport = MockTransport::new();
+            sms.iter().for_each(|sm| transport.set_blob(format!("https://github.com/{build}/{sm}"), says(build, sm)));
+            if !lacks(build).is_empty() {
+                provision_pinned_kernels_with(TARGET, &backend, &pins(build), false, None, false, &dirs(build), &tmp.path().join("staging"), &transport, |_, _| Ok(()), |_, _| Ok(())).unwrap();
+            }
+            assert!(lacks(build).is_empty());
+            transport.downloads().len()
+        };
+        let put = |sm: &str, bytes: &[u8]| fs::write(image.join(file(sm)), bytes).unwrap();
+        let folder = |build: &str| folder_of_kernels(&dirs(build).all_lib_dirs(), TARGET, &backend, &pins(build)).unwrap().to_path_buf();
+
+        sms.iter().for_each(|sm| put(sm, &says("older", sm)));
+        assert_eq!((starts("older"), folder("older")), (0, image.clone()), "the image's are its own");
+        assert_eq!(starts("newer"), 2);
+        assert!(folder("newer").starts_with(home.kernel_sets()) && folder("older") == image);
+
+        // A person's file over one of them: the older build gets that one anew and a copy of the other, which no later write reaches.
+        put("sm90", b"by hand");
+        assert_eq!(starts("older"), 1);
+        put("sm89", b"by hand");
+        assert_eq!((starts("older"), starts("newer")), (0, 0));
+        assert!(sms.iter().all(|sm| fs::read(image.join(file(sm))).unwrap() == b"by hand"));
     }
 
     #[test]

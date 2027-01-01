@@ -216,7 +216,7 @@ impl Api {
     }
 
     /// Puts the cozy `staged` in place for update `run` and stops this Calcifer for it, which starts it (`serve::main`). False: something began
-    /// meanwhile, `run` was canceled, or another cozy has the kernels' folder, and nothing has changed. No request that changes anything is let
+    /// meanwhile or `run` was canceled, and nothing has changed. No request that changes anything is let
     /// in while it looks and does it, and none waits behind it: it's now or not at all.
     pub(crate) async fn restart_on(self: &Arc<Self>, staged: &mut Option<::api::update::Staged>, run: &RunId) -> Result<bool, Error> {
         crate::project::vault::save_open().await;
@@ -225,12 +225,8 @@ impl Api {
         if canceled || self.busy().await? {
             return Ok(false);
         }
-        let home = &self.machines.home;
-        if let Some(staged) = staged.as_mut() && !staged.ready(home)? {
-            return Ok(false);
-        }
         if let Some(staged) = staged.take() {
-            staged.activate(home).await?;
+            staged.activate(&self.machines.home).await?;
         }
         *stopping = true;
         self.updated.store(true, Ordering::Relaxed);
@@ -1657,6 +1653,28 @@ pub(crate) mod follow_tests {
             }
         }
         read
+    }
+
+    #[tokio::test]
+    async fn a_call_that_is_being_written_is_heard_and_never_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let id = accept_test_run(&calcifer, dir.path(), 6, "k-call");
+        let mut heard = calcifer.subscribe();
+        let line = |arguments: &str| format!("{}\n", serde_json::json!({"index": 0, "name": "write_box", "arguments": arguments}));
+        let named = r#"{"name": "Shot_3"}"#;
+        let says = [line("{}"), line(named)].map(|line| v1::Event::CallingDelta(v1::OutputTextDelta::new("text", 0, line, 0).calling()));
+        tell(&calcifer, &id, says.to_vec()).await;
+        let is = |arguments: &str| Event::CallWriting { index: 0, name: "write_box".into(), arguments: arguments.into() };
+        let writes = |event: &Event| matches!(event, Event::CallWriting { .. });
+        let live: Vec<Event> = std::iter::from_fn(|| heard.try_recv().ok()).map(|(_, event)| event).filter(writes).collect();
+        assert_eq!(live, [is("{}"), is(named)]);
+        let later = |calcifer: &Calcifer| calcifer.live(&id).into_iter().filter(writes).collect::<Vec<_>>();
+        assert_eq!(later(&calcifer), live, "one who looks in later hears it too");
+        assert!(calcifer.run_store(id.as_str()).unwrap().words(id.as_str()).unwrap().1.is_empty());
+        // Its machine says all of it anew to a stream that begins again.
+        tell(&calcifer, &id, says[..1].to_vec()).await;
+        assert_eq!(later(&calcifer), [is("{}")]);
     }
 
     #[tokio::test]

@@ -351,14 +351,13 @@ pub(crate) fn file_sha256(path: &Path) -> io::Result<Option<String>> {
     Ok(Some(hex_lower(&hash.finalize())))
 }
 
-/// Pinned kernel sidecars staged to swap atomically alongside a candidate `cozy` engine during
-/// `cozy machine update` or pod boot auto-update (`cr-404`). Automatically removes its temporary
-/// staging directory on drop.
+/// A candidate `cozy`'s kernels, checked and ready for its own folder. Its temporary directory goes on drop.
 #[derive(Debug)]
 pub(super) struct StagedSidecarsForEngine {
     pub(super) items: Vec<StrassenSwapItem>,
     staging_dir: Option<PathBuf>,
-    pub(super) commit: Option<String>,
+    /// The candidate's own folder, if it has a list of its kernels.
+    own: Option<PathBuf>,
 }
 
 impl StagedSidecarsForEngine {
@@ -366,12 +365,21 @@ impl StagedSidecarsForEngine {
         Self {
             items: Vec::new(),
             staging_dir: None,
-            commit: None,
+            own: None,
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.items.is_empty()
+    /// Puts them there, before the candidate takes the running program's place, which they don't touch: their names. They stay while
+    /// this process runs.
+    pub(super) fn lay(mut self) -> Result<Vec<String>, AutoUpdateError> {
+        let failed = |target: &Path, e: io::Error| AutoUpdateError::new("io_error", format!("{}: {e}", target.display()));
+        for item in &self.items {
+            let folder = item.target.parent().unwrap_or(Path::new("."));
+            fs::create_dir_all(folder).map_err(|e| failed(folder, e))?;
+            platform::durable::place_program(&item.target, &item.staged).map_err(|e| failed(&item.target, e))?;
+        }
+        if let Some(folder) = self.own.take() { super::local_sidecars::uses(&folder); }
+        Ok(self.items.drain(..).map(|item| item.name).collect())
     }
 }
 
@@ -414,6 +422,7 @@ fn stage_candidate_pinned_kernels_with<PP, PA, CH>(
     skip_local_names: &[String],
     lib_search_dirs: &[PathBuf],
     install_lib_dir: Option<&Path>,
+    kernel_sets: &Path,
     manual_strassen_override: bool,
     download_url_override: Option<&str>,
     allow_http_loopback: bool,
@@ -450,6 +459,8 @@ where
             )
         })?;
 
+    let own = ::api::sidecars::kernel_set(&report, target).filter(|_| !manual_strassen_override).map(|set| kernel_sets.join(set));
+    let install_lib_dir = own.as_deref().or(install_lib_dir);
     let lib_dirs: Vec<&Path> = lib_search_dirs.iter().map(PathBuf::as_path).collect();
     let validate_with_candidate = |path: &Path, local_name: &str, dirs: &[&Path]| -> Result<(), String> {
         check_header(path, local_name)?;
@@ -602,10 +613,10 @@ where
     }
 
     if to_stage_local.is_empty() && to_download.is_empty() {
-        return Ok(StagedSidecarsForEngine::empty());
+        return Ok(StagedSidecarsForEngine { items: vec![], staging_dir: None, own });
     }
 
-    let target_dir = install_lib_dir.ok_or_else(|| {
+    let target_dir = install_lib_dir.map(Path::to_path_buf).ok_or_else(|| {
         AutoUpdateError::new(
             "sidecar_abi_mismatch",
             format!(
@@ -627,7 +638,7 @@ where
     let mut staged = StagedSidecarsForEngine {
         items: Vec::with_capacity(to_stage_local.len() + to_download.len()),
         staging_dir: Some(staging_dir.clone()),
-        commit: (!report.kernel_input_hash.is_empty()).then_some(report.kernel_input_hash.clone()),
+        own,
     };
     let mut probe_lib_dirs = Vec::with_capacity(lib_dirs.len() + 1);
     probe_lib_dirs.push(staging_dir.as_path());
@@ -776,6 +787,8 @@ pub(super) fn stage_candidate_pinned_kernels(
                         }
                     }
                 }
+                // What's of the same digest in another build's folder needn't be downloaded.
+                search.extend(fs::read_dir(home.kernel_sets()).into_iter().flatten().flatten().map(|entry| entry.path()));
                 if let Ok(entries) = fs::read_dir(home.sidecars()) {
                     let mut version_dirs: Vec<PathBuf> = entries
                         .flatten()
@@ -814,6 +827,7 @@ pub(super) fn stage_candidate_pinned_kernels(
         skip_local_names,
         &lib_search_dirs,
         install_lib_dir.as_deref(),
+        &home.kernel_sets(),
         manual_strassen_override,
         download_url_override,
         false,
@@ -878,7 +892,9 @@ fn sync_cozy_on_boot(
                 &[],
                 manual_strassen_override,
                 runtime,
-            )
+            )?
+            .lay()
+            .map(drop)
         },
     )
 }
@@ -1046,13 +1062,13 @@ fn sync_cozy_on_boot_with<F, G, C, S>(
     verify_sums: F,
     verify_build: G,
     check_cozy: C,
-    stage_kernels: S,
+    lay_kernels: S,
 ) -> Result<Option<String>, AutoUpdateError>
 where
     F: Fn(&str, &str, &str, &str) -> Result<String, AutoUpdateError>,
     G: Fn(&str, &::api::prerelease::Build, &str, &str) -> Result<String, AutoUpdateError>,
     C: Fn(&Path) -> Result<String, String>,
-    S: Fn(&Path, &str) -> Result<StagedSidecarsForEngine, AutoUpdateError>,
+    S: Fn(&Path, &str) -> Result<(), AutoUpdateError>,
 {
     if updates.has_pending_activation() {
         return Ok(None);
@@ -1112,17 +1128,15 @@ where
     let _cleanup = StagingCleanup(staging_dir.clone());
 
     let staged = fetch_build(base_url, &rc_minor, &build, &staging_dir, transport, verify_build, check_cozy)?;
-    let staged_kernels = stage_kernels(&staged, &build.version)?;
+    lay_kernels(&staged, &build.version)?;
     updates
         .begin_boot_cozy_swap(
             &operation,
             launch_path,
             &staged,
             &build.version,
-            &staged_kernels.items,
         )
         .map_err(|e| AutoUpdateError::new("swap_failed", format!("cozy boot swap failed: {e}")))?;
-    drop(staged_kernels);
     Ok(Some(build.version))
 }
 
@@ -1206,7 +1220,6 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::update::{backup_strassen_targets, swap_strassen_items};
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
@@ -1471,7 +1484,7 @@ mod tests {
             real_verify_sums,
             real_verify_build,
             super::super::binary::check,
-            |_, _| Ok(StagedSidecarsForEngine::empty()),
+            |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.code, "unattested");
@@ -1495,7 +1508,7 @@ mod tests {
             real_verify_sums,
             real_verify_build,
             super::super::binary::check,
-            |_, _| Ok(StagedSidecarsForEngine::empty()),
+            |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.code, "unattested");
@@ -1514,7 +1527,7 @@ mod tests {
             |_rc, _s, _u, _l| Ok("mock-sums".into()),
             real_verify_build,
             super::super::binary::check,
-            |_, _| Ok(StagedSidecarsForEngine::empty()),
+            |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.code, "unattested");
@@ -1537,7 +1550,7 @@ mod tests {
             |_rc, _s, _u, _l| Ok("mock-sums".into()),
             real_verify_build,
             super::super::binary::check,
-            |_, _| Ok(StagedSidecarsForEngine::empty()),
+            |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.code, "unattested");
@@ -1546,8 +1559,9 @@ mod tests {
     }
 
     #[test]
-    fn sync_cozy_on_boot_atomically_co_swaps_pinned_kernels_and_respects_manual_override() {
+    fn a_boot_update_lays_its_kernels_beside_those_in_use_and_respects_manual_override() {
         let dir = tempfile::tempdir().unwrap();
+        let sets = dir.path().join("kernels");
         let engine_dir = dir.path().join("engine");
         let bin_dir = dir.path().join("usr/local/bin");
         let lib_dir = dir.path().join("usr/local/lib/cozy/strassen");
@@ -1644,6 +1658,7 @@ mod tests {
                     &[],
                     std::slice::from_ref(&lib_dir),
                     Some(&lib_dir),
+                    &sets,
                     true,
                     None,
                     false,
@@ -1652,7 +1667,9 @@ mod tests {
                     |_| Ok(pins_report.clone()),
                     probe_new,
                     |_, _| Ok(()),
-                )
+                )?
+                .lay()
+                .map(drop)
             },
         )
         .unwrap_err();
@@ -1684,8 +1701,7 @@ mod tests {
         assert!(skipped.is_none());
         assert!(t_downgrade.downloads().is_empty());
 
-        // 3. Pinned kernel blob verified against sha256 + candidate ABI -> atomically swaps BOTH
-        //    `cozy` AND `libstrassen_kernels_sm90.so` under `pending.json` rollback protection!
+        // 3. The new `cozy` is in place, and its kernels in their own folder: what lay there before is as it was.
         let t_ok = setup_transport(Some(new_sm90));
         let swapped = sync_cozy_on_boot_with(
             rc_base,
@@ -1708,6 +1724,7 @@ mod tests {
                     &[],
                     std::slice::from_ref(&lib_dir),
                     Some(&lib_dir),
+                    &sets,
                     false,
                     None,
                     false,
@@ -1716,21 +1733,23 @@ mod tests {
                     |_| Ok(pins_report.clone()),
                     probe_new,
                     |_, _| Ok(()),
-                )
+                )?
+                .lay()
+                .map(drop)
             },
         )
         .expect("pinned kernel co-swap must succeed");
         assert_eq!(swapped.as_deref(), Some(candidate_version));
         assert_eq!(fs::read(&launch_path).unwrap(), candidate_cozy);
-        assert_eq!(
-            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
-            new_sm90
-        );
+        let own = sets.join(::api::sidecars::kernel_set(&pins_report, "x86_64-unknown-linux-gnu").unwrap());
+        let [new, old] = [&own, &lib_dir].map(|folder| fs::read(folder.join("libstrassen_kernels_sm90.so")).unwrap());
+        assert_eq!((new.as_slice(), old.as_slice()), (&new_sm90[..], &old_sm90[..]));
     }
 
     #[test]
     fn stage_candidate_pinned_kernels_works_across_stable_rc_windows_macos_and_dev_skip() {
         let dir = tempfile::tempdir().unwrap();
+        let sets = dir.path().join("kernels");
         let engine_dir = dir.path().join("engine");
         let lib_dir = dir.path().join("lib");
         fs::create_dir_all(&engine_dir).unwrap();
@@ -1790,6 +1809,7 @@ mod tests {
             &[],
             std::slice::from_ref(&lib_dir),
             Some(&lib_dir),
+            &sets,
             false,
             None,
             false,
@@ -1800,11 +1820,7 @@ mod tests {
             |_, _| Ok(()),
         )
         .unwrap();
-        assert_eq!(staged_win.items.len(), 1);
-        assert_eq!(staged_win.items[0].name, "strassen_kernels_sm120.dll");
-        let backups = backup_strassen_targets(&staged_win.items).unwrap();
-        swap_strassen_items(&staged_win.items, &backups).unwrap();
-        drop(staged_win);
+        assert_eq!(staged_win.lay().unwrap(), ["strassen_kernels_sm120.dll"]);
 
         // 2. Warm match on Windows performs ZERO network calls!
         let t_warm = MockTransport::new();
@@ -1816,6 +1832,7 @@ mod tests {
             &[],
             std::slice::from_ref(&lib_dir),
             Some(&lib_dir),
+            &sets,
             false,
             None,
             false,
@@ -1826,11 +1843,11 @@ mod tests {
             |_, _| Ok(()),
         )
         .unwrap();
-        assert!(warm.is_empty());
+        assert!(warm.items.is_empty());
         assert!(t_warm.downloads().is_empty());
 
         // 3. Combined `--engine` + `--strassen strassen_kernels_sm120.dll` skips auto-fetching that SM!
-        fs::remove_file(lib_dir.join("strassen_kernels_sm120.dll")).unwrap();
+        fs::remove_dir_all(&sets).unwrap();
         let skipped = stage_candidate_pinned_kernels_with(
             &candidate_cozy,
             "0.30.0",
@@ -1839,6 +1856,7 @@ mod tests {
             &["strassen_kernels_sm120.dll".into()],
             std::slice::from_ref(&lib_dir),
             Some(&lib_dir),
+            &sets,
             false,
             None,
             false,
@@ -1849,7 +1867,7 @@ mod tests {
             |_, _| Ok(()),
         )
         .unwrap();
-        assert!(skipped.is_empty());
+        assert!(skipped.items.is_empty());
         assert!(t_warm.downloads().is_empty());
 
         // 4. macOS Apple Silicon stages pinned `strassen_kernels_apple.metallib` with MTLB check!
@@ -1863,6 +1881,7 @@ mod tests {
             &[],
             std::slice::from_ref(&lib_dir),
             Some(&lib_dir),
+            &sets,
             false,
             None,
             false,
@@ -1878,8 +1897,9 @@ mod tests {
     }
 
     #[test]
-    fn offline_upgrade_stages_matching_blob_from_previous_version_dir_into_new_target_dir() {
+    fn an_upgrade_copies_a_kernel_that_is_here_and_never_changes_where_it_lay() {
         let dir = tempfile::tempdir().unwrap();
+        let sets = dir.path().join("kernels");
         let engine_dir = dir.path().join("engine");
         let old_ver_dir = dir.path().join("sidecars").join("v0.29.0");
         let new_ver_dir = dir.path().join("sidecars").join("v0.30.0");
@@ -1917,7 +1937,7 @@ mod tests {
         };
 
         // 1. Offline upgrade (empty transport -> any network call fails!):
-        //    MUST stage a copy into `v0.30.0` with ZERO network calls!
+        //    it's copied with no network call.
         let offline_transport = MockTransport::new();
         let search_dirs = vec![new_ver_dir.clone(), old_ver_dir.clone()];
         let staged = stage_candidate_pinned_kernels_with(
@@ -1928,6 +1948,7 @@ mod tests {
             &[],
             &search_dirs,
             Some(&new_ver_dir),
+            &sets,
             false,
             None,
             false,
@@ -1939,29 +1960,13 @@ mod tests {
         )
         .expect("offline upgrade must reuse valid matching blob from previous version dir");
         assert!(offline_transport.downloads().is_empty());
-        assert_eq!(staged.items.len(), 1);
-        assert_eq!(
-            staged.items[0].target,
-            new_ver_dir.join("libstrassen_kernels_sm89.so")
-        );
+        assert_eq!(staged.lay().unwrap(), ["libstrassen_kernels_sm89.so"]);
+        let own = sets.join(::api::sidecars::kernel_set(&report, "x86_64-unknown-linux-gnu").unwrap()).join("libstrassen_kernels_sm89.so");
+        let lie = || [&own, &old_ver_dir.join("libstrassen_kernels_sm89.so")].map(|file| fs::read(file).unwrap()) == [sm89_blob.clone(), sm89_blob.clone()];
+        assert!(lie());
 
-        let backups = backup_strassen_targets(&staged.items).unwrap();
-        swap_strassen_items(&staged.items, &backups).unwrap();
-        drop(staged);
-
-        // New runtime immediately finds the blob in `v0.30.0`, while `v0.29.0` stays intact!
-        assert_eq!(
-            fs::read(new_ver_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
-            sm89_blob
-        );
-        assert_eq!(
-            fs::read(old_ver_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
-            sm89_blob
-        );
-
-        // 2. Even if `v0.30.0` has a stale/corrupted file while `v0.29.0` has the valid blob,
-        //    offline upgrade STILL stages from `v0.29.0` with 0 network calls and repairs `v0.30.0`!
-        fs::write(new_ver_dir.join("libstrassen_kernels_sm89.so"), b"stale-corrupted").unwrap();
+        // 2. A damaged file there is put right from the one that isn't.
+        fs::write(&own, b"stale-corrupted").unwrap();
         let staged_repair = stage_candidate_pinned_kernels_with(
             &candidate_cozy,
             "0.30.0",
@@ -1970,6 +1975,7 @@ mod tests {
             &[],
             &search_dirs,
             Some(&new_ver_dir),
+            &sets,
             false,
             None,
             false,
@@ -1981,14 +1987,8 @@ mod tests {
         )
         .expect("offline upgrade must repair stale target dir from valid previous dir");
         assert!(offline_transport.downloads().is_empty());
-        assert_eq!(staged_repair.items.len(), 1);
-        let backups = backup_strassen_targets(&staged_repair.items).unwrap();
-        swap_strassen_items(&staged_repair.items, &backups).unwrap();
-        drop(staged_repair);
-        assert_eq!(
-            fs::read(new_ver_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
-            sm89_blob
-        );
+        staged_repair.lay().unwrap();
+        assert!(lie());
 
         // 3. Candidate lacking `--print-kernel-pins` fails closed instead of silently skipping!
         let err = stage_candidate_pinned_kernels_with(
@@ -1999,6 +1999,7 @@ mod tests {
             &[],
             &search_dirs,
             Some(&new_ver_dir),
+            &sets,
             false,
             None,
             false,

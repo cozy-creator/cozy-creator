@@ -97,7 +97,10 @@ impl Film {
     pub(super) async fn accepted(&self, number: u64) {
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let there = async { while !store.run_by_number(number).unwrap().is_some_and(|run| run.state == crate::store::State::Accepted) { tokio::time::sleep(Duration::from_millis(20)).await } };
-        tokio::time::timeout(Duration::from_secs(60), there).await.unwrap_or_else(|_| panic!("run {number} isn't there: {:?}", self.project.jobs.board().ended));
+        tokio::time::timeout(Duration::from_secs(60), there).await.unwrap_or_else(|_| {
+            let runs: Vec<_> = store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().map(|run| (run.target, run.state, run.machine)).collect();
+            panic!("run {number} isn't there, but {runs:?}; {:?}", self.project.jobs.board().ended)
+        });
     }
 
     /// Its machine has made run `number`'s film.
@@ -735,12 +738,12 @@ impl Film {
         let run = self.run(number).await;
         let outcome = match picture {
             Err(()) => json!({"status": "failed"}),
-            Ok(None) => json!({"status": "succeeded", "result": {"of": []}, "outputs": []}),
+            Ok(None) => json!({"status": "succeeded", "result": {"of": [], "why": ["It isn't there."]}, "outputs": []}),
             Ok(Some(picture)) => {
                 let bytes = std::fs::read(picture).unwrap();
                 self.told.made.lock().unwrap().insert((run.sent_id().as_str().to_owned(), "pictures".to_owned()), bytes.clone().into());
                 let still = json!({"output": "pictures", "index": 1, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(picture).unwrap(), "media_type": "image/png"});
-                json!({"status": "succeeded", "result": {"of": [0]}, "outputs": [still]})
+                json!({"status": "succeeded", "result": {"of": [0], "at_s": [1.0], "why": [SEEN]}, "outputs": [still]})
             }
         };
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
@@ -751,6 +754,9 @@ impl Film {
 
     fn warnings(&self) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().versions.last().unwrap().warnings.clone() }
 }
+
+/// What a search says of the frame it found.
+pub(super) const SEEN: &str = "A heron stands on the third bollard.";
 
 const MARA: &str = "a woman of about 30, short black hair, red wool coat";
 
@@ -874,6 +880,7 @@ fn whom_a_shot_takes_over_is_cut_out_of_the_other_shots_film() {
         film.lands(1).await;
         assert_eq!((film.runs().await, film.warnings()), (3, Vec::<String>::new()));
         assert!(!film.project.folder.lock().unwrap().files.contains_key(&picture), "the picture stays among the project's files");
+        assert!(!matches!(film.project.folder.copies().unwrap(), super::copies::Copies::Owed { .. }), "nothing was deleted");
         let doc = super::Doc::load(&film.project.folder).unwrap();
         let missing = doc.missing_names(doc.find("Movie").unwrap(), &[], &film.project.folder.lock().unwrap());
         assert!(missing.is_empty(), "whom it takes over counts as a box that isn't there: {missing:?}");

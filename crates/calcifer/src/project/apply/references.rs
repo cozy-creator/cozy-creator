@@ -333,7 +333,7 @@ impl Checks {
                     continue;
                 };
                 let digest = match read.part {
-                    Some(part) => version.files.get(part),
+                    Some(part) => version.files.get(part).or_else(|| version.picture(part)),
                     None => version.main(),
                 };
                 let Some(digest) = digest else {
@@ -351,6 +351,7 @@ impl Checks {
                 ));
                 actual = read
                     .part
+                    .map(|part| if version.files.contains_key(part) { part } else { "image" })
                     .or_else(|| version.main_output().map(String::as_str))
                     .unwrap_or(kind);
                 if !api::calcifer::tool::MEDIA.contains(&actual)

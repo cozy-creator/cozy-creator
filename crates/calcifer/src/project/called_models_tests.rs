@@ -1443,6 +1443,25 @@ fn a_segment_that_is_made_isnt_sent_again_with_another_run() {
             let id = |name: &str| sent.iter().find(|(words, _)| words.starts_with(name)).unwrap_or_else(|| panic!("{sent:?}")).1.clone();
             let (cat, first) = (id("Cat"), id("Dog"));
             let dog = |n: usize| if n == 1 { first.clone() } else { format!("{first}~{n}") };
+            // An update asked by hand as their first parts are made lets both films go on to their ends, and goes then by itself.
+            let begun = || api.calcifer.film_begun("rental", None).unwrap();
+            comes(&project, "their start", async { while !begun() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+            assert!(api.calcifer.film_begun("rental", Some(&project.id)).unwrap() && !api.calcifer.film_begun("rental", Some("another")).unwrap() && !api.calcifer.film_begun("local", None).unwrap());
+            let by_hand = api::calcifer::MachineUpdate { gpu_memory_limit: Some(0), ..Default::default() };
+            api.machines.update("by-hand", "rental", by_hand).await.unwrap();
+            let waits_for = |id: &crate::store::RunRow, what: &str| api.calcifer.record(id).unwrap().waiting.is_some_and(|why| why.contains(what));
+            let update = || api.calcifer.maintenance_store().keyed("by-hand").unwrap().unwrap();
+            comes(&project, "the update's wait", async { while !waits_for(&update(), "a film to be finished") { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+            // What another project asks for meanwhile comes after it.
+            let dir = root.path().join("another");
+            std::fs::create_dir(&dir).unwrap();
+            super::made_new(&api, &dir, "Another", false).unwrap();
+            let another = api.projects.open(&api, &dir).unwrap();
+            makes(&api, &another, "Boat", "p-h3-image/generate").await;
+            renders(&api, &another, json!({"names": ["Boat"], "on": ["rental"], "no_enhance": true})).await;
+            let store = api.projects.store(&api, &another.id).await.unwrap();
+            let boat = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().find(|run| run.target.contains("p-h3-image"));
+            comes(&another, "its wait", async { while !boat().is_some_and(|boat| waits_for(&boat, "to finish updating")) { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
             for n in 1..held {
                 made(&api, &project, &told, &dog(n)).await;
                 sent_so_far(&project, &told, 2 + n).await;
@@ -1456,8 +1475,11 @@ fn a_segment_that_is_made_isnt_sent_again_with_another_run() {
             let sent = sent_so_far(&project, &told, 2 + held).await;
             assert_eq!(sent[1 + held..].iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 2"], "{held}: {sent:?}");
             assert!(waits());
+            assert!(begun() && update().state == crate::store::State::Queued);
             told.slow.send_modify(|slow| slow.clear());
             to_their_ends(&api, &project, &told).await;
+            comes(&project, "the update", async { while update().state == crate::store::State::Queued { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+            assert!(!begun() && boat().unwrap().state == crate::store::State::Queued);
             api.down().await.unwrap();
         }
     });
