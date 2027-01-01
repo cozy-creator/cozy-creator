@@ -2789,6 +2789,23 @@ fn forget(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Resu
     forget_with(api, root, transition, true)
 }
 
+/// Whether `project` renders, cuts or moves files. Each tried, never waited on: a render's end holds `walking` while it waits for the writer.
+fn going(project: &super::Project) -> bool {
+    project.walking.try_lock().map_or(true, |walking| *walking) || project.moving.try_lock().is_err() || project.cutting.try_lock().is_err()
+}
+
+fn rendering() -> Error {
+    Error::new(Kind::Conflict, "project_busy", "The project is rendering, cutting or transferring files.").remedy("Wait for project work to finish, then retry.").next("cozy open")
+}
+
+/// Waits for the end of a render in `root`'s project, before a transition that leaves the project open asks for it: a render ends under a read
+/// of its own (`Walk::over`), which behind that transition would wait for it while it waits for the render (xs-316). One that closes it refuses
+/// that read. While a run of the project is out, that takes longer than anyone waits here: it's refused at once (`forget_with`).
+fn renders_end(api: &Arc<Api>, root: &FsPath) -> Result<(), Error> {
+    let over = || !api.projects.now_open().iter().any(|project| project.root == root && going(project));
+    if stirred_until(Instant::now() + LOCK_DRAIN, || over() || runs_out(api, root)) { Ok(()) } else { Err(rendering()) }
+}
+
 /// [`forget`], `snapshot` when what's next reads its files as they are (a conversion, a lock): project.db's WAL checkpointed into it.
 /// A folder moved whole (cl-1097) takes its WAL with it, and waits on no reader for that. What it waits for, under the transition and
 /// up to its bound, is what the gate's invariant names: the project's tools, which it ends and awaits by their exits; a render walking,
@@ -2822,10 +2839,8 @@ fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, sn
         return Err(Error::new(Kind::Conflict, "project_busy", "an upload into the project is going; retry after it finishes"));
     }
     let projects: Vec<_> = api.projects.now_open().into_iter().filter(|project| project.root == root).collect();
-    // Each tried, never waited on: a render's end holds `walking` while it waits for the writer.
-    let going = |project: &super::Project| project.walking.try_lock().map_or(true, |walking| *walking) || project.moving.try_lock().is_err() || project.cutting.try_lock().is_err();
     if !stirred_until(transition.until, || !projects.iter().any(|project| going(project))) {
-        return Err(Error::new(Kind::Conflict, "project_busy", "The project is rendering, cutting or transferring files.").remedy("Wait for project work to finish, then retry.").next("cozy open"));
+        return Err(rendering());
     }
     // A project its last reader let go of a moment ago closes its connections on a thread of its own: those uses end first.
     if !stirred_until(transition.until, || !super::folder::closing(root)) {
@@ -3944,6 +3959,8 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let settling = !ended.is_empty() && !unanswered;
     // The vault clock takes up what goes on, if the project has a session. A view that none has ends only as it's asked for.
     let taken_up = settling || ask.action == "lock" && held(root).is_some();
+    // Before its saves are stopped: one that a render's end still begins is stopped with them.
+    if matches!(ask.action.as_str(), "encrypt" | "rotate") { renders_end(api, root)?; }
     // Stop active exporters cleanly before a storage change closes the machine's side (`cl-1374` §6).
     if matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate") {
         let (more_cut, more_deferred) = stop_saves(api, root)?;
@@ -4453,19 +4470,16 @@ fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
     if !mounted {
         return true;
     }
-    for project in api.projects.now_open().iter().filter(|project| project.root == root) {
-        if api.calcifer.held_into(&project.id) {
-            return false;
-        }
-        let Ok(inspection) = inspection(root) else { return false };
-        let Ok(store) = api.projects.inspection_store(api, &project.id, &inspection) else { return false };
-        if !store.unsettled().is_ok_and(|runs| runs.is_empty())
-            || !store.unsettled_here().is_ok_and(|runs| runs.is_empty())
-        {
-            return false;
-        }
-    }
-    true
+    !api.projects.now_open().iter().any(|project| project.root == root && api.calcifer.held_into(&project.id)) && !runs_out(api, root)
+}
+
+/// Whether the journal of `root`'s project has a run that hasn't settled, or can't say.
+fn runs_out(api: &Arc<Api>, root: &FsPath) -> bool {
+    api.projects.now_open().iter().filter(|project| project.root == root).any(|project| {
+        let Ok(inspection) = inspection(root) else { return true };
+        let Ok(store) = api.projects.inspection_store(api, &project.id, &inspection) else { return true };
+        !store.unsettled().is_ok_and(|runs| runs.is_empty()) || !store.unsettled_here().is_ok_and(|runs| runs.is_empty())
+    })
 }
 
 /// Request cancellation in the owning journal before the exclusive close gate,
