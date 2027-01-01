@@ -52,7 +52,8 @@ fn main() {
     println!("REAL {c:?}");
     let weights = Arc::new(CheckpointWeightStore::from_checkpoint("model", checkpoint, "transformer").unwrap());
     let engine = Engine::cuda(EngineConfig::default()).expect("a card with its kernels");
-    let room = 27_u64 << 30;
+    // ROOM_GIB: how much of the card the plan may take.
+    let room = std::env::var("ROOM_GIB").ok().and_then(|n| n.parse::<u64>().ok()).unwrap_or(27) << 30;
     let budget = HardwareBudget { usable_vram_bytes: room, vram_cap_bytes: Some(room), steps: 100 };
     let f32s = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
     for film in &args[3..] {
