@@ -391,7 +391,12 @@ fn is_standalone_audio_copy_line(line: &str) -> bool {
     {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    copies_the_clips_sound(line)
+}
+
+/// Whether a line is about nothing but the sound of the clip that's edited.
+fn copies_the_clips_sound(line: &str) -> bool {
+    let lower = line.trim_start_matches([' ', '\t', '-', '*']).to_ascii_lowercase();
     lower.starts_with("soundtrack of the guide plate:")
         || lower.starts_with("the synchronized soundtrack of the guide plate")
         || lower.starts_with("synchronized soundtrack of the guide plate:")
@@ -555,7 +560,7 @@ pub fn segment_call(
     let from_clip = used.iter().any(|r| r.kind == K::SourceVideo);
     if from_clip {
         // H3 doesn't hear that clip, so it isn't told of its sound.
-        work = work.lines().filter(|line| !line.to_ascii_lowercase().contains("soundtrack of the guide plate")).collect::<Vec<_>>().join("\n");
+        work = work.lines().filter(|line| !copies_the_clips_sound(line)).collect::<Vec<_>>().join("\n");
         for name in ["the guide plate", "The guide plate", "Guide plate", "guide plate", "the guide video", "The guide video"] {
             work = work.replace(name, "<Video 1>");
         }

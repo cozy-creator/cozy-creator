@@ -2682,6 +2682,14 @@ mod tests {
 
         // Motion transfer takes the same clip as a reference: H3 makes sound beside the picture, and the clip's rows count once.
         // A previs stays on the film's clock, frame by frame, as the first version of its LoRA was made for.
+        // H3 isn't told of the sound of a clip it doesn't hear; a shot that speaks of it stays.
+        let sound = json!({"plate": "plate_vid", "edit": "motion_transfer", "prompt": {"references": [{"key": "Hero", "type": "image", "file": "eve_face"}], "text":
+            "subject_definitions:\n<Subject 1> is the person in <Hero>.\n\nsummary:\n[video editing] <Subject 1> replaces the dancer.\n\nretention_analysis:\n<Subject 1>: attribute_transfer\nSoundtrack of the guide plate: fully_preserved\n\n\
+             detailed_description:\n[Shot 1] <Subject 1> kneels and turns to the soundtrack of the guide plate.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A"}});
+        let MinimaxH3PreparedRequest::Standard(sound) = prepare_edit_request(&EditInput::from_wire_value(sound).unwrap(), (None, None)).unwrap() else { panic!("expected Standard") };
+        assert!(sound.effective_prompt.contains("[Shot 1] <Subject 1> kneels and turns to the soundtrack of <Video 1>."), "{}", sound.effective_prompt);
+        assert!(!sound.effective_prompt.contains("fully_preserved"), "{}", sound.effective_prompt);
+
         let mut edit = edit_q1_silent;
         for (kind, reference) in [(H3EditMode::MotionTransfer, true), (H3EditMode::Previs, false)] {
             edit.edit = kind;
