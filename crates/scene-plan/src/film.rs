@@ -161,8 +161,9 @@ impl State {
         Ok(after)
     }
 
-    /// Who is where, as somebody would say it: a sentence for each, or for `only` one.
-    pub(crate) fn said(&self, only: Option<&str>) -> String {
+    /// Who is where, as somebody would say it: a sentence for each, or for `only` one. `asked`: whom or what they were just told to look at, which is
+    /// named then, and not who else stands that way.
+    pub(crate) fn said(&self, only: Option<&str>, asked: Option<&str>) -> String {
         let people = self.people.iter().filter(|(name, _)| only.is_none_or(|only| name.starts_with(&format!("{only} ")) || name == only));
         people.map(|(name, person)| {
             let Some(place) = &person.place else { return format!("{name} isn't in any place yet or any more.") };
@@ -176,7 +177,7 @@ impl State {
                 Pose::Lies => "lies",
             };
             let holds = if holds.is_empty() { String::new() } else { format!(", holds {}", holds.join(" and ")) };
-            format!("{name} {pose} {} in {place}, faces {}{holds}.", self.by_what(&person.body, place), self.toward(name, person, place))
+            format!("{name} {pose} {} in {place}, faces {}{holds}.", self.by_what(&person.body, place), asked.filter(|asked| person.body.look.as_deref() == Some(*asked)).map_or_else(|| self.toward(name, person, place), str::to_owned))
         }).collect::<Vec<_>>().join(" ")
     }
 
@@ -206,9 +207,6 @@ impl State {
 
     fn toward(&self, name: &str, person: &Person, place: &str) -> String {
         let body = &person.body;
-        if let Some(look) = body.look.as_deref().filter(|look| self.place_of(look) == Some(place)) {
-            return look.to_owned();
-        }
         let (s, c) = body.turn.to_radians().sin_cos();
         let people = self.people.iter().filter(|(held, other)| held != name && other.place.as_deref() == Some(place)).map(|(held, other)| (held.as_str(), other.body.spot, 0.03));
         let things = self.standing(place).map(|(held, thing)| (held, thing.at, if thing.size[0] < 0.6 { 0.001 } else { 0. }));

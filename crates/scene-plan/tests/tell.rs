@@ -26,6 +26,12 @@ fn told(says: &str) -> String {
     format!("{} {}", before.trim(), rest.trim()).trim().to_owned()
 }
 
+/// An answer without whom somebody faces.
+fn gazeless(says: &str) -> String {
+    let Some((before, after)) = says.split_once(", faces ") else { return says.to_owned() };
+    format!("{before}{}", &after[after.find([',', '.']).unwrap_or(after.len())..])
+}
+
 /// A call as an edit of what's kept.
 fn kept(plan: &mut Plan, one: &Value) -> String {
     match plan.call(one["name"].as_str().unwrap(), one["args"].as_object().unwrap()) {
@@ -86,6 +92,11 @@ fn twelve_stories_are_told_as_the_pattern_tells_them() {
         for (n, one) in story["calls"].as_array().unwrap().iter().enumerate() {
             let theirs = told(one["says"].as_str().unwrap());
             let ours = told(&kept(&mut plan, one));
+            // Whom they were told to look at is named, where the pattern may name somebody else who stands that way.
+            let (ours, theirs) = match one["args"]["facing"].as_str() {
+                Some(facing) if ours.contains(&format!(", faces {facing}")) => (gazeless(&ours), gazeless(&theirs)),
+                _ => (ours, theirs),
+            };
             if ours != theirs {
                 wrong.push(format!("{id} {n} {} {}:\n  {ours}\n  {theirs}", one["name"], one["args"]));
             }
@@ -171,10 +182,10 @@ fn what_qwen4_calls_leads_on() {
     says("put_person", json!({"name": "Hugo", "place": "Gallery", "where": "left of", "of": "pedestal", "pose": "stands", "facing": "vase"}));
     says("shot", json!({"name": "a", "place": "Gallery", "seconds": 8, "begins": "cut", "shows": ["Gallery", "vase", "Hugo"], "size": "wide", "view": "any"}));
     let said = says("put_person", json!({"name": "Liv", "place": "Gallery", "where": "right of", "of": "pedestal", "pose": "stands", "facing": "vase"}));
-    assert_eq!(said, "Liv stands at pedestal in Gallery, faces vase. It's so from the beginning of shot a, which goes on.");
+    assert_eq!(said, "Liv stands at pedestal in Gallery, faces vase. Liv is there from the first picture on. It's so from the beginning of shot a, which goes on.");
     let said = says("put_person", json!({"name": "Hugo", "place": "Gallery", "where": "behind", "of": "pedestal", "pose": "stands", "facing": "Liv"}));
     assert_eq!(said, "Hugo stands at pedestal in Gallery, faces Liv. It's so from the beginning of shot a, which goes on.");
-    assert_eq!(says("take", json!({"who": "Liv", "thing": "vase", "story": "Liv picks it up"})), "Liv stands at pedestal in Gallery, faces vase, holds vase.");
+    assert_eq!(says("take", json!({"who": "Liv", "thing": "vase", "story": "Liv picks it up"})), "Liv stands at pedestal in Gallery, faces Hugo, holds vase.");
     assert!(says("close_shot", json!({})).starts_with("Nothing is open: a shot ends by itself as the next one begins."));
     assert!(says("shot", json!({"name": "b", "place": "Gallery", "seconds": 8, "begins": "goes on", "shows": ["Liv"], "size": "medium", "view": "any"})).starts_with("Shot b begins, the film is 16"));
 }

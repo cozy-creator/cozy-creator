@@ -209,8 +209,9 @@ impl Teller {
         self.current.as_ref().map_or(&self.state, |shot| &shot.worked.after)
     }
 
-    fn said(&self, who: &str) -> String {
-        self.now().said(Some(who))
+    fn said(&self, who: &str, facing: Option<&String>) -> String {
+        let asked = facing.and_then(|name| pick(&self.state.people, name).or_else(|| pick(&self.state.things, name)));
+        self.now().said(Some(who), asked)
     }
 
     fn long(&self) -> String {
@@ -401,7 +402,7 @@ impl Teller {
             Call::PutThing { .. } | Call::PutPerson { .. } => self.put(call),
             Call::Shot { name, place, seconds, goes_on, view } => self.shot(name, place, *seconds, *goes_on, view),
             Call::WhoIsWhere => {
-                let said = self.now().said(None);
+                let said = self.now().said(None, None);
                 Ok(if said.is_empty() { "Nobody is anywhere yet.".into() } else { said })
             }
             _ => self.done(call),
@@ -470,8 +471,8 @@ impl Teller {
             let of = to.of.as_ref().map_or_else(String::new, |of| format!(" {of}"));
             return Ok(format!("{name} is {}{of} in {place}.", to.at));
         }
-        let Call::PutPerson { name, pose, facing, .. } = call else { unreachable!("only what's put") };
-        let (mut facing, aside) = self.facing(facing.as_ref());
+        let Call::PutPerson { name, pose, facing: asked, .. } = call else { unreachable!("only what's put") };
+        let (mut facing, aside) = self.facing(asked.as_ref());
         let is_new = pick(&self.state.people, name).is_none();
         let alike: Vec<String> = if is_new { like(name, self.names()).into_iter().map(str::to_owned).collect() } else { vec![] };
         let name = self.person(name);
@@ -498,7 +499,7 @@ impl Teller {
         }
         let first = if is_new && self.shots.is_empty() && self.current.is_none() { format!(" {name} is there from the first picture on.") } else { String::new() };
         let new = if alike.is_empty() { String::new() } else { format!(" {name} is somebody new, beside {}.", alike.join(" and ")) };
-        Ok(format!("{}{later}{first}{new}{aside}", self.said(&name)))
+        Ok(format!("{}{later}{first}{new}{aside}", self.said(&name, asked.as_ref())))
     }
 
     fn shot(&mut self, name: &str, place: &str, seconds: u32, goes_on: bool, view: &View) -> Told<String> {
@@ -590,7 +591,11 @@ impl Teller {
             self.act(Deed::Done { acts: vec![Act::Person(name.clone(), Go { to: Some(To::Outside), ..Go::default() })], story: String::new(), lasts: 0.3 })?;
             return Ok(format!("{name} isn't in any place yet or any more."));
         }
-        Ok(format!("{}{aside}", self.said(&name)))
+        let facing = match call {
+            Call::Go { facing, .. } | Call::Change { facing, .. } => facing.as_ref(),
+            _ => None,
+        };
+        Ok(format!("{}{aside}", self.said(&name, facing)))
     }
 
     fn called(&self, name: &str) -> String {
