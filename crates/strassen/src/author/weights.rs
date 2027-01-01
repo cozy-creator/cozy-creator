@@ -2950,10 +2950,10 @@ fn build_checkpoint_entry(
             if let Some(extra) = parts.iter().find(|p| !allowed.contains(&p.role.as_str())) {
                 return Err(refuse(format!("{w_enc} part '{}' unsupported", extra.role)));
             }
-            let &[n, k] = shape.as_slice() else {
-                return Err(refuse(format!(
-                    "quantized weight requires [n, k], got {shape:?}"
-                )));
+            let (n, k) = match *shape.as_slice() {
+                [n, k] => (n, k),
+                [experts, n, k] if matches!(w_enc, WeightEncoding::Int8 | WeightEncoding::W4a8) => (experts * n, k),
+                _ => return Err(refuse(format!("quantized weight requires [n, k] or a stack of them, got {shape:?}"))),
             };
             let (packed_parts, total_bytes) = plan_packed_parts(t, w_enc, n, k, &refuse)?;
             let encoded_meta = EncodedWeightMeta {
