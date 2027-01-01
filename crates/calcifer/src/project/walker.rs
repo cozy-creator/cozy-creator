@@ -15,6 +15,8 @@ pub(crate) struct Node {
     pub spec: String,
     /// What it reads, each before it in `Frozen::order`.
     pub reads: Vec<usize>,
+    /// Those of them that it only comes after: waited for while they're on their way, and not needed.
+    pub after: Vec<usize>,
     /// Calcifer makes it, free, with no machine, from what it reads has now.
     pub free: bool,
     /// It makes a shot.
@@ -258,9 +260,9 @@ impl Graph {
     /// render, and else said. Nothing is made of it on this one's behalf.
     pub(crate) fn turn(&mut self, id: usize, frozen: &mut dyn Frozen) -> Turn {
         let node = self.jobs[id].node;
-        let (free, reads) = {
-            let nodes = frozen.nodes();
-            (nodes[node].free, nodes[node].reads.clone())
+        let (free, reads, after) = {
+            let node = &frozen.nodes()[node];
+            (node.free, node.reads.clone(), node.after.clone())
         };
         if free {
             return Turn::Go;
@@ -274,7 +276,7 @@ impl Graph {
             let key = name_key(&frozen.nodes()[read].name);
             let before = making.len();
             making.extend(self.open.get(&key).into_iter().flatten().copied().filter(|&other| other != id));
-            if making.len() == before {
+            if making.len() == before && !after.contains(&read) {
                 missing.get_or_insert(read);
             }
         }

@@ -677,6 +677,13 @@ pub(crate) struct Reading {
     pub said: String,
 }
 
+impl Reading {
+    /// `<after:Quay>` and nothing else names it: it's waited for where both are made, and not needed.
+    pub(crate) fn only_after(&self) -> bool {
+        self.number.is_none() && graph::mention(&self.said).is_some_and(|read| read.comes_after())
+    }
+}
+
 /// A function Calcifer runs itself, free, with no machine.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Tool {
@@ -1283,7 +1290,7 @@ impl Doc {
                         if j != i && !upstream[i].contains(&j) {
                             upstream[i].push(j);
                             reads[i].push(Reading { asset: j, number: None, said });
-                        } else if !after && let Some(read) = reads[i].iter_mut().find(|read| read.asset == j && read.number.is_none() && graph::mention(&read.said).is_some_and(|read| read.comes_after())) {
+                        } else if !after && let Some(read) = reads[i].iter_mut().find(|read| read.asset == j && read.only_after()) {
                             // Named for itself as well, it's needed.
                             read.said = said;
                         }
@@ -1856,7 +1863,7 @@ impl Doc {
             match &done[j].files {
                 Some(files) => reads.push(ReadNow { name, asset: j, files: files.clone(), number: None }),
                 // What it only comes after isn't needed: it's made without.
-                None if tool || graph::mention(&read.said).is_some_and(|read| read.comes_after()) => {}
+                None if tool || read.only_after() => {}
                 None => return None,
             }
         }

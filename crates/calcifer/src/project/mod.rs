@@ -2519,6 +2519,7 @@ fn node_of(doc: &Doc, i: usize) -> Node {
         name: asset.name.clone(),
         spec: hex::encode(Sha256::digest(said)),
         reads: doc.upstream[i].clone(),
+        after: asset.reads.iter().filter(|read| read.only_after()).map(|read| read.asset).collect(),
         free: doc.tool(i).is_some(),
         shot: video && doc.tool(i).is_none(),
         video,
@@ -8749,7 +8750,11 @@ impl Walk {
         // A picture kept of a take is looked for in the new one first, and then this is read again.
         let owed = kept::owed(doc, lock, stand, i);
         // A shot after a cut is written from what the one before it showed.
-        let before = if asset.skips_rewrite() { vec![] } else { kept::unseen(doc, lock, stand, i) };
+        // Words that go as they are need nothing of it.
+        let as_written = || asset.skips_rewrite() || toolbox::installed_tool(self.host.api(), asset.holds().unwrap_or_default()).is_some_and(|tool| {
+            asset.typed().get(format::PROMPT).and_then(Value::as_str).is_some_and(|words| ::api::guides::written_in_form(&tool.package, words))
+        });
+        let before = Some(kept::unseen(doc, lock, stand, i)).filter(|before| !before.is_empty() && !as_written()).unwrap_or_default();
         if !owed.is_empty() || !before.is_empty() {
             member.leave();
             let priority = next.take.as_ref().map(folder::Take::priority).unwrap_or_default();
