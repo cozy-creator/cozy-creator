@@ -1283,7 +1283,7 @@ impl Doc {
                         if j != i && !upstream[i].contains(&j) {
                             upstream[i].push(j);
                             reads[i].push(Reading { asset: j, number: None, said });
-                        } else if !after && let Some(read) = reads[i].iter_mut().find(|read| read.asset == j && read.number.is_none()) {
+                        } else if !after && let Some(read) = reads[i].iter_mut().find(|read| read.asset == j && read.number.is_none() && graph::mention(&read.said).is_some_and(|read| read.comes_after())) {
                             // Named for itself as well, it's needed.
                             read.said = said;
                         }
