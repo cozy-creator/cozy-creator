@@ -7831,8 +7831,8 @@ mod tests {
             ..Default::default()
         };
         let sent = bind(&Call { fields: &twice, enhanced: Some(&kept), ..single_call }).unwrap().payload;
-        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1, "{sent}");
-        assert!(sent["prompt"]["text"].as_str().unwrap().contains("dances in the guide video."), "{sent}");
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1, "{sent:?}");
+        assert!(sent["prompt"]["text"].as_str().unwrap().contains("dances in the guide video."), "{sent:?}");
 
         // 2. Multi-sheet character on `character_swap`: omitting ALL sheets (`[]`) is refused
         //    cleanly with `reference_required` before starting a run!
