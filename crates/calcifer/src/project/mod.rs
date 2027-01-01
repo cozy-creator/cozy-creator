@@ -9239,7 +9239,7 @@ impl Walk {
                     turn.again = asked.is_some_and(|asked| asked.again);
                     turn.at = asked.and_then(|asked| asked.at.clone());
                     turn.pasted = pasted.to_vec();
-                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID);
+                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID, scene_plan::any(&doc.assets));
                     let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
                     let told = [looks, came].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
                     if !told.is_empty() {

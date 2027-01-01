@@ -23,6 +23,7 @@ platform = { workspace = true, features = ["fetch", "allocator", "sqlite"] }
 api = { workspace = true, features = ["hub", "tools", "update"] }
 executor-api.workspace = true
 needs.workspace = true
+scene-plan = { path = "../scene-plan" }
 strassen-media.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 getrandom.workspace = true

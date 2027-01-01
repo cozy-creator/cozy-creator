@@ -488,6 +488,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustls",
+ "scene-plan",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -3683,6 +3684,15 @@ dependencies = [
  "serde_json",
  "strassen-media",
  "tempfile",
+]
+
+[[package]]
+name = "scene-plan"
+version = "0.30.0-dev"
+dependencies = [
+ "scene",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

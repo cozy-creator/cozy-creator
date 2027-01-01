@@ -427,7 +427,7 @@ impl Walk {
         let gone_files = BTreeSet::new();
         let call = binder::Call { name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone_files, pickup: None, inline: &[], enhanced: None };
         let mut input = binder::bind(&call)?.payload;
-        functions::offered(&mut input, &maker.accepts, true, doc.assets[i].id == super::assistant::ID);
+        functions::offered(&mut input, &maker.accepts, true, doc.assets[i].id == super::assistant::ID, super::scene_plan::any(&doc.assets));
         Ok(Model { package, made, prompt, input, own: false })
     }
 

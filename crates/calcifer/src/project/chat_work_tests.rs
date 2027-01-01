@@ -13,7 +13,7 @@ const IMAGE: &str = "qwen-image-2/image";
 
 /// All of Cozy's functions by name.
 fn all() -> Vec<&'static str> {
-    vec!["list_boxes", "grep_search", "read_box", "look_at", "list_tools", "explain_tool", "read_guide", "edit", "write_box", "plan_timeline", "delete_box", "undo", "render", "find", "list_renders", "cancel_render"]
+    vec!["list_boxes", "grep_search", "read_box", "look_at", "list_tools", "explain_tool", "read_guide", "edit", "write_box", "plan_timeline", "delete_box", "undo", "render", "find", "list_renders", "cancel_render", "begin_scene"]
 }
 
 /// A project open over its own routes, whose runs wait for a rental, with a chat, and two shots.
@@ -90,7 +90,8 @@ impl Chat {
         self.n += 1;
         let mut version = turn(self.n, u32::from(self.n), after, question);
         let asked = version.turn.as_mut().unwrap();
-        asked.functions = all().into_iter().map(str::to_owned).collect();
+        // As in a project that has a Scene.
+        asked.functions = all().into_iter().chain(super::scene_plan::rows().into_iter().map(|row| row.0)).map(str::to_owned).collect();
         if !pasted.is_empty() {
             let from = parts(&question[..question.find(pasted).unwrap()]).len() as u32;
             asked.pasted = vec![(from, from + parts(pasted).len() as u32)];
@@ -1715,7 +1716,7 @@ fn a_box_lists_only_its_apps_functions() {
     let accepts = |fields: &[&str]| fields.iter().map(|field| (*field).to_owned()).collect::<BTreeSet<_>>();
     let offered = |payload: Value, takes: &[&str], asked: bool| {
         let mut payload = payload.as_object().unwrap().clone();
-        let names = functions::offered(&mut payload, &accepts(takes), asked, false);
+        let names = functions::offered(&mut payload, &accepts(takes), asked, false, false);
         (names, Value::Object(payload))
     };
     let both = ["system", "tools"];
@@ -1748,7 +1749,7 @@ fn a_client_calls_them_too() {
     deep(async {
         let mut chat = Chat::new().await;
         let listed: Vec<Value> = chat.http.get(format!("{}/functions", chat.at)).send().await.unwrap().json().await.unwrap();
-        assert_eq!(listed.iter().map(|function| function["name"].as_str().unwrap()).collect::<Vec<_>>(), all());
+        assert!(listed.iter().map(|function| function["name"].as_str().unwrap()).collect::<Vec<_>>().starts_with(&all()));
         assert_eq!(listed.iter().filter(|function| function["asks"] == true).map(|function| &function["name"]).collect::<Vec<_>>(), ["render"]);
 
         let read = [("read_box", json!({"name": "shot_2"})), ("read_box", json!({"name": "shot_9"})), ("write_box", json!({"name": "shot_2", "take": 3}))];
@@ -3301,6 +3302,32 @@ fn a_question_that_waits_for_a_render_keeps_no_gpu_from_it() {
         chat.till(|chat| !chat.project.holds.lock().unwrap().contains_key("chat")).await;
         let walk = chat.project.folder.walk_now().unwrap().walk;
         assert!(walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.asset == "chat"), "it waits");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A Scene takes more calls than a chat may make without rendering anything, and is told to its end.
+#[test]
+fn a_chat_tells_a_scene_in_as_many_calls_as_it_takes() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let put = |n: usize| ("put_thing", json!({"name": format!("crate {n}"), "kind": "small_box", "place": "Quay", "where": "in the middle"}));
+        let begins = [("begin_scene", json!({"name": "Harbour", "seconds": 120, "story": [{"what": "Crates arrive", "seconds": 15}]})), ("new_place", json!({"name": "Quay", "kind": "outdoors", "light": "fog"}))];
+        let calls: Vec<_> = begins.into_iter().chain((1..=55).map(put)).collect();
+        let did = chat.does("Plan it as a Scene.", &calls).await;
+        assert!(did.iter().all(|did| !did.failed), "{did:?}");
+        let things = chat.project.folder.written().unwrap().get("Harbour").and_then(|held| held.get("scene")?["things"].as_object().map(serde_json::Map::len));
+        assert_eq!((did.len(), things), (57, Some(55)));
+        // The same step once more, as in the next shot, isn't the same done again.
+        let again = ("put_thing", json!({"name": "crate 1", "kind": "small_box", "place": "Quay", "where": "on the left side"}));
+        let did = chat.does("And then?", &[again.clone(), again, ("who_is_where", json!({})), ("who_is_where", json!({}))]).await;
+        assert_eq!(did.iter().map(|did| did.again).collect::<Vec<_>>(), [false, false, false, true], "{did:?}");
+        // One that goes round in it is stopped all the same.
+        let round = |n: usize| ("put_thing", json!({"name": "crate 1", "kind": "small_box", "place": "Quay", "where": if n % 2 == 0 { "on the left side" } else { "on the right side" }}));
+        let answer = chat.answers("Move it about.", &(0..255).map(round).collect::<Vec<_>>());
+        chat.till(|chat| !chat.turn(&answer).ended.is_empty()).await;
+        let turn = chat.turn(&answer);
+        assert_eq!((turn.ended.as_str(), turn.did.values().filter(|did| !did.made.is_empty()).count()), ("It changed the Scene 250 times, so it stopped.", 250));
         chat.api.down().await.unwrap();
     });
 }

@@ -1,6 +1,6 @@
 use std::ops::Deref;
 
-use crate::{Rests, Scene};
+use crate::{Look, Rests, Scene};
 
 /// The longest shot, in seconds: as long as a Scene is planned.
 const LONGEST: f64 = 120.;
@@ -51,6 +51,14 @@ impl Scene {
                 if let Some(to) = step.to {
                     numbers(&who, &[to.at[0], to.at[1], to.z, to.turn])?;
                     room(&who, step.t, to.room)?;
+                    let (at, all, what) = match to.look {
+                        Some(Look::Person(at)) => (at, self.people.len(), "person"),
+                        Some(Look::Thing(at)) => (at, self.things.len(), "thing"),
+                        None => continue,
+                    };
+                    if at >= all {
+                        return Err(format!("{who} looks at {what} {at} at second {}, but there are only {all}, counted from 0.", step.t));
+                    }
                 }
             }
         }

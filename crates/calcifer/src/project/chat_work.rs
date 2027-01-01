@@ -47,6 +47,8 @@ use crate::{
 
 /// The most calls in a row, with no take of its own landing, before a person says to go on.
 const MOST: usize = 50;
+/// The most calls in a row that change a Scene before a person says to go on: a film of two minutes takes 25 to 80.
+const MOST_TOLD: usize = 250;
 /// What a model reads after its person's no, as coding agents are told it.
 pub(super) const STOP: &str = "Stop here and call nothing more: tell them in a sentence what's there now and what you'd have done, and wait for what they say.";
 /// An answer whose calls are being done.
@@ -237,10 +239,16 @@ struct Now {
     turn: Turn,
     /// Each call done since a person last spoke: its name, what it was given and what it said.
     done: Vec<(String, Value, String)>,
-    /// How many of them since it was last told of a take of its own.
+    /// How many of them since it was last told of a take of its own, and how many more that changed a Scene.
     since: usize,
+    told: usize,
     /// Neither this answer nor the one before did anything new.
     stuck: bool,
+}
+
+/// Whether `call` changed a Scene. What it did stands there, and the same once more is another step: in the next shot somebody takes the cup again.
+fn tells(call: &Called, did: &Did) -> bool {
+    !did.failed && !did.made.is_empty() && functions::tells_scene(&call.name)
 }
 
 fn given(call: &Called) -> Value {
@@ -262,11 +270,13 @@ fn now(project: &Project, answer: &str) -> Result<Option<Now>, Error> {
     line.truncate(spoke);
     let done = line.iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call.name.clone(), given(call), turn.did.get(&call.id)?.output.clone())))).collect();
     let told = line.iter().position(|(_, turn)| !turn.landed.is_empty()).map_or(line.len(), |at| at + 1);
-    let since = line[..told].iter().flat_map(|(_, turn)| turn.own().filter(|call| turn.did.contains_key(&call.id))).count();
+    let since = line[..told].iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))));
+    let (changed, since): (Vec<_>, Vec<_>) = since.partition(|(call, did)| tells(call, did));
     Ok(Some(Now {
         number: version.number,
         done,
-        since,
+        since: since.len(),
+        told: changed.len(),
         stuck: line.len() > 1 && line[..2].iter().all(|(_, turn)| turn.idle()),
         turn: turn.clone(),
         work,
@@ -360,6 +370,9 @@ pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -
     if now.since >= MOST && !now.work.rests {
         return ended(project, answer, &format!("you had done {MOST} things in a row"), &format!("It did {MOST} things in a row, so it stopped."));
     }
+    if now.told >= MOST_TOLD {
+        return ended(project, answer, &format!("you had changed the Scene {MOST_TOLD} times"), &format!("It changed the Scene {MOST_TOLD} times, so it stopped."));
+    }
     match undone {
         Some(call) => call_done(api, project, answer, &now, call).await,
         None => asked_on(api, project, answer, &now, &was).await,
@@ -373,7 +386,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
     let (known, refused) = learned(project, name, answer)?;
     let at = At { api, project, by: By::Chat(name, &known) };
     let did = |did: Did| {
-        let again = now.done.iter().any(|(name, was, output)| *name == call.name && *output == did.output && *was == given(call));
+        let again = !tells(call, &did) && now.done.iter().any(|(name, was, output)| *name == call.name && *output == did.output && *was == given(call));
         Did { again, ..did }
     };
     let failed = |error: &Error| {
@@ -860,7 +873,7 @@ pub(super) async fn again(api: &Arc<Api>, project: &Arc<Project>, name: &str, an
     let version = lock.asset(name).and_then(|held| held.by_id(answer)).ok_or_else(|| chat::deleted(name))?;
     let turn = version.turn.clone().filter(|turn| turn.own().next().is_some() || !turn.ended.is_empty()).ok_or_else(gone)?;
     let target = Target { any: on.is_empty(), on, hub: String::new() };
-    let now = Now { work: Work { name: name.to_owned(), target, rests: false }, number: version.number, turn, done: vec![], since: 0, stuck: false };
+    let now = Now { work: Work { name: name.to_owned(), target, rests: false }, number: version.number, turn, done: vec![], since: 0, told: 0, stuck: false };
     drop(lock);
     self::on(api, project, answer, &now, Some(since)).await
 }

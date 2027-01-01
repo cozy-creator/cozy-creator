@@ -57,7 +57,7 @@ impl Mesh {
         }
         for (i, (person, body)) in scene.people.iter().zip(&now.people).enumerate() {
             if let Some(body) = body {
-                mesh.person(i, body, person.scale(), now.grips[i], person.colour);
+                mesh.person(i, body, person.scale(), now.grips[i], [person.colour, person.head]);
             }
         }
         mesh
@@ -120,7 +120,7 @@ impl Mesh {
     }
 
     /// `k`: how large the figure is, beside one of 1.72 m.
-    fn person(&mut self, i: usize, body: &Body, k: f64, grip: Option<V>, colour: Rgb) {
+    fn person(&mut self, i: usize, body: &Body, k: f64, grip: Option<V>, [colour, face]: [Rgb; 2]) {
         let Stance { at, z, turn, pose, .. } = body.stance;
         let (ahead, left) = ways(turn);
         let sits = pose == Pose::Sits;
@@ -136,8 +136,8 @@ impl Mesh {
                 limb((p(m * 0.1, 0.05, up), 0.085), (p(m * 0.11, 0.82, up - 0.05), 0.05));
                 limb((p(m * 0.22, -0.4, up), 0.055), (p(m * 0.24, 0.12, up - 0.04), 0.04));
             }
-            self.limb((p(0., -0.72, up + 0.02), 0.1), (p(0., -0.78, up + 0.02), 0.105), 12, head, colour);
-            self.limb((p(0., -0.75, up + 0.1), 0.03), (p(0., -0.75, up + 0.16), 0.024), 6, head, colour);
+            self.limb((p(0., -0.72, up + 0.02), 0.1), (p(0., -0.78, up + 0.02), 0.105), 12, head, face);
+            self.limb((p(0., -0.75, up + 0.1), 0.03), (p(0., -0.75, up + 0.16), 0.024), 6, head, face);
             for m in [-1., 1.] {
                 self.limb((p(m * 0.042, -0.8, up + 0.112), 0.014), (p(m * 0.042, -0.805, up + 0.112), 0.014), 6, head, EYE);
             }
@@ -176,8 +176,8 @@ impl Mesh {
             limb((shoulder, 0.055 * k), (elbow, 0.045 * k));
             limb((elbow, 0.043 * k), (hand, 0.04 * k));
         }
-        self.limb((p(0., 0.02, neck + 0.2 * k), 0.1 * k), (p(0., 0.02, neck + 0.27 * k), 0.105 * k), 12, head, colour);
-        self.limb((p(0., 0.1, neck + 0.23 * k), 0.03), (p(0., 0.17, neck + 0.2 * k), 0.024), 6, head, colour);
+        self.limb((p(0., 0.02, neck + 0.2 * k), 0.1 * k), (p(0., 0.02, neck + 0.27 * k), 0.105 * k), 12, head, face);
+        self.limb((p(0., 0.1, neck + 0.23 * k), 0.03), (p(0., 0.17, neck + 0.2 * k), 0.024), 6, head, face);
         for m in [-1., 1.] {
             let eye = |fwd| (p(m * 0.042, fwd, neck + 0.262 * k), 0.014 * k);
             self.limb(eye(0.112), eye(0.117), 6, head, EYE);

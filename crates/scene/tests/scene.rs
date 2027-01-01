@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-use scene::{Camera, Checked, Person, Pose, Rests, Room, Scene, Seen, Shape, Shot, Side, Stance, Step, Thing, What};
+use scene::{Camera, Checked, Look, Person, Pose, Rests, Room, Scene, Seen, Shape, Shot, Side, Stance, Step, Thing, What};
 use serde_json::Value;
 use strassen_media::image::try_decode_png;
 use strassen_media::{Mp4Reader, RgbImage, encode_png_rgb};
@@ -29,6 +29,7 @@ fn proofs() -> Vec<Proof> {
         name: text(&p["name"]),
         height: n(&p["height"]),
         colour: colour(&p["colour"]),
+        head: colour(&p["colour"]),
         steps: (list(&p["steps"]).iter())
             .map(|s| Step {
                 t: n(&s["t"]),
@@ -44,6 +45,7 @@ fn proofs() -> Vec<Proof> {
                         Some("lies") => Pose::Lies,
                         _ => Pose::Stands,
                     },
+                    look: None,
                 }),
             })
             .collect(),
@@ -139,11 +141,11 @@ fn it_draws_what_the_javascript_pattern_draws() {
 }
 
 fn stands(at: [f64; 2], turn: f64) -> Stance {
-    Stance { room: 0, at, z: 0., turn, pose: Pose::Stands }
+    Stance { room: 0, at, z: 0., turn, pose: Pose::Stands, look: None }
 }
 
 fn person(steps: Vec<Step>) -> Person {
-    Person { name: "Ada".into(), height: 1.72, colour: [201, 112, 74], steps }
+    Person { name: "Ada".into(), height: 1.72, colour: [201, 112, 74], head: [214, 148, 119], steps }
 }
 
 fn placed(at: [f64; 2], turn: f64) -> Person {
@@ -252,12 +254,13 @@ fn it_says_which_heads_and_things_are_seen_and_what_hides_them() {
 #[test]
 fn a_scene_that_is_not_whole_is_refused_with_a_sentence() {
     type Spoil = fn(&mut Scene);
-    let spoiled: [(&str, Spoil); 18] = [
+    let spoiled: [(&str, Spoil); 19] = [
         ("The Scene has no room.", |s| s.rooms.clear()),
         ("Room 1 is 3 by 0 m and 5 m high.", |s| s.rooms[1].depth = 0.),
         ("Irena is in room 2 at second 69, but there are only 2, counted from 0.", |s| s.people[0].steps.iter_mut().filter_map(|step| step.to.as_mut()).filter(|to| to.room == 1).for_each(|to| to.room = 2)),
         ("Room 0 is 0.0001 by 4.5 m and 2.7 m high.", |s| s.rooms[0].width = 1e-4),
         ("table has the number -20000, and 10000 is the most.", |s| s.things[0].steps[0].1 = Rests::At { room: 0, at: [-2e4, 0.], z: 0., turn: 0. }),
+        ("Irena looks at thing 9 at second 0, but there are only 7, counted from 0.", |s| s.people[0].steps[0].to.as_mut().unwrap().look = Some(Look::Thing(9))),
         ("Irena is 0 m tall.", |s| s.people[0].height = 0.),
         ("Irena has a number that isn't one.", |s| s.people[0].steps[1].takes = f64::NAN),
         ("Irena has a number that isn't one.", |s| s.people[0].steps[1].by = vec![[f64::INFINITY, 0.]]),
@@ -325,6 +328,39 @@ fn who_turns_back_halfway_goes_back_from_there() {
     // A fifth of the time is 0.104 of the 4 m.
     close(x(6.), -0.416, 0.08);
     close(x(10.), -4., 0.08);
+}
+
+/// One looks at another who walks past, and turns along with them. What they hold goes along: a ladder at the side, a box over the table.
+#[test]
+fn a_gaze_follows_and_nothing_held_sinks() {
+    let looks = |t, takes, turn, look| Step { t, takes, by: vec![], to: Some(Stance { look, ..stands([0., 0.], turn) }) };
+    let walker = person(vec![Step { t: 0., takes: 0., by: vec![], to: Some(stands([3., -3.], 0.)) }, Step { t: 2., takes: 4., by: vec![], to: Some(stands([3., 3.], 0.)) }]);
+    let held = |by, size| Thing { steps: vec![(0., Rests::HeldBy(by))], ..block([0.; 2], 0., size, [90; 3]) };
+    let watcher = person(vec![looks(0., 0., 180., None), looks(1., 1., 0., Some(Look::Person(1)))]);
+    let scene = whole(1, vec![watcher, walker], vec![block([-0.12, -0.36], 0., [0.8, 0.5, 1.1], [90; 3]), held(0, [0.1, 0.1, 0.2]), held(1, [0.5, 0.4, 2.])]);
+    let turn = |t| scene.places(0, t).people[0].unwrap().turn.rem_euclid(360.);
+    // To the walker at the front on the right, halfway there the short way from behind; then past, and behind on the right.
+    close(turn(0.5), 180., 1e-9);
+    close(turn(1.5), 112.5, 1e-6);
+    close(turn(2.), 45., 1e-6);
+    close(turn(4.), 90., 1e-6);
+    close(turn(7.), 135., 1e-6);
+    let things = |t| scene.places(0, t).things;
+    // Looking away, the box is over the floor in the hand; once over the table it lies just above its top.
+    close(things(0.5)[1].unwrap().0[2], 1.02 - 0.1, 1e-9);
+    let ladder = things(0.)[2].unwrap().0;
+    close(ladder[0], 3. - 0.4, 1e-9);
+    close(ladder[1], -3. - 0.16, 1e-9);
+    close(ladder[2], 1.02 - 0.95, 1e-9);
+    assert_eq!(scene.places(0, 0.).things[0], Some(([-0.12, -0.36, 0.], 0.)));
+}
+
+/// What's lifted from a high table stays above it.
+#[test]
+fn what_is_lifted_stays_above_its_table() {
+    let box_held = Thing { steps: vec![(0., Rests::HeldBy(0))], ..block([0.; 2], 0., [0.3, 0.2, 0.3], [90; 3]) };
+    let scene = whole(1, vec![placed([0., 0.], 0.)], vec![block([-0.1, -0.5], 0., [0.8, 0.5, 1.1], [90; 3]), box_held]);
+    close(scene.places(0, 0.).things[1].unwrap().0[2], 1.14, 1e-9);
 }
 
 #[test]

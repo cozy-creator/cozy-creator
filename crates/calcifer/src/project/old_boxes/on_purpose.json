@@ -218,7 +218,7 @@
   }
  },
  "chat": {
-  "why": "A chat looks, reads and edits as a coding agent does, has fewer words to read, and plans a film (cl-1925, cl-1943, cl-1913), and finds something in a film (cr-580).",
+  "why": "A chat looks, reads and edits as a coding agent does, has fewer words to read, and plans a film (cl-1925, cl-1943, cl-1913), finds something in a film (cr-580), and plans a Scene (cl-1957).",
   "fields": {
    "/write/0/spec/payload/prompt/text": "What is on <Quay>?",
    "/write/0/spec/payload/tools/functions/0/description": "Lists the names and kinds of the project's boxes, those used last first.",
@@ -413,7 +413,7 @@
    "/write/0/spec/payload/tools/functions/5/parameters/properties/text": null,
    "/write/0/spec/payload/tools/functions/5/parameters/properties/tool/description": "Its id",
    "/write/0/spec/payload/tools/functions/5/parameters/required/0": "tool",
-   "/write/0/spec/payload/tools/functions/6/description": "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
+   "/write/0/spec/payload/tools/functions/6/description": "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot; not for a 3D scene, which begin_scene explains. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
    "/write/0/spec/payload/tools/functions/6/name": "read_guide",
    "/write/0/spec/payload/tools/functions/6/parameters/properties/name/description": "film, or a model's id",
    "/write/0/spec/payload/tools/functions/7/description": "Replaces exact text in a box's words. Read the box before. Include enough context for one exact match.",
@@ -585,6 +585,56 @@
        }
       }
      }
+    }
+   },
+   "/write/0/spec/payload/tools/functions/16": {
+    "name": "begin_scene",
+    "description": "Begins a 3D scene: a film planned as a crude 3D play, with who stands where in each shot, before any picture is made. Call it first when somebody asks for a 3D scene, or to see who stands where. Answers how it's told.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": "string",
+       "description": "A name for it, as a box"
+      },
+      "seconds": {
+       "type": "integer",
+       "minimum": 5,
+       "maximum": 600,
+       "description": "How long the film is to be, as it was asked for"
+      },
+      "story": {
+       "type": "array",
+       "minItems": 1,
+       "description": "The whole film first, as a list of shots in their order. Together they last as long as the film, and nothing happens twice",
+       "items": {
+        "type": "object",
+        "properties": {
+         "what": {
+          "type": "string",
+          "description": "Where, who and what happens"
+         },
+         "seconds": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 15,
+          "description": "How long"
+         }
+        },
+        "required": [
+         "what",
+         "seconds"
+        ],
+        "additionalProperties": false
+       }
+      }
+     },
+     "required": [
+      "name",
+      "seconds",
+      "story"
+     ],
+     "additionalProperties": false
     }
    }
   }
