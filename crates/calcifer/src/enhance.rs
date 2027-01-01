@@ -27,7 +27,7 @@ use ::api::{
     error::{Error, Kind},
     interface::{Callable, Field, Interface, Type},
     invocation_plan::{
-        AssetRole, AvailableAsset, PromptBody, PromptBundle, RefLimits, SelectedRef,
+        AssetRole, AvailableAsset, PromptBody, PromptBundle, PromptForm, RefLimits, SelectedRef,
         resolve_plan_references,
     },
     machine::Priority,
@@ -46,7 +46,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     api::Api,
-    project::{binder, format::EnhancedPrompt},
+    project::{binder, format::EnhancedPrompt, kept},
     vlm,
 };
 
@@ -2350,6 +2350,13 @@ fn build_prompt_bundle(
         .collect();
     let inferable_params = collect_inferable_params(callable, fields, explicit_fields);
     let form = binder::prompt_form_for_package(package);
+    if form == PromptForm::H3Sections {
+        for asset in &mut available_assets {
+            if let Some(more) = asset.metadata.get(kept::IN_SECTIONS).and_then(Value::as_str) {
+                asset.description = Some(format!("{} {more}", asset.description.as_deref().unwrap_or_default()).trim().to_owned());
+            }
+        }
+    }
     let target_model = format!(
         "{}/{}",
         package.trim().strip_prefix("_/").unwrap_or(package.trim()),

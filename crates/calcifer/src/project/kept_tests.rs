@@ -86,6 +86,23 @@ async fn renders(film: &Film, name: &str) {
     super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
 }
 
+/// What the writer of `name`'s full text for `package` is told of the first picture.
+fn told(film: &Film, name: &str, package: &str, function: &str) -> String {
+    let (of, folder) = (::api::builtins::find(package).unwrap(), &film.project.folder);
+    let face = of.interface();
+    let callable = face.callables.iter().find(|callable| callable.name == function).unwrap();
+    let (doc, lock) = (super::format::Doc::load(folder).unwrap(), folder.lock().unwrap());
+    let (stand, own, gone) = (doc.stand(&lock), doc.find(name).unwrap(), Default::default());
+    let (fields, tool) = (doc.inputs_of(own), format!("{package}/{function}"));
+    let reserved = callable.tool.as_ref().map(|tool| tool.reserved.clone()).unwrap_or_default();
+    let call = super::binder::Call {
+        name, tool: &tool, package: of.package, title: of.spec.title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: Some(own), lock: &lock, stand: &stand, gone: &gone,
+        pickup: None, inline: &[], enhanced: None,
+    };
+    let (bundle, _) = crate::enhance::compile_project_bundle(&call, &[]).unwrap().unwrap();
+    bundle.available_assets[0].description.clone().unwrap_or_default()
+}
+
 /// The assistant finds a robot in Quay and keeps it: Pier is made with that picture. Quay is made anew, and before Pier is, the robot is
 /// looked for in the new film, as it was in the old one.
 #[test]
@@ -117,8 +134,14 @@ fn a_kept_picture_is_found_again_in_the_next_take() {
         let shown = |sent: &Value| sent["prompt"]["references"].as_array().unwrap().iter().map(|one| (one["type"].clone(), one["file"].clone())).collect::<Vec<_>>();
         let sent = film.sent(3).await;
         assert_eq!(shown(&sent), [(json!("image"), json!(robot))]);
-        // H3 finds a picture by the name that its words have for it.
+        // The words have the picture's own name.
         assert_eq!((&sent["prompt"]["text"], &sent["prompt"]["references"][0]["key"]), (&json!("<Quay.robot> walks along a pier."), &json!("Quay.robot")));
+        // A whole frame has more in it than what's meant.
+        assert_eq!(sent["prompt"]["references"][0]["description"], json!("It shows this, and is here for this alone: the robot, seen best."));
+        // Whoever writes the full text is told how to write of it, in the form of its model.
+        let (h3, klein) = (told(&film, "Pier", "minimax-h3", "generate"), told(&film, "Pier", "flux.3-klein", "generate"));
+        assert_eq!(klein, "It shows this, and is here for this alone: the robot, seen best.");
+        assert_eq!(h3, format!("{klein} In subject_definitions write \"<Subject N> is the robot, seen best, shown in <Quay.robot>\", one such line for each thing or person meant, and from there on only <Subject N>, never <Quay.robot>. Nobody else in the frame is meant."));
         film.makes(3).await;
         film.is_over().await;
 

@@ -310,8 +310,8 @@ pub(super) fn collect_context_from_prompts(
                 match found_idx {
                     Some(j) => {
                         let asset = &doc.assets[j];
-                        let description = (!asset.description.trim().is_empty())
-                            .then(|| asset.description.clone());
+                        let description = parsed.part.and_then(|part| super::kept::meant(doc, lock, stand, j, parsed.version, part))
+                            .or_else(|| (!asset.description.trim().is_empty()).then(|| asset.description.clone()));
                         let key = if is_self {
                             parsed.spelled(parsed.name)
                         } else {

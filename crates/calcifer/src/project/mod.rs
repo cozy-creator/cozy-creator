@@ -26,7 +26,7 @@ mod deleted;
 mod crdt;
 mod crop;
 mod cutouts;
-mod kept;
+pub(crate) mod kept;
 #[cfg(test)]
 mod kept_tests;
 mod director_chat;
