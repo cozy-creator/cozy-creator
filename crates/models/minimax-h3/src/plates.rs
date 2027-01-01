@@ -1,4 +1,4 @@
-//! Video-Edit Plate LoRAs (all 5 modes), Orbit `orb360`, and MiniMax-H3 `h3.lora.json`
+//! Video-Edit Plate LoRAs (all 6 modes), Orbit `orb360`, and MiniMax-H3 `h3.lora.json`
 //! key-remapping over shared [`strassen_model::adapters`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +25,8 @@ pub const H3_PLATE_HEAD_SWAP_REF: &str = "alissonerdx/minimax-h3-head-swap@0.1.0
 pub const H3_PLATE_STYLE_TRANSFER_REF: &str = "alissonerdx/minimax-h3-style-transfer@0.1.0";
 pub const H3_PLATE_VFX_EDIT_REF: &str = "alissonerdx/minimax-h3-vfx-edit@0.1.0";
 pub const H3_PLATE_MOTION_TRANSFER_REF: &str = "alissonerdx/minimax-h3-motion-transfer@0.2.0";
+/// The same maker's first version: it takes only ways, moments and the camera from the clip, and the place from the words (cl-1954).
+pub const H3_PLATE_PREVIS_REF: &str = "alissonerdx/minimax-h3-motion-transfer@0.1.0";
 
 pub const H3_ORB360_DEFAULT_REF: &str = "matlowai/orb360@0.1.1";
 pub const H3_ORB360_TRIGGER: &str = "ORB360_CW";
@@ -41,15 +43,17 @@ pub enum PlateMode {
     StyleTransfer,
     VfxEdit,
     MotionTransfer,
+    Previs,
 }
 
 impl PlateMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::CharacterSwap,
         Self::HeadSwap,
         Self::StyleTransfer,
         Self::VfxEdit,
         Self::MotionTransfer,
+        Self::Previs,
     ];
 
     pub fn parse(raw: &str) -> Result<Self> {
@@ -59,8 +63,9 @@ impl PlateMode {
             "style_transfer" => Ok(Self::StyleTransfer),
             "vfx_edit" => Ok(Self::VfxEdit),
             "motion_transfer" => Ok(Self::MotionTransfer),
+            "previs" => Ok(Self::Previs),
             other => Err(MinimaxH3Error::Config(format!(
-                "unknown MiniMax-H3 plate mode {other:?}; expected character_swap|head_swap|style_transfer|vfx_edit|motion_transfer"
+                "unknown MiniMax-H3 plate mode {other:?}; expected character_swap|head_swap|style_transfer|vfx_edit|motion_transfer|previs"
             ))),
         }
     }
@@ -73,6 +78,7 @@ impl PlateMode {
             Self::StyleTransfer => "style_transfer",
             Self::VfxEdit => "vfx_edit",
             Self::MotionTransfer => "motion_transfer",
+            Self::Previs => "previs",
         }
     }
 
@@ -84,6 +90,7 @@ impl PlateMode {
             Self::StyleTransfer => H3_PLATE_STYLE_TRANSFER_REF,
             Self::VfxEdit => H3_PLATE_VFX_EDIT_REF,
             Self::MotionTransfer => H3_PLATE_MOTION_TRANSFER_REF,
+            Self::Previs => H3_PLATE_PREVIS_REF,
         }
     }
 
@@ -95,7 +102,7 @@ impl PlateMode {
             Self::HeadSwap => "head_swap:",
             Self::StyleTransfer => "style_transfer:",
             Self::VfxEdit => "vfx_edit:",
-            Self::MotionTransfer => "motion_transfer:",
+            Self::MotionTransfer | Self::Previs => "motion_transfer:",
         }
     }
 
@@ -123,8 +130,9 @@ impl PlateMode {
             }
             Self::VfxEdit => "General prompt-directed VFX editing with an aligned source video",
             Self::MotionTransfer => {
-                "The character in the reference performs the guide video's motion"
+                "The character in the reference takes a person's place in the guide video and performs their motion"
             }
+            Self::Previs => "A rough 3D clip becomes a real film",
         }
     }
 

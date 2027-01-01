@@ -126,6 +126,7 @@ const OURS: &[(&str, Option<&str>, ModelKind)] = &[
     ("alibaba-pai/qwen-image-2.1-fun-acc@0.1.1", Some("qwen-image-2"), ModelKind::Lora),
     ("alissonerdx/minimax-h3-character-swap@0.1.0", Some("minimax-h3"), ModelKind::Lora),
     ("alissonerdx/minimax-h3-head-swap@0.1.0", Some("minimax-h3"), ModelKind::Lora),
+    ("alissonerdx/minimax-h3-motion-transfer@0.1.0", Some("minimax-h3"), ModelKind::Lora),
     ("alissonerdx/minimax-h3-motion-transfer@0.2.0", Some("minimax-h3"), ModelKind::Lora),
     ("alissonerdx/minimax-h3-style-transfer@0.1.0", Some("minimax-h3"), ModelKind::Lora),
     ("alissonerdx/minimax-h3-vfx-edit@0.1.0", Some("minimax-h3"), ModelKind::Lora),

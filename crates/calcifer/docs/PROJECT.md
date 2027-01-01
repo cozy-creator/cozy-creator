@@ -59,7 +59,7 @@ A project's `defaults` section (nothing writes it now; a project that had one ke
 | Tool | Inputs |
 |---|---|
 | A shot, `minimax-h3/generate` | `prompt`, `duration_s` (from 5; more than 15 in several goes, up to 907; alias `duration`), `aspect_ratio`, `first_frame`, `last_frame`, `turbo` (on unless it says `false`), `quality` (`fast`, `standard`, `full`), `generate_audio`, `hear_source_audio`, `steps`, `carried_frames` |
-| An edit of a video, `minimax-h3/edit` | `plate` (the video), `edit` (`vfx_edit`, `character_swap`, `head_swap`, `style_transfer`, `motion_transfer`), `prompt`, `duration_s`, `composite`, `turbo`, `quality`, `generate_audio`, `hear_source_audio` |
+| An edit of a video, `minimax-h3/edit` | `plate` (the video), `edit` (`vfx_edit`, `character_swap`, `head_swap`, `style_transfer`, `motion_transfer`, `previs`: a rough 3D clip becomes a real film), `prompt`, `duration_s`, `composite`, `turbo`, `quality`, `generate_audio`, `hear_source_audio` |
 | An upscale, `minimax-h3/upscale` | `video`, `to` (`1080p`, `1440p`, `2160p`), `prompt`, `denoise` |
 | A picture, `qwen-image-2/image` | `prompt`, `aspect_ratio`, `megapixels`, `turbo` |
 | An edit or a frame, `cozy/edit`, `cozy/frame` | See below |

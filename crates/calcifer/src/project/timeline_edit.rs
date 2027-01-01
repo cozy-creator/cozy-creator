@@ -1135,6 +1135,7 @@ fn parse_edit_mode(raw: &str) -> Option<ShotEditMode> {
         "character_swap" => Some(ShotEditMode::CharacterSwap),
         "head_swap" => Some(ShotEditMode::HeadSwap),
         "motion_transfer" => Some(ShotEditMode::MotionTransfer),
+        "previs" => Some(ShotEditMode::Previs),
         "style_transfer" => Some(ShotEditMode::StyleTransfer),
         _ => None,
     }
@@ -2074,7 +2075,7 @@ pub(super) fn apply_and_validate(
                                     "edit_source_shot_mismatch",
                                     format!("shots[{si}].edit_mode"),
                                     Some(json!(raw)),
-                                    Some("One of: vfx_edit | character_swap | head_swap | motion_transfer | style_transfer"),
+                                    Some("One of: vfx_edit | character_swap | head_swap | motion_transfer | previs | style_transfer"),
                                     format!("Unknown edit_mode `{raw}` on shot `{}`.", spec.id),
                                     None,
                                 ));
@@ -2430,7 +2431,7 @@ pub(super) fn apply_and_validate(
                                         "edit_source_shot_mismatch",
                                         format!("{op_path}.edit_mode"),
                                         Some(json!(raw)),
-                                        Some("One of: vfx_edit | character_swap | head_swap | motion_transfer | style_transfer"),
+                                        Some("One of: vfx_edit | character_swap | head_swap | motion_transfer | previs | style_transfer"),
                                         format!("Unknown edit_mode `{raw}` on shot `{id}`."),
                                         None,
                                     ));
@@ -2497,7 +2498,7 @@ pub(super) fn apply_and_validate(
                                     "edit_source_shot_mismatch",
                                     format!("{op_path}.edit_mode"),
                                     Some(json!(raw)),
-                                    Some("One of: vfx_edit | character_swap | head_swap | motion_transfer | style_transfer"),
+                                    Some("One of: vfx_edit | character_swap | head_swap | motion_transfer | previs | style_transfer"),
                                     format!("Unknown edit_mode `{raw}` on shot `{id}`."),
                                     None,
                                 ));
@@ -2923,7 +2924,7 @@ pub(super) fn apply_and_validate(
                     "edit_source_shot_mismatch",
                     format!("shots[{si}].edit_mode"),
                     None,
-                    Some("vfx_edit | character_swap | head_swap | motion_transfer | style_transfer"),
+                    Some("vfx_edit | character_swap | head_swap | motion_transfer | previs | style_transfer"),
                     format!(
                         "Edit shot `{}` sets `edit_source_id` `{es_id}` and must also set `edit_mode`.",
                         ws.shot.id

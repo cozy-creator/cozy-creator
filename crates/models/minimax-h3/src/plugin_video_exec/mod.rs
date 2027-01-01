@@ -2142,7 +2142,7 @@ fn assemble_h3_denoise_plan<'r>(
         && matches!(eff_req.guide_video, Some(MediaSource::Staged(_)))
         && splice.is_none()
         && deliver_start_frame == 0
-        && eff_req.plate != Some(PlateMode::MotionTransfer);
+        && !matches!(eff_req.plate, Some(PlateMode::MotionTransfer | PlateMode::Previs));
     let expected_z_src_shape = [
         1,
         v_channels,

@@ -337,6 +337,7 @@ const fn plate_mode_from_edit(edit: H3EditMode) -> PlateMode {
         H3EditMode::CharacterSwap => PlateMode::CharacterSwap,
         H3EditMode::HeadSwap => PlateMode::HeadSwap,
         H3EditMode::MotionTransfer => PlateMode::MotionTransfer,
+        H3EditMode::Previs => PlateMode::Previs,
         H3EditMode::StyleTransfer => PlateMode::StyleTransfer,
         H3EditMode::VfxEdit => PlateMode::VfxEdit,
     }
@@ -2671,16 +2672,19 @@ mod tests {
         assert!(req_q1_silent.effective_prompt.contains("[Shot 1] <Subject 1> (S1) dances and says <d>[English] Check this out!</d>\n"));
 
         // Motion transfer takes the same clip as a reference: H3 makes sound beside the picture, and the clip's rows count once.
-        let mut moves = edit_q1_silent;
-        moves.edit = H3EditMode::MotionTransfer;
-        let MinimaxH3PreparedRequest::Standard(moves) = prepare_edit_request(&moves, (None, None)).expect("prepare motion transfer") else {
-            panic!("expected Standard");
-        };
-        assert!(moves.samples_sound() && !moves.generate_audio && !req_q1_silent.samples_sound());
-        let mut without = moves.clone();
-        without.guide_video = None;
-        let rows = |r: &MinimaxH3Request| r.step_rows(InferenceProfile::Fast).unwrap();
-        assert_eq!(rows(&moves), rows(&without));
+        // A previs stays on the film's clock, frame by frame, as the first version of its LoRA was made for.
+        let mut edit = edit_q1_silent;
+        for (kind, reference) in [(H3EditMode::MotionTransfer, true), (H3EditMode::Previs, false)] {
+            edit.edit = kind;
+            let MinimaxH3PreparedRequest::Standard(moves) = prepare_edit_request(&edit, (None, None)).expect("prepare an edit") else {
+                panic!("expected Standard");
+            };
+            assert!(moves.samples_sound() == reference && !moves.generate_audio && !req_q1_silent.samples_sound(), "{kind:?}");
+            let mut without = moves.clone();
+            without.guide_video = None;
+            let rows = |r: &MinimaxH3Request| r.step_rows(InferenceProfile::Fast).unwrap();
+            assert_eq!(rows(&moves) == rows(&without), reference, "{kind:?}");
+        }
 
         // Q1 with active locked audio (audio-bearing plate OR explicit `<Audio 1>`): MUST NOT
         // overwrite `overall_soundscape` to `N/A`, because H3 treats `overall_soundscape: N/A`

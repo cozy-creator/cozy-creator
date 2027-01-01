@@ -558,9 +558,14 @@ pub enum H3EditMode {
     HeadSwap,
     #[cozy(
         label = "Motion transfer",
-        description = "The character in the reference performs the guide video's motion"
+        description = "The character in the reference takes a person's place in the guide video and performs their motion"
     )]
     MotionTransfer,
+    #[cozy(
+        label = "Previs",
+        description = "A rough 3D clip becomes a real film"
+    )]
+    Previs,
     #[cozy(
         label = "Style transfer",
         description = "Transfer a visual style from an image or text description onto a video"
@@ -849,6 +854,7 @@ const EDIT_SLOTS: &[SlotSpec] = &[
     h3_plate_slot("style_transfer", "alissonerdx/minimax-h3-style-transfer@0.1.0", "request.edit == \"style_transfer\""),
     h3_plate_slot("vfx_edit", "alissonerdx/minimax-h3-vfx-edit@0.1.0", "request.edit == \"vfx_edit\""),
     h3_plate_slot("motion_transfer", "alissonerdx/minimax-h3-motion-transfer@0.2.0", "request.edit == \"motion_transfer\""),
+    h3_plate_slot("previs", "alissonerdx/minimax-h3-motion-transfer@0.1.0", "request.edit == \"previs\""),
 ];
 
 const H3_BASE_COMPONENT_USE: &[(&str, &[&str])] = &[

@@ -371,7 +371,7 @@ pub fn schema(tools: &[Tool]) -> Value {
                     }
                 }
             },
-            "edit_mode": {"enum": ["character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit", null]},
+            "edit_mode": {"enum": ["character_swap", "head_swap", "motion_transfer", "previs", "style_transfer", "vfx_edit", null]},
             "hear_source_audio": {"type": ["boolean", "null"]},
             "generate_audio": {"type": ["boolean", "null"]},
             "seed": {"type": ["integer", "null"], "minimum": 0},
