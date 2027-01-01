@@ -154,6 +154,7 @@ export function asDraft(asset: Asset, draft: DraftSeed): Asset {
     unused: undefined,
     reads: undefined,
     basis: undefined,
+    full: undefined,
     chosen: undefined,
     enhancing: undefined,
   }

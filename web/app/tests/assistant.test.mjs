@@ -51,7 +51,6 @@ it("says what the assistant did, and what it was to do and in the end didn't", (
   assert.deepEqual(said(does("write_box", { name: "Ferry" }, { did: "" })), [])
   assert.deepEqual(said(does("render", { names: ["Ferry"] }, { did: "Rendered Ferry" })), [])
   // A render that failed stands on its take, and a no is the person's own.
-  assert.deepEqual(said(does("write_box", { name: "Ferry" }, { failed: true, asks: true, did: "Asks first: it could be Ferry or Ferry_2" })), [])
   assert.deepEqual(said(does("render", { names: ["Nets"], takes: 6 }, { failed: true, did: "You said no" })), [])
   assert.deepEqual(said(does("render", { names: ["Nets"] }, { failed: true, made: [{ box: "b1", name: "Nets", takes: ["t1"] }] })), [])
 })

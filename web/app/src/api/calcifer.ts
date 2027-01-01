@@ -335,10 +335,13 @@ messages?: Array<MessageNow>,
  */
 inputs?: string | null,
 /**
- * What an Enhanced draft written now is written from: its Original prompt and what it references. A draft whose `basis` differs
- * is stale, and a render doesn't send it.
+ * What a full text written now is written from: its prompt and what it references. Whether the one it has holds is `full`'s to say.
  */
 basis?: string | null,
+/**
+ * Its full text for the model it has now. None: none is written.
+ */
+full?: FullText | null,
 /**
  * Its state by output name (`video`, `image`, `latents`).
  */
@@ -1488,6 +1491,15 @@ updated_at?: string | null, };
  * How a clip of another shape lies in its Edit's frame: over all of it, cropped at the middle, or whole, with black beside it.
  */
 export type Framing = "fill" | "fit";
+
+/**
+ * A box's prompt in full, in its model's own form, made of its short one. The text itself is `fields.enhanced[model]`.
+ */
+export type FullText = { model: string, by: WrittenBy,
+/**
+ * A render sends it as things stand. Else something it was written from has changed, or another rewriter is set, or none.
+ */
+holds: boolean, };
 
 /**
  * `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). The model of every chat box
@@ -5574,6 +5586,8 @@ open?: boolean, };
  * then (`Asset::work`).
  */
 export type WorkSay = { "say": "agree", answer: string, asked: WorkAsks, on: Array<On>, gpus?: number | null, agreed?: Agreed | null, } | { "say": "refuse", answer: string, call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
+
+export type WrittenBy = "assistant" | "rewriter";
 
 /** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
 export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]

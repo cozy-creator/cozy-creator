@@ -11,11 +11,11 @@ use sha2::{Digest as _, Sha256};
 use super::tool::{AUTO, EDIT, FieldType, Tool, ToolField};
 
 /// What a node is: the page's node types.
-pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
+pub const KINDS: [&str; 6] = ["image", "video", "audio", "text", "edit", "scene"];
 /// Semantic asset categories for reference handling.
 pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 12] = ["kind", "asset_type", "character", "video_timeline", "description", "text", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
+pub const KEYS: [&str; 13] = ["kind", "asset_type", "character", "video_timeline", "scene", "description", "text", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
@@ -237,6 +237,12 @@ pub fn schema(tools: &[Tool]) -> Value {
                 {"type": "null"}
             ]
         })),
+        ("scene".to_owned(), json!({
+            "type": ["object", "null"],
+            "description": "Scene node: a crude plan that shots are filmed from. Each of these is a map by name",
+            "properties": {"seconds": {"type": "integer"}, "places": {"type": "object"}, "people": {"type": "object"}, "things": {"type": "object"}, "shots": {"type": "object"}},
+            "additionalProperties": false
+        })),
         ("character".to_owned(), json!({
             "type":"object", "required":["raws","looks"],
             "description":"Character sources and Looks on an image node without a tool",
@@ -252,7 +258,7 @@ pub fn schema(tools: &[Tool]) -> Value {
         ("enhanced".to_owned(), json!({
             "type": ["object", "null"],
             "readOnly": true,
-            "description": "What the rewriter wrote from the prompt, by model (`<tool>` or `<tool>@<checkpoint>`). A render doesn't send one that says `active: false`: something it was written from has changed, or the box skips the rewrite or uses another model. It isn't for writing your own: put your own words in the prompt and set `rewriter: off`",
+            "description": "The prompt in full for a model (`<tool>` or `<tool>@<checkpoint>`), `by` the rewriter or the assistant. A render doesn't send one that says `active: false`: something it was written from has changed, or the box skips the rewrite or uses another model. It isn't for writing your own: put your own words in the prompt and set `rewriter: off`",
         })),
         ("approved".to_owned(), json!({"type": ["integer", "null"], "minimum": 1, "description": "The take it stands on"})),
         ("takes".to_owned(), json!({"type": "array", "items": {"$ref": "#/$defs/take"}})),
@@ -261,6 +267,7 @@ pub fn schema(tools: &[Tool]) -> Value {
     let mut patterns = Map::new();
     let mut dependent = Map::new();
     dependent.insert("video_timeline".to_owned(), json!({"properties":{"kind":{"const":"video"}}}));
+    dependent.insert("scene".to_owned(), json!({"properties":{"kind":{"const":"scene"}},"propertyNames":{"not":{"pattern":"/"}}}));
     dependent.insert("character".to_owned(), json!({
         "properties":{"kind":{"const":"image"}},
         "propertyNames":{"not":{"pattern":"/"}}
@@ -690,16 +697,17 @@ fn regex_escaped(text: &str) -> String {
 pub fn explain_file(tools: &[Tool]) -> Vec<String> {
     let mut lines = vec![
         "A file: node name to node, each in this order:".to_owned(),
-        row("kind", "image, video, audio, text or edit; implied by its tool or a take's file"),
+        row("kind", "image, video, audio, text, edit or scene; implied by its tool or a take's file"),
         row("asset_type", "character, prop or environment, or null"),
         row("video_timeline", "video node: multi-track v2 timeline (shots, V1/V2 clips, edit_sources, audio_tracks; v1 read-compatible)"),
+        row("scene", "scene node: places, people, things and shots by name, a crude plan that shots are filmed from"),
         row("character", "image node without a tool: raws and looks. Each Look selects its approved take by ID"),
         row("description", "text, for whatever mentions it"),
         row("text", "a text node's words"),
         row("collapsed", "text node only: true to collapse on the canvas"),
         row("<tool id>", "the tool's id IS the YAML key (not `tool:`), mapping to its fields, model slots and loras: cozy explain <tool id>"),
         row("rewriter", "off sends the prompt as you wrote it; null leaves rewriting it to Settings"),
-        row("enhanced", "read-only: what the rewriter wrote from the prompt, by model. active: false is one a render won't send"),
+        row("enhanced", "read-only: the prompt in full, by model, and who wrote it. active: false is one a render won't send"),
         row("approved", "a take number, or null"),
         row("takes", "read-only; an entry with only file: imports that file as the next take"),
         row("rev", "read-only: what apply merges against"),
@@ -942,6 +950,80 @@ pub fn words(field: &ToolField) -> String {
         (true, None) => format!("advanced; {said}"),
         (false, _) => said,
     }
+}
+
+/// All that built-in `package` can do and be set to, for whoever writes its boxes: from its own description, so that a new model has it from its
+/// first day. `only`: the settings of that function alone. None: no box runs it.
+pub fn settings(package: &str, only: Option<&str>) -> Option<String> {
+    let builtin = crate::builtins::find(package)?;
+    let tools: Vec<Tool> = builtin.tools();
+    let interface = builtin.interface();
+    let cell = |text: &str| text.replace('|', "/").split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut written: Vec<(String, String)> = vec![];
+    let mut wrote = |how: String, does: String| if !written.iter().any(|(held, _)| *held == how) { written.push((how, does)) };
+    if builtin.spec.prompting.edit_first && tools.iter().any(|tool| tool.makes == "image") {
+        wrote("`<edit:Name>`".into(), "That picture is changed in place, and what the words don't name stays".into());
+    }
+    for field in tools.iter().flat_map(|tool| &tool.fields) {
+        match field.ty {
+            FieldType::Prompt => wrote("`<Name>`".into(), format!("The box's {} is in it", field.takes.as_ref().map_or_else(|| "picture, video, sound or text".to_owned(), |kinds| or_list(kinds)))),
+            FieldType::Slot => wrote(format!("`<{}:Name>`", field.field.replace('_', "-")), format!("The box's {} is its {}", field.accept.as_deref().unwrap_or("file"), field.label.to_lowercase())),
+            _ => {}
+        }
+    }
+    if tools.iter().any(|tool| tool.pickup.is_some()) {
+        wrote("`<pickup:Name>`".into(), "It goes on from the end of that video, with its motion".into());
+    }
+    for flow in tools.iter().flat_map(|tool| &tool.workflows) {
+        let beside = if flow.workflow.beside.is_empty() { String::new() } else { format!(". Needs `<Other>` beside it: {}", or_list(&flow.workflow.beside)) };
+        wrote(format!("`<{}:Name>`", flow.workflow.keyword), format!("{}{beside}", cell(&flow.workflow.does)));
+    }
+    let mut out = vec!["| In its words | What it does |".to_owned(), "|---|---|".to_owned()];
+    out.extend(written.iter().map(|(how, does)| format!("| {how} | {does} |")));
+    let mut told: Vec<String> = vec![];
+    for tool in tools.iter().filter(|tool| if only.is_some() { only == Some(tool.function.as_str()) } else { !tool.function.is_empty() || tools.len() == 1 }) {
+        out.push(format!("\n### {}: {}\n", node_of(tool), tool.label));
+        if !tool.description.is_empty() {
+            out.push(format!("{}\n", cell(&tool.description)));
+        }
+        let callable = interface.callables.iter().find(|callable| callable.name == tool.function);
+        let limits = callable.and_then(|callable| {
+            let prompt = callable.request.fields.iter().find_map(|field| match field.ty.plain() { crate::interface::Type::Prompt(spec) => Some(spec), _ => None });
+            crate::invocation_plan::RefLimits::for_callable(builtin.package, callable, prompt)
+        });
+        if let Some(limits) = limits {
+            let count = |n: Option<usize>, of: &str| n.map(|n| format!("{n} {of}"));
+            let counts: Vec<String> = [count(limits.max_images, "pictures"), count(limits.max_videos, "videos"), count(limits.max_audios, "sounds"), count(limits.max_total, "in all")].into_iter().flatten().collect();
+            if !counts.is_empty() {
+                out.push(format!("- It takes at most {} by `<Name>`{}.", counts.join(", "), limits.min_total.filter(|min| *min > 0).map_or_else(String::new, |min| format!(", and at least {min}"))));
+            }
+        }
+        let mut same: Vec<String> = vec![];
+        for field in &tool.fields {
+            let mut line = format!("- `{}`: {}", field.field, cell(&words(field)));
+            if let Some(description) = &field.description {
+                line.push_str(&format!(". {}", cell(description).trim_end_matches('.')));
+            }
+            for (value, does) in field.descriptions.iter().flatten() {
+                line.push_str(&format!(". {value}: {}", cell(does).trim_end_matches('.')));
+            }
+            if let Some(when) = &field.when {
+                line.push_str(&format!(". Only with `{}`", when.field));
+            }
+            if !field.members.is_empty() {
+                line.push_str(&format!(". Each: {}", field.members.iter().map(|member| format!("`{}` ({})", member.field, cell(&words(member)))).collect::<Vec<_>>().join(", ")));
+            }
+            if told.contains(&line) { same.push(format!("`{}`", field.field)) } else { out.push(line.clone()); told.push(line) }
+        }
+        if !same.is_empty() {
+            out.push(format!("- As above: {}", same.join(", ")));
+        }
+    }
+    (!tools.is_empty()).then(|| out.join("\n"))
+}
+
+fn node_of(tool: &Tool) -> &str {
+    tool.id.trim_start_matches("_/")
 }
 
 /// `a`, `a or b`, `a, b or c`.

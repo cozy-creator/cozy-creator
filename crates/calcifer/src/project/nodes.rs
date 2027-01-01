@@ -24,14 +24,14 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Folder, Lock},
-    format::{self, Doc, ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
+    format::{self, Doc, ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, SCENE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
     graph::name_key,
     written::{Boxed, Written},
 };
 use crate::{api::{Api, Refusal}, store::RunJournal as _};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 13] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
+const OWN: [&str; 14] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SCENE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, format::DRAFTS];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]
@@ -44,6 +44,7 @@ pub(super) struct View {
     /// Semantic asset category (`character`, `prop`, `environment`), when tagged.
     pub asset_type: Option<String>,
     pub video_timeline: Option<Value>,
+    pub scene: Option<Value>,
     /// Its tool as its box writes it.
     pub tool: Option<String>,
     pub description: String,
@@ -92,6 +93,7 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
         id: boxed.id.clone(),
         kind: node::kind_of(media, plain.as_deref()).to_owned(),
         video_timeline: held.get(VIDEO_TIMELINE).cloned(),
+        scene: held.get(SCENE).cloned(),
         asset_type: format::asset_type(held.get(ASSET_TYPE)).ok().flatten().map(str::to_owned),
         text: (media == TEXT && tool.is_none()).then(|| text(TEXT).unwrap_or_default()),
         tool,
@@ -276,6 +278,9 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     if let Some(plan) = &view.video_timeline {
         node.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(plan));
     }
+    if let Some(scene) = &view.scene {
+        node.insert(SCENE.to_owned(), scene.clone());
+    }
     if let Some(asset_type) = &view.asset_type {
         node.insert(ASSET_TYPE.to_owned(), json!(asset_type));
     }
@@ -298,8 +303,10 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     }
     if !view.enhanced.is_empty() {
         let mut enhanced = format::enhanced_to_value(&view.enhanced);
-        for held in enhanced.as_object_mut().into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut) {
+        for (model, held) in enhanced.as_object_mut().into_iter().flatten() {
+            let Some(held) = held.as_object_mut() else { continue };
             held.entry("active").or_insert(json!(false));
+            held.insert(format::BY.to_owned(), json!(view.enhanced[model].by()));
         }
         node.insert(ENHANCED.to_owned(), enhanced);
     }
@@ -387,6 +394,10 @@ pub(super) fn named(written: &Written, asked: &str) -> Result<(String, Option<u3
     if let Some((name, number)) = asked.rsplit_once('.').and_then(|(name, number)| Some((found(name)?, number.parse::<u32>().ok()?))) {
         return Ok((name, Some(number)));
     }
+    // `Post office`, as it's said.
+    if let Some(name) = found(&asked.trim().chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>()) {
+        return Ok((name, None));
+    }
     let base = asked.rsplit_once('.').filter(|(_, number)| number.parse::<u32>().is_ok()).map_or(asked, |(name, _)| name);
     let near = node::near(base, written.boxes.iter().map(|held| held.name.as_str()));
     let said = match near {
@@ -450,13 +461,13 @@ async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[S
         names => names.iter().map(|name| named(&written, name)).collect::<Result<_, _>>()?,
     };
     let mut views: Vec<(View, Option<u32>)> = wanted.iter().filter_map(|(name, one)| Some((view(written.get(name)?, &lock, folder), *one))).collect();
-    // A rewrite that a render wouldn't send as things stand isn't active (`Doc::enhanced_in_force`).
+    // A rewrite that a render wouldn't send as things stand isn't active (`vlm_routes::sent`).
     if views.iter().any(|(view, _)| !view.enhanced.is_empty())
         && let Ok(doc) = Doc::of(folder, &written, &lock)
     {
         let stand = doc.stand(&lock);
         for (view, _) in &mut views {
-            let sent = doc.find(&view.name).filter(|&i| doc.enhanced_in_force(i, &stand).is_some()).and_then(|i| doc.assets[i].active_model_key());
+            let sent = doc.find(&view.name).filter(|&i| super::vlm_routes::sent(api, &doc, i, &stand).is_some()).and_then(|i| doc.assets[i].active_model_key());
             view.enhanced.iter_mut().for_each(|(key, held)| held.active = sent.as_ref() == Some(key));
         }
     }

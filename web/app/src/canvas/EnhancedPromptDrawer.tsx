@@ -11,6 +11,7 @@ import {
   readEnhancedMap,
   resolveEnhancerMode,
   selectActiveEnhancedEntry,
+  writerOf,
   type EnhancedEntry,
 } from "./autoRoute"
 import { fieldsOf } from "./controls"
@@ -100,9 +101,9 @@ export function useRewrite(name: string, view: NodeRecord) {
   const models = JSON.stringify(rawModels)
   const enhancedMap = useMemo(() => readEnhancedMap(store.valueOf(name, "enhanced")), [store, name, view.asset?.fields])
   const activeModelKey = useMemo(() => activeEnhancedModelKey(tool, rawModels), [tool, models])
-  // Only the active model's rewrite written from what the box says now, by the rewriter it asks for, is sent. One saved without a length and sound stands for any (`basis_holds`).
   const activeRaw = lookupEnhancedForModelKey(enhancedMap, activeModelKey)
-  return { enhancerMode, skips, tool, rawModels, activeModelKey, activeRaw, entry: selectActiveEnhancedEntry(enhancedMap, activeModelKey, view.asset?.basis, enhancerMode) }
+  const full = view.asset?.full
+  return { enhancerMode, skips, tool, rawModels, activeModelKey, activeRaw, by: writerOf(activeRaw, activeModelKey, full), entry: selectActiveEnhancedEntry(enhancedMap, activeModelKey, full, enhancerMode) }
 }
 
 /**
@@ -204,7 +205,7 @@ export function useRewriting({ name, view, prompt, blurTick }: { name: string; v
   const { client } = useConnection()
   const tools = useSignal(store.tools)
 
-  const { enhancerMode, skips, entry, activeModelKey, activeRaw, tool, rawModels } = useRewrite(name, view)
+  const { enhancerMode, skips, entry, by, activeModelKey, activeRaw, tool, rawModels } = useRewrite(name, view)
   const off = enhancerMode === "off"
   const serverTool = view.serverAsset?.tool ?? null
   const models = JSON.stringify(rawModels)
@@ -400,7 +401,7 @@ export function useRewriting({ name, view, prompt, blurTick }: { name: string; v
 
   const can = !busy && !waits && !aside && serverTool === tool && Boolean(prompt.trim())
   return {
-    off, skips, entry, rewrite, inferredChips, presentation, note, omittedRefs, pinnedRefs, can, toolFields, stale: rewrite ? "" : (activeRaw?.prompt ?? ""),
+    off, skips, entry, by, aside, rewrite, inferredChips, presentation, note, omittedRefs, pinnedRefs, can, toolFields, stale: rewrite ? "" : (activeRaw?.prompt ?? ""),
     refresh: () => void triggerEnhance({ speculative: false, force: !isQueued, takesPlace: isQueued }),
     cancel: cancelEnhance,
     include: (id: string) => void triggerEnhance({ speculative: false, force: true, pinnedReferences: mergePinnedReferences(entry?.pinned_references, id) }),

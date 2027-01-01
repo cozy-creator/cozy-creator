@@ -5,7 +5,7 @@ use std::thread;
 use strassen_media::fit::FrameGrid;
 use strassen_media::{MediaError, Result, signs};
 
-use crate::{Scene, Shot};
+use crate::{Checked, Shot};
 
 /// Frames a second, of every clip.
 pub const FPS: u32 = 24;
@@ -19,12 +19,13 @@ impl Shot {
     }
 }
 
-impl Scene {
-    /// The shot as an MP4 without sound. `ffmpeg` is the program as the caller wants it started, without arguments. Frames go to it and the clip
+impl Checked {
+    /// A shot, by its number in the Scene, as an MP4 without sound. `ffmpeg` is the program as the caller wants it started, without arguments. Frames go to it and the clip
     /// comes back through pipes, so nothing is on any disk.
     ///
     /// In the frames beyond the shot's end, 16 at most, the Scene goes on and the camera stands.
-    pub fn clip(&self, shot: &Shot, width: usize, height: usize, mut ffmpeg: Command) -> Result<Vec<u8>> {
+    pub fn clip(&self, shot: usize, width: usize, height: usize, mut ffmpeg: Command) -> Result<Vec<u8>> {
+        let shot = &self.shots[shot];
         ffmpeg.args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe", "-f", "rawvideo", "-pix_fmt", "rgb24"]);
         ffmpeg.args(["-s:v", &format!("{width}x{height}"), "-r", &FPS.to_string(), "-i", "pipe:0"]);
         // As strassen-media writes every video, but for the container: a pipe can't be gone back in, so its index comes in parts.

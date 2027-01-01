@@ -13,6 +13,9 @@ pub(crate) const FORMAT: &str = "sand-ai.magi-2-preview";
 /// This rule's identity in the tables' digest: changed whenever what it writes is.
 pub(crate) const RULE: &str = "sand-ai.magi-2-preview/1";
 
+/// A weight that only its transformer has, as it's written here.
+pub(crate) const MARK: &str = "block.layers.0.mhc_phi_fused_attn.weight";
+
 const KINDS: [&str; 3] = ["video", "audio", "text"];
 
 /// Every group that is one. Whether there was any.

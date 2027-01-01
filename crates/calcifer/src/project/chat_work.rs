@@ -44,8 +44,10 @@ use crate::{
     toolbox,
 };
 
-/// The most calls one question may take before a person says to go on.
+/// The most calls in a row that render nothing before a person says to go on.
 const MOST: usize = 50;
+/// What a model reads after its person's no, as coding agents are told it.
+pub(super) const STOP: &str = "Stop here and call nothing more: tell them in a sentence what's there now and what you'd have done, and wait for what they say.";
 /// An answer whose calls are being done.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Work {
@@ -257,6 +259,8 @@ struct Now {
     turn: Turn,
     /// Each call done since a person last spoke: its name, what it was given and what it said.
     done: Vec<(String, Value, String)>,
+    /// How many of them since a render of its last landed.
+    since: usize,
     /// Neither this answer nor the one before did anything new.
     stuck: bool,
 }
@@ -280,9 +284,12 @@ fn now(project: &Project, answer: &str) -> Result<Option<Now>, Error> {
     line.truncate(spoke);
     let idle = |turn: &Turn| turn.own().next().is_some() && turn.own().all(|call| turn.did.get(&call.id).is_some_and(|did| did.again));
     let done = line.iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call.name.clone(), given(call), turn.did.get(&call.id)?.output.clone())))).collect();
+    let calls = line.iter().flat_map(|(_, turn)| turn.own().filter_map(|call| turn.did.get(&call.id)).collect::<Vec<_>>().into_iter().rev());
+    let since = calls.take_while(|did| did.failed || did.made.iter().all(|made| made.takes.is_empty())).count();
     Ok(Some(Now {
         number: version.number,
         done,
+        since,
         stuck: line.len() > 1 && line[..2].iter().all(|(_, turn)| idle(turn)),
         turn: turn.clone(),
         work,
@@ -320,8 +327,8 @@ pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -
         })?;
         return Ok(true);
     }
-    if now.done.len() >= MOST {
-        return ended(project, answer, &format!("you had done {MOST} things for one question"), &format!("It did {MOST} things for this, so it stopped."));
+    if now.since >= MOST {
+        return ended(project, answer, &format!("you had done {MOST} things and rendered nothing"), &format!("It did {MOST} things and rendered nothing, so it stopped."));
     }
     match undone {
         Some(call) => call_done(api, project, answer, &now, call).await,
@@ -361,12 +368,11 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         needless(project, name, &wants.of)?;
         // Their no stands until they write again.
         if wants.of.values().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
-            let output = format!("Not done: the person said no to this: {}. They weren't asked again.", wants.what);
+            let output = format!("Not done: the person said no to this: {}. They weren't asked again. {STOP}", wants.what);
             return keep(project, answer, &call.id, did(Did::failed(output, "Not asked again: you said no"))).map(|_| true);
         }
-        let takes = wants.takes.values().map(|n| *n as usize).sum();
         // After a no, nothing starts without a yes until they write again.
-        if refused.is_empty() && assistant::unasked(api, project, name, answer, takes)? {
+        if refused.is_empty() && assistant::unasked(api, project, name, answer, &wants)? {
             return match done(api, project, name, answer, call, doing, None, &did).await {
                 // Planned otherwise by now: it's worked out again.
                 Err(error) if matches!(&*error.code, functions::CHANGED | super::PLAN_CHANGED) => Err(Error::new(Kind::Conflict, RACED, error.message.clone())),
@@ -654,7 +660,7 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
         WorkSay::Agree { answer, asked, on, gpus, agreed } => agree(&api, &project, &name, &answer, &asked, Goes { on, gpus, agreed, receipt: false }).await.map_err(Refusal)?,
         WorkSay::Refuse { answer, call } => {
             let (_, wants, ..) = asking(&project, &name, &answer, &call).map_err(Refusal)?;
-            let output = format!("Not done: the person said no to this: {}. Don't ask for it again unless they do.", wants.what);
+            let output = format!("Not done: the person said no to this: {}. {STOP}", wants.what);
             let did = Did { refused: wants.of.into_values().collect(), ..Did::failed(output, "You said no") };
             if !keep(&project, &answer, &call, did).map_err(Refusal)? {
                 return Err(Refusal(gone()));
@@ -733,7 +739,7 @@ pub(super) async fn again(api: &Arc<Api>, project: &Arc<Project>, name: &str, an
     let version = lock.asset(name).and_then(|held| held.by_id(answer)).ok_or_else(|| chat::deleted(name))?;
     let turn = version.turn.clone().filter(|turn| turn.own().next().is_some()).ok_or_else(gone)?;
     let target = Target { any: on.is_empty(), on, hub: String::new() };
-    let now = Now { work: Work { name: name.to_owned(), target, waits: None }, number: version.number, turn, done: vec![], stuck: false };
+    let now = Now { work: Work { name: name.to_owned(), target, waits: None }, number: version.number, turn, done: vec![], since: 0, stuck: false };
     drop(lock);
     self::on(api, project, answer, &now, Some(since)).await
 }

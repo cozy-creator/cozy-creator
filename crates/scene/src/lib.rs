@@ -7,24 +7,28 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+mod check;
 mod clip;
 mod draw;
 mod figures;
-mod heads;
 mod now;
 mod plan;
+mod seen;
 mod vector;
 
+pub use check::Checked;
 pub use clip::FPS;
-pub use heads::{Head, Hider};
+pub use seen::{Seen, What};
 
 pub type Rgb = [u8; 3];
 
+/// [`Scene::checked`] makes of it what can be drawn.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub rooms: Vec<Room>,
     pub people: Vec<Person>,
     pub things: Vec<Thing>,
+    pub shots: Vec<Shot>,
 }
 
 /// One place. Without a height it has no walls: outdoors.
@@ -114,6 +118,7 @@ pub enum Rests {
 /// A camera's stretch of the Scene's time. Two shots may show the same seconds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shot {
+    pub name: String,
     pub room: usize,
     pub from: f64,
     pub to: f64,
