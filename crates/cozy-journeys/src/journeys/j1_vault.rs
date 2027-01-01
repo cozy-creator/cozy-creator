@@ -195,13 +195,16 @@ fn pictures_outside(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>, J
 /// A project full of pictures is encrypted while Cozy still draws their thumbnails: it goes through, they're drawn inside its store, and none
 /// lies outside. A thumbnail that lies there goes as the project is opened, and nothing else does.
 async fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
-    const PICTURES: usize = 60;
+    const PICTURES: usize = 150;
     let mut scratch = ScratchProject::allocate("j1_pictures", runner.env().clone(), config.keep_on_failure)?;
     let (at, pass) = (scratch.path.to_string_lossy().into_owned(), scratch.write_support_file("pass.txt", &random_hex(16))?.to_string_lossy().into_owned());
     let made = runner.run_json("new, unencrypted", &["new", &at, "--unencrypted", "--no-open", "--json"], &scratch.support_dir)?;
     let id = made["id"].as_str().unwrap_or_default();
-    let drawn = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=8000x6000", "-compression_level", "1", "-frames:v", &PICTURES.to_string()]).arg(scratch.support_dir.join("p%03d.png")).status()?;
+    let drawn = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=8000x8000", "-frames:v", "1"]).arg(scratch.support_dir.join("p.png")).status()?;
     if !drawn.success() { return Err(JourneyError::Assertion("ffmpeg made no pictures".into())); }
+    // Each is a file of its own by what stands behind its picture: small to copy and long to draw, so they're drawn all through the encryption.
+    let picture = std::fs::read(scratch.support_dir.join("p.png"))?;
+    for n in 1..=PICTURES { std::fs::write(scratch.support_dir.join(format!("p{n:03}.png")), [&picture[..], format!("{n}").as_bytes()].concat())?; }
     let boxes: String = (1..=PICTURES).map(|n| format!("p{n}:\n  kind: image\n  takes:\n    - file: {}\n", scratch.support_dir.join(format!("p{n:03}.png")).display())).collect();
     runner.run_ok_stdin("bring in many pictures", &["apply", "-f", "-", "--json"], &scratch.path, &boxes)?;
     let outside = pictures_outside(&scratch.path)?.iter().filter(|path| path.starts_with(scratch.path.join(".thumbs"))).count();
