@@ -485,10 +485,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     };
 
     let status = || runner.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path()).map(|shown| shown["status"].clone());
-    let cards = status()?["gpus"].clone();
-    if cards.as_array().is_none_or(|cards| cards.len() != 1) {
-        return Err(failed(format!("the rental should have its stand-in for a card: {cards}")));
-    }
+    // It answers before it has looked for its cards.
+    until("the rental's stand-in for a card", || Ok(status()?["gpus"].as_array().is_some_and(|cards| cards.len() == 1)))?;
     let plain_pictures = other.begin()?;
     let none: &[Vec<u8>] = &[];
     for (what, markers, pictures) in [("packages", vec![other.package.as_str()], none), ("files", vec![other.files.as_str()], none), ("pictures", vec![], &plain_pictures[..])] {
