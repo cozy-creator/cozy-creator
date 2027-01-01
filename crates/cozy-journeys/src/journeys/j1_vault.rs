@@ -27,6 +27,9 @@ use crate::harness::{
     refusal_code, scan_dir_for_plaintext, scan_ended_view,
 };
 
+/// All that a log says of it: what was found is looked at where the journey is run by hand.
+const STORE_FAILED: &str = "the store's check failed";
+
 const ECHO_TOML: &str = r#"[package]
 name = "journeys/echo"
 version = "0.1.0"
@@ -233,14 +236,14 @@ async fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner)
         }
     }
     let found = pictures_outside(&scratch.path)?;
-    if !found.is_empty() { return Err(JourneyError::Assertion(format!("{} pictures lie outside the project's store: {:?}", found.len(), &found[..found.len().min(3)]))); }
+    if !found.is_empty() { return Err(JourneyError::Assertion(STORE_FAILED.into())); }
 
     runner.run_json("lock it", &["lock", "--json"], &scratch.path)?;
     let thumb = format!("{}-512-0.webp", random_hex(32));
     std::fs::create_dir(&store)?;
     for name in [&thumb, "mine.png"] { std::fs::copy(scratch.support_dir.join("p001.png"), store.join(name))?; }
     runner.run_json("open it again", &["vault", "unlock", "--passphrase-file", &pass, "--json"], &scratch.path)?;
-    if store.join(&thumb).exists() || !store.join("mine.png").exists() { return Err(JourneyError::Assertion("only the thumbnail should have gone as the project was opened".into())); }
+    if store.join(&thumb).exists() || !store.join("mine.png").exists() { return Err(JourneyError::Assertion(STORE_FAILED.into())); }
     scratch.mark_succeeded();
     Ok(())
 }
@@ -299,7 +302,7 @@ fn encrypted_with_its_pieces(config: &HarnessConfig, runner: &CozyRunner) -> Res
     let view = std::path::PathBuf::from(status["view"].as_str().ok_or_else(|| failed(format!("no view: {status}")))?);
     let left: Vec<_> = [(home.path(), view.as_path()), (&scratch.path, store.as_path())].into_iter().flat_map(|(root, but)| files_below(root, &[but]))
         .filter(|file| std::fs::read(file).is_ok_and(|bytes| wanted.iter().any(|piece| piece.find(&bytes).is_some()))).collect();
-    if !left.is_empty() { return Err(failed(format!("{} files outside the project's store have something of it", left.len()))); }
+    if !left.is_empty() { return Err(failed(STORE_FAILED)); }
     scratch.mark_succeeded();
     Ok(())
 }
@@ -324,7 +327,7 @@ async fn encrypted_while_cropped(config: &HarnessConfig, runner: &CozyRunner) ->
     let outlasted = !crop.is_finished();
     let answer = crop.await.map_err(|e| failed(e.to_string()))?.map_err(|e| failed(e.to_string()))?.status();
     let found = pictures_outside(&scratch.path)?;
-    if !found.is_empty() { return Err(failed(format!("{} pictures lie outside the project's store", found.len()))); }
+    if !found.is_empty() { return Err(failed(STORE_FAILED.into())); }
     eprintln!("    the crop outlasted the encryption: {outlasted}, and was answered {answer}");
     scratch.mark_succeeded();
     Ok(())
