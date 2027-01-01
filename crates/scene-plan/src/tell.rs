@@ -3,7 +3,7 @@ use scene::{Pose, Side};
 
 use crate::film::{Kept, Person, Start, State, Worked, distance, pick};
 use crate::kinds;
-use crate::solve::{Act, Body, Dir, Gaze, Go, Put, Spot, Step, Thing, To, Told, found, is_seat, near};
+use crate::solve::{Act, Body, Dir, Gaze, Go, Put, Spot, Step, Thing, To, Told, WIDE, found, is_seat, near};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
@@ -289,7 +289,7 @@ impl Teller {
 
     fn to(&self, to: &Where, place: &str) -> Told<To> {
         Ok(match self.meant(to, place, false)? {
-            Meant::On(of) => To::On(of),
+            Meant::On(of) => To::On { of, end: None },
             Meant::At(at) => To::At(at),
             Meant::Beside { of, side } => To::Beside { of, side },
             Meant::HeldBy(of) | Meant::In(of) => To::Beside { of, side: None },
@@ -352,6 +352,72 @@ impl Teller {
     fn seat(&self, at: Spot, place: &str) -> Option<(String, f64)> {
         let seats = self.now().standing(place).filter(|(name, _)| kinds::seat(self.kind(name)));
         seats.map(|(name, thing)| (name.to_owned(), distance(at, thing))).reduce(|a, b| if b.1 < a.1 { b } else { a })
+    }
+
+    /// Where somebody sits who's told to, out of `to`, which `meant` says: on the seat that's named, on the one that the person who's named sits on, or on
+    /// a free one that stands there.
+    fn seated(&self, name: &str, pose: Option<Pose>, to: To, meant: &Where, place: &str, state: &State) -> Told<To> {
+        if pose != Some(Pose::Sits) {
+            return Ok(to);
+        }
+        let wide = |seat: &Thing| seat.size[0].max(seat.size[1]) >= WIDE;
+        let taken = |seat: &Thing| {
+            let half = seat.size[0].max(seat.size[1]) / 2. + 0.02;
+            let on = |body: &Body| body.pose == Pose::Sits && body.z > 0.2 && (0..2).all(|i| (body.spot[i] - seat.at[i]).abs() < half);
+            state.people.iter().find(|(other, person)| other != name && person.place.as_deref() == Some(place) && on(&person.body)).map(|held| held.0.as_str())
+        };
+        let seats: Vec<(&str, &Thing)> = state.standing(place).filter(|(seat, _)| kinds::seat(self.kind(seat))).collect();
+        let free: Vec<(&str, &Thing)> = seats.iter().copied().filter(|(_, seat)| wide(seat) || taken(seat).is_none()).collect();
+        let names = || free.iter().map(|held| held.0).collect::<Vec<_>>().join(", ");
+        let end = if meant.at.contains("left") { Some(Dir::Left) } else if meant.at.contains("right") { Some(Dir::Right) } else { None };
+        let on = |seat: &str| Ok(To::On { of: seat.to_owned(), end });
+
+        let of = meant.of.as_deref();
+        let thing = of.and_then(|of| pick(&state.things, of));
+        if let Some((named, seat)) = seats.iter().find(|held| Some(held.0) == thing) {
+            return match taken(seat).filter(|_| !wide(seat)) {
+                Some(who) if free.is_empty() => Err(format!("{who} sits on {named} already. There's no other seat: put_thing one first.")),
+                Some(who) => Err(format!("{who} sits on {named} already. Free: {}.", names())),
+                None => on(named),
+            };
+        }
+        let by = of.and_then(|of| pick(&state.people, of)).and_then(|of| found(&state.people, of)).filter(|by| by.body.pose == Pose::Sits);
+        if let Some(by) = by {
+            let under = |seat: &Thing| (0..2).all(|i| (by.body.spot[i] - seat.at[i]).abs() < seat.size[i] / 2. + 0.05);
+            if let Some((seat, _)) = seats.iter().find(|(_, seat)| wide(seat) && taken(seat).is_some() && under(seat)) {
+                return on(seat);
+            }
+        }
+        if meant.at == "on" && thing.is_some() {
+            return Ok(to);
+        }
+        let room = self.room(place);
+        let table = thing.and_then(|thing| found(&state.things, thing)).is_some_and(|kept| kept.thing.size[2] > 0.55 && kept.thing.size[2] < 1.2 && kept.thing.size[0] >= 0.6);
+        if room.is_none() && thing.is_some() && !table {
+            return Ok(to);
+        }
+        let spot = match &to {
+            To::At(spot) if meant.at.is_empty() => Some(*spot),
+            _ => {
+                let start = Start::Person(name.to_owned(), Go { to: Some(to.clone()), pose, ..Go::default() });
+                self.state.work(place, room, 1., &[start], &[]).ok().and_then(|worked| Some(found(&worked.after.people, name)?.body.spot))
+            }
+        };
+        let near = spot.and_then(|spot| free.iter().map(|(seat, thing)| (*seat, distance(spot, thing))).reduce(|a, b| if b.1 < a.1 { b } else { a }));
+        if let Some((seat, _)) = near.filter(|held| held.1 < if table { 1. } else { 1.3 }) {
+            return on(seat);
+        }
+        match room {
+            // At a table or a desk they get a seat of their own.
+            Some(_) if !table => Err(if seats.is_empty() {
+                format!("There's nothing to sit on in {place}. Put a chair, a bench or a bed there with put_thing first.")
+            } else if free.is_empty() {
+                "There's no free seat there. Put a chair with put_thing first.".to_owned()
+            } else {
+                format!("There's no free seat there. Free: {}: where: on.", names())
+            }),
+            _ => Ok(to),
+        }
     }
 
     fn door(&self, place: &str) -> Option<String> {
@@ -492,7 +558,8 @@ impl Teller {
                 facing = None;
             }
         }
-        let go = Go { to: Some(self.to(to, &place)?), pose: *pose, faces: facing.map(|to| self.gaze(&to)), from: None };
+        let to = self.seated(&name, *pose, self.to(to, &place)?, to, &place, &self.state)?;
+        let go = Go { to: Some(to), pose: *pose, faces: facing.map(|to| self.gaze(&to)), from: None };
         self.still(&place, Start::Person(name.clone(), go))?;
         for (who, to) in self.waits.clone() {
             let there = found(&self.state.people, &who).is_some_and(|person| person.place.as_ref() == Some(&place));
@@ -516,9 +583,6 @@ impl Teller {
         let is_here = |name: &str| self.state.place_of(name) == Some(place.as_str());
         let people: Vec<&str> = view.shows.iter().filter_map(|name| pick(&self.state.people, name)).collect();
         let things: Vec<&str> = view.shows.iter().filter(|name| pick(&self.state.people, name).is_none()).filter_map(|name| pick(&self.state.things, name)).collect();
-        if people.is_empty() && !things.iter().any(|name| is_here(name)) {
-            return Err(format!("Shot {name} doesn't say whom it sees."));
-        }
         let shows: Vec<&str> = view.shows.iter().map(String::as_str).collect();
         let begins = format!("Shot {name} begins, {}", self.long_with(seconds));
         let said = if !people.iter().chain(&things).any(|name| is_here(name)) {
@@ -632,28 +696,8 @@ impl Teller {
         if !is_in && from.is_none() && aside.is_empty() {
             from = self.door(here);
         }
-        let mut to = to.clone();
-        if pose == Some(Pose::Sits) && to.at != "on" {
-            // Beside somebody who sits on something long there's room on the same.
-            let by = to.of.as_deref().and_then(|of| pick(&self.state.people, of)).and_then(|of| found(&self.now().people, of)).filter(|other| other.body.pose == Pose::Sits);
-            let same = by.and_then(|other| self.seat(other.body.spot, here)).filter(|(seat, far)| *far < 0.05 && found(&self.now().things, seat).is_some_and(|kept| kept.thing.size[0] > 1.2));
-            if let Some((seat, _)) = same {
-                to = Where { at: "on".into(), of: Some(seat) };
-            }
-        }
-        if pose == Some(Pose::Sits) && to.at != "on" {
-            let shot = self.current.as_ref().expect("a shot runs");
-            let mut steps = shot.steps.clone();
-            steps.push(Step { t: f64::from(shot.seconds) - 0.3, lasts: 0.1, acts: vec![Act::Person(name.to_owned(), Go { to: Some(self.to(&to, here)?), ..Go::default() })] });
-            let worked = self.state.work(here, self.room(here), f64::from(shot.seconds), &[], &steps)?;
-            let spot = found(&worked.after.people, name).expect("they've just gone there").body.spot;
-            let taken = |thing: &Thing| thing.size[0] < 1. && self.now().people.iter().any(|(other, person)| other != name && person.place.as_deref() == Some(here) && near(person.body.spot, thing.at) < 0.35);
-            let seats = self.now().standing(here).filter(|(seat, thing)| kinds::seat(self.kind(seat)) && !taken(thing)).map(|(seat, thing)| (seat.to_owned(), distance(spot, thing)));
-            if let Some((seat, _)) = seats.reduce(|a, b| if b.1 < a.1 { b } else { a }).filter(|held| held.1 < 1.) {
-                to = Where { at: "on".into(), of: Some(seat) };
-            }
-        }
-        let go = Go { to: Some(self.to(&to, here)?), pose, faces: facing.map(|to| self.gaze(&to)), from: from.map(|by| self.called(&by)) };
+        let to = self.seated(name, pose, self.to(to, here)?, to, here, self.now())?;
+        let go = Go { to: Some(to), pose, faces: facing.map(|to| self.gaze(&to)), from: from.map(|by| self.called(&by)) };
         Ok(Act::Person(name.to_owned(), go))
     }
 
@@ -674,11 +718,13 @@ impl Teller {
         };
         let faces = facing.map(|to| self.gaze(&to));
         let mut go = Go { to: None, pose, faces, from: None };
-        if pose == Some(Pose::Sits) && body.pose != Pose::Sits && let Some((seat, far)) = self.seat(body.spot, here) {
-            if far >= 1.2 {
-                return Err(format!("{name} is {far:.0} metres from {seat}. To sit on it: go, with where: on, of: {seat}, pose: sits. To sit anywhere else: go, with where: at, and pose: sits."));
+        if pose == Some(Pose::Sits) && body.pose != Pose::Sits {
+            match self.seated(name, pose, To::At(body.spot), &Where::default(), here, self.now())? {
+                on @ To::On { .. } => (go.to, go.faces) = (Some(on), go.faces.or_else(|| Some(keeps()))),
+                _ => if let Some((seat, far)) = self.seat(body.spot, here) {
+                    return Err(format!("{name} is {far:.0} metres from {seat}. To sit on it: go, with where: on, of: {seat}, pose: sits. To sit anywhere else: go, with where: at, and pose: sits."));
+                },
             }
-            (go.to, go.faces) = (Some(To::On(seat)), go.faces.or_else(|| Some(keeps())));
         }
         if pose == Some(Pose::Stands) && body.pose == Pose::Sits && body.z > 0.2 {
             let free = |at: &Spot| {

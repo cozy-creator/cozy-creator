@@ -713,7 +713,13 @@ fn film(shot: &Shot, before: Option<Camera>) -> Option<Filmed> {
     let (mut keys, mut last, mut lost): (Path, _, _) = (vec![], before, false);
     for (i, (from, view)) in shot.views.iter().enumerate() {
         let to = shot.views.get(i + 1).map_or(seconds, |next| next.0);
-        let shows: Vec<What> = view.shows.iter().filter_map(|name| stage.named(name)).collect();
+        let mut shows: Vec<What> = view.shows.iter().filter_map(|name| stage.named(name)).collect();
+        if shows.is_empty() {
+            // Nobody of that name: it shows whoever does something.
+            let mut who: Vec<usize> = stage.acts.iter().flat_map(|act| act.people.iter().copied()).collect();
+            who.dedup();
+            shows = who.into_iter().map(What::Person).collect();
+        }
         let shoulder = match over {
             Some(What::Person(who)) => stage.over(&shows, who, from + 0.05).map(|camera| vec![(*from, camera)]),
             _ => None,

@@ -558,6 +558,12 @@ impl Plan {
         // Where in the film: at the beginning, as the running shot begins, or for the shot that comes next.
         let running = self.running().ok();
         let place = spot.place.as_deref().unwrap_or_default();
+        // What's put in a place that was seen already stood there from the beginning, if it's nothing that somebody carries.
+        let stood = is_thing && is_new && self.open.is_none() && kind.as_deref().is_some_and(|kind| !kinds::carried(kind)) && !["held by", "in"].contains(&spot.at.as_deref().unwrap_or_default())
+            && self.shots.values().any(|shot| pick(&[(shot.place.clone(), ())], place).is_some());
+        if stood && let Ok(done) = self.clone().stood(&known, kind.clone(), &spot) {
+            return Ok(done);
+        }
         let goes_on = match &running {
             // Nothing is done in it yet, so it's how it begins.
             Some(shot) if self.open.is_none() && self.shots[shot].does.is_empty() && pick(&[(self.shots[shot].place.clone(), ())], place).is_some() => Some(shot.clone()),
@@ -609,6 +615,19 @@ impl Plan {
         let said = self.film_to(Some(&at)).of(&at).expect("it's in the plan").clone()?;
         let said = goes_on.map_or(said.clone(), |shot| format!("{said} It's so from the beginning of shot {shot}, which goes on."));
         Ok((self, said))
+    }
+
+    /// Thing `name` put at `spot` from the beginning. An error if anything of the film can't be done with it there.
+    fn stood(mut self, name: &str, kind: Option<String>, spot: &Spot) -> Told<(Self, String)> {
+        let fails = |plan: &Self| plan.film().told.iter().filter(|held| held.1.is_err()).count();
+        let before = fails(&self);
+        self.things.insert(name.to_owned(), Thing { kind: kind.unwrap_or_default(), start: Some(spot.clone()) });
+        let film = self.film();
+        let said = film.of(&At::Start(name.to_owned())).expect("it was just put").clone()?;
+        if fails(&self) > before {
+            return Err(format!("{name} stands in somebody's way."));
+        }
+        Ok((self, format!("{}, from the first picture on.", said.trim_end_matches('.'))))
     }
 
     fn opens(mut self, name: &str, seconds: Option<u32>, begins: Option<String>, shows: Option<Vec<String>>, size: Option<String>, view: Option<String>) -> Told<(Self, String)> {

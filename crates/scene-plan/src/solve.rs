@@ -7,6 +7,8 @@ pub type Told<T> = Result<T, String>;
 
 /// How near somebody stands to what they stand at, and how wide they are.
 const BODY: f64 = 0.22;
+/// A seat this long is for two.
+pub(crate) const WIDE: f64 = 1.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -125,7 +127,8 @@ pub enum Put {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum To {
-    On(String),
+    /// `end`: of a wide seat, the left or the right one.
+    On { of: String, end: Option<Dir> },
     Beside { of: String, side: Option<Dir> },
     At(Spot),
     Outside,
@@ -566,7 +569,7 @@ impl Solver<'_> {
     fn placed(&mut self, name: &str, go: &Go, mates: &[String]) -> Told<Placed> {
         let mut to = go.to.clone().unwrap_or(To::At([0.; 2]));
         let mut pose = go.pose.unwrap_or(Pose::Stands);
-        if let To::On(of) = &to {
+        if let To::On { of, end } = &to {
             self.known(of, name)?;
             if self.is_person(of) {
                 return Err(format!("{name} is on {of}, but that's a person."));
@@ -579,11 +582,18 @@ impl Solver<'_> {
             if pose == Pose::Sits && high > 1.1 {
                 to = To::Beside { of: of.clone(), side: None };
             } else {
-                // Its middle, or beside who's there already.
-                let side = (under.size[0] / 2. - 0.25 - 0.05).max(0.);
-                let there = |x: f64| [under.at[0] + x, under.at[1]];
+                // On a wide seat they sit at an end, so that there's room for another; else in its middle, or beside who's there already.
+                let sits = pose == Pose::Sits;
+                let side = (under.size[0] / 2. - if sits { 0.17 } else { 0.25 } - 0.05).max(0.);
+                let sideways = under.turn.to_radians().sin().abs() > 0.7;
+                let there = |x: f64| if sideways { [under.at[0], under.at[1] + x] } else { [under.at[0] + x, under.at[1]] };
+                let places = match end {
+                    _ if !sits || under.size[0].max(under.size[1]) < WIDE => [0., -side, side],
+                    Some(Dir::Right) => [side, -side, 0.],
+                    _ => [-side, side, 0.],
+                };
                 let empty = |x: &f64| !self.people.iter().any(|(held, body)| held != name && !body.gone && near(body.spot, there(*x)) < 0.5);
-                let x = [0., -side, side].into_iter().find(empty).unwrap_or(0.);
+                let x = places.into_iter().find(empty).unwrap_or(0.);
                 let stool = under.size[0] <= 0.55 && under.size[1] <= 0.55 && high <= 0.8;
                 let z = if pose == Pose::Sits && high > 0.6 && !stool { under.z + 0.45 } else { under.top() };
                 return Ok(Placed { spot: there(x), z, pose, seat: false });
@@ -605,7 +615,7 @@ impl Solver<'_> {
                     return Ok(Placed { spot: self.free(at, name, vec![]), z, pose, seat });
                 }
                 Some((held, thing)) if pose == Pose::Sits && thing.size[2] <= 1.1 && thing.size[0] < 1. => {
-                    return self.placed(name, &Go { to: Some(To::On(held)), ..go.clone() }, mates);
+                    return self.placed(name, &Go { to: Some(To::On { of: held, end: None }), ..go.clone() }, mates);
                 }
                 Some((held, _)) => to = To::Beside { of: held, side: None },
             }

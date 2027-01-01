@@ -1,4 +1,4 @@
-//! Twelve stories told by hand, as calls: what each answers, and where everybody and everything is as each shot begins and ends (`stories.json`, from
+//! Eighteen stories told by hand, as calls: what each answers, and where everybody and everything is as each shot begins and ends (`stories.json`, from
 //! the JavaScript pattern); and calls that are refused, or go through though they're loosely said.
 use scene::{Pose, Scene};
 use scene_plan::film::Cast;
@@ -24,12 +24,6 @@ fn told(says: &str) -> String {
     let elsewhere = [" is in ", " isn't in ", " aren't in "].into_iter().filter_map(about).min();
     let rest = next.into_iter().chain(elsewhere).min().map_or("", |at| &after[at..]);
     format!("{} {}", before.trim(), rest.trim()).trim().to_owned()
-}
-
-/// An answer without whom somebody faces.
-fn gazeless(says: &str) -> String {
-    let Some((before, after)) = says.split_once(", faces ") else { return says.to_owned() };
-    format!("{before}{}", &after[after.find([',', '.']).unwrap_or(after.len())..])
 }
 
 /// A call as an edit of what's kept.
@@ -83,7 +77,7 @@ fn compared(id: &str, shots: &[Shot], theirs: &Value, wrong: &mut Vec<String>) -
 }
 
 #[test]
-fn twelve_stories_are_told_as_the_pattern_tells_them() {
+fn eighteen_stories_are_told_as_the_pattern_tells_them() {
     let all: Value = serde_json::from_str(include_str!("stories.json")).unwrap();
     let (mut wrong, mut places) = (vec![], 0);
     for story in all["stories"].as_array().unwrap() {
@@ -92,11 +86,6 @@ fn twelve_stories_are_told_as_the_pattern_tells_them() {
         for (n, one) in story["calls"].as_array().unwrap().iter().enumerate() {
             let theirs = told(one["says"].as_str().unwrap());
             let ours = told(&kept(&mut plan, one));
-            // Whom they were told to look at is named, where the pattern may name somebody else who stands that way.
-            let (ours, theirs) = match one["args"]["facing"].as_str() {
-                Some(facing) if ours.contains(&format!(", faces {facing}")) => (gazeless(&ours), gazeless(&theirs)),
-                _ => (ours, theirs),
-            };
             // Qwen4 took "isn't in any place yet or any more" for somebody who hadn't got out.
             let same = ours == theirs || one["name"] == "leave" && ours.contains(" has gone out of ") && theirs.ends_with(" isn't in any place yet or any more.");
             if !same {
@@ -116,7 +105,7 @@ fn twelve_stories_are_told_as_the_pattern_tells_them() {
 fn what_cannot_be_done_is_said_and_what_is_loosely_said_goes_through() {
     let all: Value = serde_json::from_str(include_str!("stories.json")).unwrap();
     let mut wrong = vec![];
-    for one in all["spoiled"].as_array().unwrap().iter().chain(all["eased"].as_array().unwrap()) {
+    for one in ["spoiled", "eased", "seats"].iter().flat_map(|kind| all[*kind].as_array().unwrap()) {
         let mut plan = Plan::default();
         let last = one["calls"].as_array().unwrap().iter().map(|call| kept(&mut plan, call)).last().unwrap();
         let (ours, theirs) = (told(&last), told(one["last_says"].as_str().unwrap()));

@@ -66,7 +66,7 @@ fn put(v: &Value) -> Put {
 
 fn go(v: &Value) -> Go {
     let to = match (text(&v["on"]), text(&v["at"])) {
-        (Some(of), _) => Some(To::On(of)),
+        (Some(of), _) => Some(To::On { of, end: side(&v["end"]) }),
         (None, Some(of)) if of == "outside" => Some(To::Outside),
         (None, Some(of)) => Some(To::Beside { of, side: side(&v["side"]) }),
         (None, None) => v["at"].is_array().then(|| To::At(two(&v["at"]))),
