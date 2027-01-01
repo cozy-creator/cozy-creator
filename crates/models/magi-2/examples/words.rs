@@ -1,3 +1,4 @@
+//! FIRST=n: only so many characters of each, to a whole word. ROOM_GIB.
 //! On the check branch only: words <store> <local/name> <out> <prompt file>...: what the package would read, on the processor. Writes <out>/<n>.f32 [words, width]; 0 is what isn't wanted.
 use std::future::{Future, IntoFuture};
 use std::pin::pin;
@@ -32,9 +33,11 @@ fn main() {
     let after = mounted.declared_layers as u32 - 3;
     println!("{} layers, {} kept, read after block {after}, width {}", mounted.declared_layers, mounted.retained_layers, mounted.hidden_size);
     let asked = std::iter::once(generate::NOT_WANTED.trim().to_owned()).chain(args[4..].iter().map(|f| caption::compact(std::fs::read_to_string(f).unwrap().trim())));
+    let of = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
     for (n, text) in asked.enumerate() {
+        let text = of("FIRST").map_or(text.clone(), |n| text.split_inclusive(' ').scan(0, |at, word| { *at += word.len() as u64; (*at <= n).then_some(word) }).collect::<String>().trim_end().to_owned());
         std::fs::write(format!("{}/{n}.txt", args[3]), &text).unwrap();
-        let budget = HardwareBudget { usable_vram_bytes: 40 << 30, vram_cap_bytes: None, steps: 1 };
+        let budget = HardwareBudget { usable_vram_bytes: of("ROOM_GIB").unwrap_or(40) << 30, vram_cap_bytes: None, steps: 1 };
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), RequestSpec::new(1, OperationId::new("magi-2", "words"), budget));
         session.rebind_weights(Arc::clone(&weights));
         let mut host = SessionRequestHost::new(&mut session).with_resolver(weights.as_ref()).with_slot_config_json("text_encoder", mounted.config_json.clone()).with_tokenizer("text_encoder", mounted.tokenizer.clone());

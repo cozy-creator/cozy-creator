@@ -6,22 +6,16 @@ on:
 permissions:
   contents: read
 jobs:
-  words:
+  real:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with: { cache-on-failure: true }
-      - run: cargo build --release -p magi-2 --example words 2>&1 | grep -A14 -E '^error' | head -80; cargo build --release -p tensorfs-tools --bin tfs 2>&1 | grep -A14 -E '^error' | head -40; ls target/release/examples/words target/release/tfs; df -h / /mnt; nproc; free -g | head -2
+        with: { cache-on-failure: true, shared-key: words }
+      - run: cargo build --release -p magi-2 --example words 2>&1 | grep -A14 -E '^error' | head -80; cargo build --release -p tensorfs-tools --bin tfs 2>&1 | grep -A14 -E '^error' | head -40; ls target/release/examples/words target/release/tfs
       - run: |
-          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
-          uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy safetensors transformers tokenizers accelerate loguru pydantic einops
-          set -e; git clone -q https://github.com/SandAI-org/MAGI-2-preview /tmp/up && git -C /tmp/up checkout -q f68a0f9; mkdir -p /tmp/q /tmp/maker /tmp/ours /tmp/ours-q8; cd /tmp/q; H=https://huggingface.co M=Qwen/Qwen3.5-0.8B
-          for f in $(curl -s $H/api/models/$M/tree/main | grep -oE '"path":"[^"]+\.(json|safetensors|txt|jinja)"' | cut -d'"' -f4); do curl -fsSL --retry 5 -o $f $H/$M/resolve/main/$f; done; ls -la; cd - > /dev/null
-          /tmp/v/bin/python toy/words.py /tmp/up /tmp/q /tmp/maker toy/captions/{dancers.json,cliff.json,bicycle.json,plain.txt}
-      - run: |
-          T="target/release/tfs --store /tmp/store"; $T import /tmp/q --name local/q 2>&1 | tail -3; $T inspect local/q 2>&1 | grep -iE 'component|arch|name' | head -6; C=$($T inspect local/q 2>&1 | grep -oE 'text_encoder|language_model|model' | head -1)
-          $T quantize local/q --scheme ggml.q8_0 --name local/q8 2>&1 | tail -3
-          for x in "q ours" "q8 ours-q8"; do set -- $x; RUST_BACKTRACE=1 timeout 3000 target/release/examples/words /tmp/store local/$1 /tmp/$2 toy/captions/{dancers.json,cliff.json,bicycle.json,plain.txt} 2>&1 | tail -25; done
-          /tmp/v/bin/python toy/words.py --compare /tmp/maker /tmp/ours /tmp/ours-q8
+          mkdir -p /tmp/g /tmp/real; curl -fsSL --retry 5 -C - -o /tmp/g/Qwen3.5-27B-Q8_0.gguf https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/resolve/main/Qwen3.5-27B-Q8_0.gguf; ls -la /tmp/g; T="target/release/tfs --store /tmp/store"; $T import /tmp/g --name local/q8 2>&1 | tail -2; truncate -s 0 /tmp/g/*.gguf; df -h / | tail -1
+          ( while sleep 60; do echo "$(date +%T) $(free -m | sed -n 2p) $(ls /tmp/real | tr '\n' ' ')"; done ) &
+          export FIRST=150 ROOM_GIB=8; RUST_BACKTRACE=1 timeout 18000 target/release/examples/words /tmp/store local/q8 /tmp/real toy/captions/{dancers.json,cliff.json} 2>&1 | tail -25; ls -la /tmp/real
+      - run: pip install -q numpy; python3 toy/words.py --kept toy/kept /tmp/real

@@ -11,6 +11,11 @@ if sys.argv[1] == "--compare":
             said.append(f"{o.name}: text {'the same' if same else 'NOT THE SAME'}, " + (f"{len(x)} tokens, NOT THE SAME NUMBER" if len(x) != len(w) else f"{off(x)}, without the first token {100 * np.linalg.norm((x - w)[1:]) / np.linalg.norm(w[1:]):.3f} %, worst token {100 * (np.linalg.norm(x - w, axis=1) / np.linalg.norm(w, axis=1)).max():.2f} %"))
         print(f"WORDS {n}, {len(w)} tokens: " + "; ".join(said))
     sys.exit()
+if sys.argv[1] == "--kept":
+    for f in sorted(pathlib.Path(sys.argv[2]).glob("*.f32")):
+        w = np.fromfile(f, np.float32).reshape(-1, 5120); x = np.fromfile(pathlib.Path(sys.argv[3]) / f.name, np.float32).reshape(-1, 5120); n = min(len(w), len(x) - 2); x, w = x[:n], w[:n]; each = 100 * np.linalg.norm(x - w, axis=1) / np.linalg.norm(w, axis=1)
+        print(f"KEPT {f.stem}: the first {n} tokens, {100 * np.linalg.norm(x - w) / np.linalg.norm(w):.2f} % off; a token's median {np.median(each):.2f}, worst {each.max():.2f} (token {each.argmax()}): {[round(float(e), 1) for e in each]}")
+    sys.exit()
 import torch; sys.path.insert(0, sys.argv[1]); src = open(sys.argv[1] + "/inference/pipeline/inference_engine.py").read(); i = src.index("NEGATIVE_PROMPT ="); import ast
 line = next(n for n in ast.parse(src).body if isinstance(n, ast.Assign) and n.targets[0].id == "DEFAULT_NEGATIVE_PROMPT"); none = eval(compile(ast.Expression(line.value), "upstream", "eval"), {})
 import importlib.util; spec = importlib.util.spec_from_file_location("q", sys.argv[1] + "/inference/model/qwen35.py"); q = importlib.util.module_from_spec(spec); spec.loader.exec_module(q)
