@@ -186,7 +186,8 @@ pub fn transformer<'g>(
         o.reshape(o.concat(&rows.collect::<Result<Vec<_>>>()?, 1)?, [branch.rows.total(), STREAMS, c.width])
     })?;
 
-    for layer in 0..c.layers {
+    // FIRST=n, on the check branch only: no more layers than that.
+    for layer in 0..std::env::var("FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(c.layers) {
         let outer = !c.has_experts(layer);
         let mut waiting = Vec::with_capacity(branches.len());
         streams = ops.block(layer, "block.layers", |b| {
