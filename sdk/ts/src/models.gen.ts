@@ -389,7 +389,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "magi-2-preview",
     function: "generate",
     title: "MAGI-2 Preview",
-    summary: "MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.",
+    summary: "MAGI-2 Preview: a video of 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -982,7 +982,7 @@ export interface Ltx25GenerateRequest {
   guide?: ModelMediaInput | null;
 }
 
-/** Request payload for `magi-2-preview/generate`: MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow. */
+/** Request payload for `magi-2-preview/generate`: MAGI-2 Preview: a video of 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow. */
 export interface Magi2PreviewGenerateRequest {
   prompt?: ModelPromptInput;
   duration_s?: number;

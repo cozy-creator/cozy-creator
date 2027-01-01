@@ -600,7 +600,7 @@ impl ModelRequest for Ltx25GenerateRequest {
     const TARGET: &'static str = "ltx-2.5/generate";
 }
 
-/// Request payload for `magi-2-preview/generate`: MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.
+/// Request payload for `magi-2-preview/generate`: MAGI-2 Preview: a video of 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Magi2PreviewGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
