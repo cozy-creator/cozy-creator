@@ -142,8 +142,9 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
-        for (name, prompt) in [("Quay", "A quay at dawn."), ("Pier", "<after:Quay> She walks along a pier."), ("Boat", "<after:Quay> A boat puts out.")] {
-            film.asks(Method::POST, "assets", json!({"name": name, "exact": true, "kind": "video", "tool": "minimax-h3/generate", "fields": {"prompt": prompt}})).await;
+        // By its model's name alone as well, as the page and the assistant say it.
+        for (name, tool, prompt) in [("Quay", "minimax-h3/generate", "A quay at dawn."), ("Pier", "minimax-h3", "<after:Quay> She walks along a pier."), ("Boat", "minimax-h3/generate", "<after:Quay> A boat puts out.")] {
+            film.asks(Method::POST, "assets", json!({"name": name, "exact": true, "kind": "video", "tool": tool, "fields": {"prompt": prompt}})).await;
         }
         let files = |sent: &Value| sent["prompt"]["references"].as_array().map(|all| all.iter().map(|one| one["file"].clone()).collect::<Vec<_>>()).unwrap_or_default();
         // Nothing of Quay is there: it's made without, and its model is told nothing of it.

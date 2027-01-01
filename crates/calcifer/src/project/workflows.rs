@@ -240,10 +240,11 @@ impl Doc {
         let (role, name) = graph::strip_role(raw);
         let (j, _) = self.mentioned(i, raw)?;
         let of = &self.assets[j];
-        if of.text.is_some() {
+        let read = graph::mention(raw);
+        // What a shot comes after is no word of its model's.
+        if of.text.is_some() || read.is_some_and(|read| read.comes_after()) {
             return None;
         }
-        let read = graph::mention(raw);
         let still = read.is_some_and(|read| read.span.is_some_and(graph::Span::is_single_frame) || read.part.is_some());
         let kind = if of.character().is_some() { "character" } else if still { "image" } else { of.kind.as_str() };
         Some(Mentioned { prefix: (!role.is_reference()).then(|| &raw[..raw.len() - name.len() - 1]), name, kind })
