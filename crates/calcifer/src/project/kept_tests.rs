@@ -250,7 +250,7 @@ fn what_was_kept_goes_with_its_box() {
 }
 
 /// What the assistant was shown of a film and nobody kept stays with the chat while the film is there, and goes with it, also what the last search
-/// found. What somebody put into a box of its own is that box's.
+/// found. It stays while another box has the same film, and if it's kept in a box of its own or with another take.
 #[test]
 fn a_moment_that_a_chat_was_shown_goes_with_its_film() {
     if without_ffmpeg() { return }
@@ -258,16 +258,25 @@ fn a_moment_that_a_chat_was_shown_goes_with_its_film() {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
         let folder = &film.project.folder;
-        let (robot, lamp, last) = (other_at(root.path(), "green"), other_at(root.path(), "blue"), other_at(root.path(), "red"));
-        let all = [&robot, &lamp, &last];
+        let (robot, lamp, last, wooden) = (other_at(root.path(), "green"), other_at(root.path(), "blue"), other_at(root.path(), "red"), other_at(root.path(), "white"));
+        let all = [&robot, &wooden, &lamp, &last];
         quay(&film).await;
         film.asks(Method::POST, "assets", json!({"name": "chat", "exact": true, "kind": "text", "tool": super::chat_tests::TOOL, "fields": {}})).await;
-        for (n, query, picture) in [(1, "the robot", &robot), (2, "the lamp", &lamp), (3, "the crane", &last)] {
+        for (n, query, picture) in [(1, "the robot", &robot), (2, "the lamp", &lamp), (3, "the crate", &wooden), (4, "the crane", &last)] {
             a_chat_finds(&film, n, query, u64::from(n) + 1, picture).await;
         }
-        film.asks(Method::POST, "assets", json!({"name": "Robot", "exact": true, "kind": "image"})).await;
-        let own = folder::Version { number: 1, files: [("image".to_owned(), folder::hash(&robot).unwrap())].into(), ..Default::default() };
-        folder.update_lock(|lock| lock.asset_mut("Robot", "image").list(own)).unwrap();
+        // The robot in a box of its own, the crate kept with a take of another film, and Quay's film in a second box.
+        let another = root.path().join("another.mp4");
+        filmed(&another, "testsrc=", 5);
+        let another = folder.keep(&another).unwrap();
+        for (name, kind) in [("Robot", "image"), ("Dock", "video"), ("Pier", "video")] { film.asks(Method::POST, "assets", json!({"name": name, "exact": true, "kind": kind})).await; }
+        folder.update_lock(|lock| {
+            let take = |kind: &str, file: String| folder::Version { number: 1, files: [(kind.to_owned(), file)].into(), ..Default::default() };
+            lock.asset_mut("Robot", "image").list(take("image", folder::hash(&robot).unwrap()));
+            let said = serde_json::from_value(json!({"query": "the crate", "picture": folder::hash(&wooden).unwrap()})).unwrap();
+            lock.asset_mut("Dock", "video").list(folder::Version { metadata: [("crate".to_owned(), said)].into(), ..take("video", another) });
+            lock.asset_mut("Pier", "video").list(take("video", folder::hash(&film.clip).unwrap()));
+        }).unwrap();
         let ends = |now: i64| {
             purge::purge(folder, now).unwrap();
             let lock = folder.lock().unwrap();
@@ -275,15 +284,17 @@ fn a_moment_that_a_chat_was_shown_goes_with_its_film() {
             (all.map(|picture| has(&film, picture)), all.map(|picture| gone.contains(&folder::hash(picture).unwrap())))
         };
         let over = super::now_ms() + purge::window_ms() + 1;
-        assert_eq!(ends(over), ([true; 3], [false; 3]), "the film is there");
+        assert_eq!(ends(over), ([true; 4], [false; 4]), "the film is there");
         film.asks(Method::DELETE, "assets/Quay", json!({})).await;
-        assert_eq!(ends(super::now_ms()), ([true; 3], [false; 3]), "Undo can bring it back");
-        assert_eq!(ends(super::now_ms() + purge::window_ms() + 1), ([true, false, false], [false, true, true]));
+        assert_eq!(ends(super::now_ms() + purge::window_ms() + 1), ([true; 4], [false; 4]), "Pier has the same film");
+        film.asks(Method::DELETE, "assets/Pier", json!({})).await;
+        assert_eq!(ends(super::now_ms()), ([true; 4], [false; 4]), "Undo can bring it back");
+        assert_eq!(ends(super::now_ms() + purge::window_ms() + 1), ([true, true, false, false], [false, false, true, true]));
         let said = |n: u8| json!(super::chat::view(folder, &folder.lock().unwrap(), "chat", &super::chat_tests::id_of(n), &[], None).unwrap().messages).to_string();
         assert!(said(2).contains("The picture was deleted.") && !said(2).contains(&folder::hash(&lamp).unwrap()), "{}", said(2));
         assert!(said(1).contains(&folder::hash(&robot).unwrap()) && !said(1).contains("was deleted"), "{}", said(1));
         let marked = folder.document().unwrap().unwrap().purged_files(&[]).unwrap();
-        assert!(marked.contains(&folder::hash(&film.clip).unwrap()) && !marked.contains(&folder::hash(&robot).unwrap()), "{marked:?}");
+        assert!(marked.contains(&folder::hash(&film.clip).unwrap()) && [&robot, &wooden].into_iter().all(|picture| !marked.contains(&folder::hash(picture).unwrap())), "{marked:?}");
         film.api.down().await.unwrap();
     });
 }
