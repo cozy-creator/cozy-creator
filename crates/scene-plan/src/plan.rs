@@ -329,7 +329,9 @@ impl Plan {
     /// What shot `name`'s picture shows at second `t` of it, below 0 from its end. None: nobody and nothing that it's to show is there.
     fn sight(shots: &[tell::Shot], name: &str, t: f64) -> Option<String> {
         let at = shots.iter().position(|shot| shot.name == name)?;
-        let filmed = camera::cameras(&shots[..=at]).pop()??;
+        // A camera goes by the one before it in the same place, and by none further back.
+        let first = (1..=at).rev().find(|i| shots[*i].place != shots[i - 1].place).unwrap_or(0);
+        let filmed = camera::cameras(&shots[first..=at]).pop()??;
         let t = if t < 0. { f64::from(shots[at].seconds) + t } else { t };
         camera::sight(&shots[at], &filmed, t).filter(|_| !filmed.lost)
     }

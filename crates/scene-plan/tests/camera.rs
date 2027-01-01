@@ -57,7 +57,7 @@ fn the_cameras_show_as_much_as_the_patterns() {
 fn what_the_picture_shows_is_said() {
     let calls = json!([
         {"name": "new_place", "args": {"name": "Shed", "kind": "small_room", "light": "dusk"}},
-        {"name": "put_thing", "args": {"name": "bench", "kind": "workbench", "place": "Shed", "where": "in the middle"}},
+        {"name": "put_thing", "args": {"name": "bench", "kind": "table", "place": "Shed", "where": "in the middle"}},
         {"name": "put_person", "args": {"name": "Petra", "place": "Shed", "where": "behind", "of": "bench", "pose": "stands", "facing": "us"}},
     ]);
     let plan = told(&calls);
