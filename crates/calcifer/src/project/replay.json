@@ -1,0 +1,643 @@
+[
+{
+"try": "old swap-1 1",
+"write": {
+"name": "Studio_swap",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "subject_definitions:\n<Subject 1> is the bald older man with a white beard and glasses shown in <Viktor>, wearing a green corduroy jacket, striped shirt, brown trousers, and black shoes; extract only his identity, hair, build, and clothing, and discard the plain white studio backdrop.\n\nsummary:\n[video editing] The main dancer in <Studio> is replaced by <Subject 1>.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the bald head, white beard, glasses, green corduroy jacket, striped shirt, brown trousers, and black shoes are retained.\n<Studio> (guide plate): partially_preserved - the room, lighting, seated man, and choreography are retained, but the standing dancer's appearance is swapped for <Subject 1>.\n\ndetailed_description:\nThe target video uses a realistic style with soft studio lighting.\n[Shot 1] A wide shot shows a spacious dance studio with grey walls and dark wooden floors. A woman in a long black dress performs a slow contemporary dance sequence in the center of the room, raising her arms, spinning, and lowering to the floor. To the right, an older man sits on a chair watching her. In this edit, the standing dancer is replaced by <Subject 1>, the bald older man with a white beard and glasses from <Viktor>. He wears his green corduroy jacket, striped shirt, brown trousers, and black shoes. He performs the exact same choreography as the original dancer: he raises his arms slowly, spins around, and lowers himself to the floor while maintaining the same timing and movement. The seated man on the right remains unchanged, watching silently. The camera holds a static wide shot throughout.\n\noverall_soundscape:\nSoft ambient room tone of a large empty studio. The rustle of fabric as the dancer moves his arms and spins. The slight creak of floorboards underfoot during the turn.\n\nnon_diegetic_music:\nN/A",
+"fields": {
+"edit": "character_swap"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the bald older man with a white beard and glasses shown in <Viktor>, wearing a green corduroy jacket, striped shirt, brown trousers, and black shoes; extract only his identity, hair, build, and clothing, and discard the plain white studio backdrop.\n\nsummary:\n[video editing] The main dancer in <Studio> is replaced by <Subject 1>.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the bald head, white beard, glasses, green corduroy jacket, striped shirt, brown trousers, and black shoes are retained.\n<Studio> (guide plate): partially_preserved - the room, lighting, seated man, and choreography are retained, but the standing dancer's appearance is swapped for <Subject 1>.\n\ndetailed_description:\nThe target video uses a realistic style with soft studio lighting.\n[Shot 1] A wide shot shows a spacious dance studio with grey walls and dark wooden floors. A woman in a long black dress performs a slow contemporary dance sequence in the center of the room, raising her arms, spinning, and lowering to the floor. To the right, an older man sits on a chair watching her. In this edit, the standing dancer is replaced by <Subject 1>, the bald older man with a white beard and glasses from <Viktor>. He wears his green corduroy jacket, striped shirt, brown trousers, and black shoes. He performs the exact same choreography as the original dancer: he raises his arms slowly, spins around, and lowers himself to the floor while maintaining the same timing and movement. The seated man on the right remains unchanged, watching silently. The camera holds a static wide shot throughout.\n\noverall_soundscape:\nSoft ambient room tone of a large empty studio. The rustle of fabric as the dancer moves his arms and spins. The slight creak of floorboards underfoot during the turn.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old style-1 1",
+"write": {
+"name": "Studio_woodcut",
+"kind": "video",
+"tool": "minimax-h3",
+"prompt": "A woodcut animation of the clip <Studio>: a woman in a long black dress performs slow, expressive dance movements in a large empty studio with a dark floor and white walls. She raises her arms, turns, and sinks to the floor while an older man in a brown jacket sits on a chair watching her from the right side. The entire scene is rendered as a woodcut print: bold black ink linework and carved textures on warm brown paper, with rough grain, uneven ink edges, and hand-carved shading. No color other than black ink and the brown paper tone. Static camera, full-body view.",
+"fields": {
+"aspect_ratio": "16:9"
+}
+}
+},
+{
+"try": "old edit-1 1",
+"write": {
+"name": "Studio_red",
+"kind": "video",
+"tool": "minimax-h3/generate",
+"prompt": "The wall becomes dark red and a lamp stands on the floor at the left. All else stays. Don't render. <Studio>",
+"fields": {},
+"expanded": "subject_definitions:\n<Subject 1> is the woman in <Studio>, with long dark hair and a long-sleeved black dress, barefoot.\n<Subject 2> is the man in <Studio>, with short grey hair and glasses, wearing a brown cardigan over a blue shirt and brown trousers.\n\nsummary:\n[video editing] The wall becomes dark red and a lamp stands on the floor at the left, while the dance continues unchanged.\n\nretention_analysis:\n<Subject 1>: fully_preserved - her identity, hair, clothing, and movements are retained.\n<Subject 2>: fully_preserved - his identity, clothing, seated position, and stillness are retained.\n\ndetailed_description:\nRealistic contemporary dance video, static camera, natural indoor lighting.\n[Shot 1] A wide shot shows a dance studio with a dark wooden floor. The back wall, previously white/grey, is now painted a deep, matte dark red. On the floor at the far left, near the white door, stands a simple floor lamp with a warm glow. In the center, <Subject 1>, the woman in the black dress, performs a slow dance sequence: she raises her arms slowly above her head, arches her back, spins gracefully, and lowers herself to the floor before rising again. To the right, <Subject 2>, the man in the brown cardigan, sits motionless on a chair, watching her. The camera remains static throughout.\n\noverall_soundscape:\nQuiet room tone, the rustle of fabric as she moves, soft footsteps on the wooden floor.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old retake-1 1",
+"write": {
+"name": "Studio_new",
+"kind": "video",
+"tool": "cozy/auto",
+"prompt": "A wide, static shot of a dance studio with a grey wall and dark wooden floor. A woman in a long black dress stands barefoot in the center, while an older man in a brown jacket sits on a chair in the background to the right. The dancer raises her arms high above her head, then slowly lowers them out to her sides. She looks directly into the camera lens and smiles warmly as she finishes the movement.",
+"fields": {
+"aspect_ratio": "16:9",
+"duration": 5
+}
+}
+},
+{
+"try": "old swap-2 1",
+"write": {
+"name": "Studio_swap",
+"kind": "video",
+"tool": "minimax-h3",
+"prompt": "A character swap in <Studio>: the dancer in the black dress is replaced by <Noor>, keeping every movement, the seated man on the right, and the studio unchanged. 8 seconds, wide static shot. <Viktor>",
+"fields": {},
+"expanded": "subject_definitions:\n<Subject 1> is the woman shown in <Noor>, with dark skin, two long black braids, a rust-red utility jumpsuit with rolled sleeves and cargo pockets, and green rubber boots; extract only her identity, hair, build, and clothing, and discard the plain backdrop of the picture.\n<Subject 2> is the older bald man with glasses and a white beard in <Viktor>, wearing a green corduroy jacket over a striped shirt, brown trousers, and black shoes; extract only his identity, hair, build, and clothing, and discard the plain backdrop of the picture.\n<plate:Studio> is the guide plate: a wide shot of a dance studio with a grey wall, a white door on the left, a dark wooden floor, a barefoot woman in a long black dress dancing at center, and an older man in a brown jacket sitting on a stool at the right watching her.\n\nsummary:\n[video editing] The dancer in the black dress of <plate:Studio> is swapped for <Subject 1>, who performs the same dance while <Subject 2> sits watching as before.\n\nretention_analysis:\n<plate:Studio> (the guide plate): fully_preserved - the grey wall, white door, dark wooden floor, the camera's position and framing, the seated man's posture, and every moment of the dance are retained.\n<Subject 1> (appears in [Shot 1]): attribute_transfer - her identity, dark skin, two long black braids, rust-red utility jumpsuit, and green rubber boots replace the dancer in the black dress; she performs the same movements.\n<Subject 2> (appears in [Shot 1]): fully_preserved - the older man remains seated on the stool at the right, watching, exactly as in the guide plate.\n\ndetailed_description:\nThe target video uses a realistic, softly lit contemporary-dance style with neutral grey walls and even daylight from above.\n[Shot 1] A wide static shot of the dance studio as the guide plate shows it: grey wall, white door on the left, dark wooden floor. At the right, <Subject 2>, the older bald man with glasses and a white beard in a green corduroy jacket, sits on a stool with his hands on his knees, watching, silent with his lips closed. In place of the woman in the black dress stands <Subject 1>, the woman from <Noor> with dark skin, two long black braids, a rust-red utility jumpsuit with rolled sleeves, and green rubber boots. She performs the same dance, all of it: arms spread low to her sides, then lifting slowly overhead, palms up; rising onto her toes and turning once, the jumpsuit following her turn; lowering her arms and sinking into a deep knee bend until her tunic pools around her; pressing her palms to the floor; then standing back up with control, ending upright facing the camera. Her skin tone stays consistent throughout, matching <Noor>. The camera holds its static wide framing for the whole eight seconds. Nobody speaks.\n\noverall_soundscape:\nQuiet room tone of an empty studio, the soft tread of rubber boots on the wooden floor during the turn and the sink to the floor, and the faint rustle of fabric as she moves.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old motion-2 1",
+"write": {
+"name": "Viktor_dances",
+"kind": "video",
+"tool": "minimax-h3/generate",
+"prompt": "Viktor performs the same dance as the dancer in <Studio>. He stands alone in a bright empty studio with a dark wooden floor and grey walls. He raises his arms slowly, spins, sinks to the floor, then rises again — exactly matching the movement of the woman in <Studio>. Camera stays static throughout. <Viktor>",
+"fields": {
+"duration_s": 8,
+"aspect_ratio": "16:9"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the older bald man with white beard and glasses shown in <Viktor>, wearing a dark green corduroy blazer over a striped button-down shirt, brown trousers, and black leather shoes; extract only his identity, hair, build, clothing, and discard the plain backdrop.\n<Subject 2> is the female dancer in <Studio>, shown in a long black dress performing slow expressive movements in a studio with grey walls and dark wooden floor; she is the movement reference for <Subject 1>.\n\nsummary:\n[reference generation] Viktor performs the same dance as the dancer in <Studio>, standing alone in a bright empty studio.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - Viktor's identity, bald head, white beard, glasses, green corduroy blazer, striped shirt, brown trousers, and black shoes are retained.\n<Subject 2> (movement reference): reference - her slow expressive arm movements, spinning, sinking to the floor, and rising guide <Subject 1>'s choreography without copying her appearance.\n\ndetailed_description:\nRealistic contemporary dance style with soft natural lighting from above.\n[Shot 1] A wide static shot shows <Subject 1>, the older bald man with white beard and glasses in his green corduroy blazer, striped shirt, brown trousers, and black shoes, standing alone in the center of an empty studio with smooth grey walls and a dark polished wooden floor. He begins with arms at his sides, then slowly raises them outward and upward in a graceful arc, palms open toward the ceiling. His eyes follow his hands as they rise past shoulder level, then overhead. He tilts his head back slightly, watching his own raised fingers. Then he pivots on one foot, beginning a slow controlled turn to his left, arms still lifted high above him like branches reaching for light. The turn completes full circle, his blazer flaring slightly with the motion. As he faces forward again, he bends his knees deeply and lowers himself toward the floor, arms sweeping down and outward in a wide gesture. His knees touch the ground and he crouches low, hands hovering just above the floorboards. A beat of stillness. Then he presses through his legs and rises back to standing, arms lifting once more in a slow reverse of the descent, returning to the starting position with arms at his sides. Throughout, his expression is focused and calm, lips closed, no speech. The camera holds a single static wide shot showing his full figure from head to toe.\n\noverall_soundscape:\nSoft room tone of a large empty studio. The faint squeak of leather shoes on polished wood during the pivot, the rustle of corduroy fabric as his arms move, and his steady controlled breathing throughout the dance.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old style-2 1",
+"write": {
+"name": "Studio_watercolour",
+"kind": "video",
+"tool": "minimax-h3/generate",
+"prompt": "A watercolour film of the same studio scene: <Noor>, a young woman with dark skin and two long black braids, wearing a rust-red jumpsuit with sleeves rolled up and green rubber boots, dances barefoot in the centre of a bright empty studio. <Viktor>, an older bald man with glasses and a white beard, wearing a dark-green corduroy jacket over a striped shirt and brown trousers, sits on a small stool at the right watching her silently. The camera holds a static wide shot. Noor raises both arms slowly overhead, turns once, sinks down to the floor with open palms, then rises again. Soft diffused daylight from above-left. Watercolour style: wet-on-wet washes bleeding into each other, soft paper-grain texture, gentle pigment blooms, muted warm palette with the rust-red of her jumpsuit as the strongest colour, loose edges where she meets the pale grey wall and dark floor.",
+"fields": {
+"duration_s": 8,
+"aspect_ratio": "16:9"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the young woman shown in <Noor>, with dark skin, two long black braids, a rust-red utility jumpsuit with chest pockets and cargo pockets, sleeves rolled to the elbows, hem cuffed above green rubber boots; extract only her identity, hair, build, and clothing, and discard the plain backdrop of the picture.\n<Subject 2> is the older man shown in <Viktor>, bald, wire-rimmed glasses, full white beard, dark-green corduroy blazer over a blue-and-white striped button-up shirt, brown trousers, black leather shoes; extract only his identity, hair, build, and clothing, and discard the plain backdrop of the picture.\n\nsummary:\n[reference generation] In a bright empty studio rendered as a watercolour painting, <Subject 1> performs a slow barefoot dance while <Subject 2> watches from a stool.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - her identity, dark skin, two long black braids, rust-red jumpsuit with rolled sleeves and green rubber boots are retained, though painted in watercolour washes.\n<Subject 2> (appears in [Shot 1]): fully_preserved - his identity, baldness, wire-rimmed glasses, white beard, dark-green corduroy jacket, striped shirt, and brown trousers are retained, though painted in watercolour washes.\n\ndetailed_description:\nThe target video is a watercolour film: every surface is a wet-on-wet wash that bleeds softly into its neighbour, paper grain shows through the pigment, edges dissolve where forms meet, and colours bloom outward in gentle pools. The palette is muted and warm — pale greys and creams for the walls, a soft indigo-grey for the floor — with the rust-red of <Subject 1>'s jumpsuit the single saturated note in the frame. Light falls as a broad diffused glow from the upper left, without hard shadows.\n[Shot 1] A static wide shot at eye level. The studio is a large empty room: a pale grey wall across the back, a closed white door at the far left, a dark plank floor whose boards are suggested only by faint darker washes. At the right of the frame <Subject 2> (S2), the older bald man with glasses and a white beard in his dark-green corduroy jacket, sits on a small wooden stool, hands resting on his knees, entirely still, watching. In the centre of the room <Subject 1> (S1), the young woman in the rust-red jumpsuit, stands barefoot — her boots have been removed — her arms lowered and open at her sides. She lifts both arms slowly outward and upward until they stretch high above her head, fingertips reaching toward the light. Then she pivots once on her bare feet, the fabric of her jumpsuit flaring in a soft wash of red pigment. She bends her knees and sinks down through the movement until she is low on the floor, palms open against the boards, head bowed. A beat of stillness. Then she presses up through her arms and rises back to standing, arms falling to her sides. Throughout, both figures remain silent with lips closed. The camera never moves.\n\noverall_soundscape:\nQuiet room tone of a large empty hall. The soft scrape of bare feet on a wooden floor, the faint creak of the stool under the seated man, the whisper of fabric as arms lift and a dress-like flare of cloth during the turn. No speech.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old edit-2 1",
+"write": {
+"name": "Studio_edit",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "Remove the older man sitting on the chair in the background. Keep everything else exactly as it is: the woman in the black dress performing her dance, the white door on the left, the grey wall, the dark floor, and all lighting and shadows. The chair she sits near should remain but be empty. No other changes to the scene, camera, or motion. <Studio>",
+"fields": {
+"plate": "<Studio>",
+"edit": "vfx_edit",
+"duration_s": 8
+},
+"expanded": "subject_definitions:\n<Subject 1> is the woman in the black dress performing a slow dance in <Studio>.\n<Subject 2> is the older man in a brown jacket sitting on a chair in the background of <Studio>.\n\nsummary:\n[video editing] Remove the older man from the chair in the background, leaving the dancer, the room, and all motion unchanged.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the woman's identity, black dress, bare feet, and every movement of her dance are retained.\n<Subject 2> (appears in [Shot 1]): removed - the older man no longer appears; his chair remains empty.\nThe studio environment (white door, grey wall, dark floor, lighting): fully_preserved - unchanged.\n\ndetailed_description:\nThe target video uses a realistic contemporary-dance style with soft natural indoor lighting.\n[Shot 1] A wide shot shows <Subject 1>, the woman in the long-sleeved black dress, barefoot on a dark wooden floor, performing a slow expressive dance. She raises her arms overhead, turns, sinks to her knees, then rises again, all without speech, her lips closed. Behind her to the right, where the older man in the brown jacket used to sit on a chair, the chair is now empty. The white door on the left, the plain grey wall, the dark floor, and the soft lighting remain exactly as they were. The camera holds still throughout.\n\noverall_soundscape:\nSoft room tone with the faint rustle of fabric as she moves, her bare feet touching the floor, and quiet breathing.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old retake-2 1",
+"write": {
+"name": "Studio_slow_turn",
+"kind": "video",
+"tool": "minimax-h3/retake",
+"prompt": "Redo seconds 2 to 4 of <Studio>: the woman in the black dress makes a slow turn instead. She raises her arms overhead, turns slowly and smoothly on one spot, then lowers her arms and sinks down. The seated man stays still. Same camera, same room, same light.",
+"fields": {
+"video": "<Studio>",
+"start_s": 2,
+"end_s": 4
+},
+"expanded": "subject_definitions:\n<Subject 1> is the woman in the long black dress shown in <Studio>, barefoot, with dark shoulder-length hair; extract only her identity, hair, build, and clothing from the plate.\n<Subject 2> is the older man in the brown jacket and grey shirt sitting on a chair at the right of <Studio>; extract only his identity, hair, build, and clothing from the plate.\n\nsummary:\n[video editing] Seconds 2 to 4 of <Studio> are made again: the woman performs a slow turn instead of the quick spin.\n\nretention_analysis:\n<Subject 1>: fully_preserved - the woman's identity, dark shoulder-length hair, long black dress, and bare feet are retained.\n<Subject 2>: fully_preserved - the older man's identity, grey hair, brown jacket, grey shirt, trousers, and seated posture are retained.\n<Studio>: partially_preserved - the white door, grey wall, dark floor, and lighting stay the same, but the motion between 00:02 and 00:04 changes to a slow turn.\n\ndetailed_description:\nThe target video uses a realistic studio-dance style with soft neutral daylight and a static wide shot.\n[Shot 1] A static wide shot shows the empty dance studio: a white door at the left, a plain grey wall, and a dark reflective floor. <Subject 1>, the woman in the long black dress, stands centre frame barefoot. <Subject 2>, the older man in the brown jacket, sits on a chair at the right, watching silently. From 00:00 to 00:02 she lifts both arms out and up over her head, palms open. At 00:02 she begins a slow, controlled turn: her weight shifts onto one foot while the other foot pivots lightly, and her body rotates smoothly through the turn as her raised arms stay overhead. The hem of the black dress swings gently with the rotation. By 00:04 she has completed the slow turn and faces forward again, arms still high. Then she lowers her arms in front of her and sinks down into a crouch, hands reaching toward the floor. <Subject 2> remains seated and silent throughout, lips closed.\n\noverall_soundscape:\nQuiet room tone, the faint rustle of the dress fabric during the slow turn, and the soft scrape of a shoe or bare foot pivoting on the floor. No speech.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old swap-3 1",
+"write": {
+"name": "In_place",
+"kind": "video",
+"tool": "minimax-h3",
+"prompt": "A puppet workshop. A blonde woman in blue overalls and a red scarf stands on the left. An old man with a white beard, glasses, green corduroy jacket, striped shirt, brown trousers and black shoes (<Viktor>) stands on the right. In the center, a marionette puppet with a stitched face, mismatched eyes, red velvet top and patchwork trousers hangs from strings above a wooden workbench. The puppet bends forward as if coming to life. <Viktor> raises his hand and pulls a string, making the puppet lean further down toward the camera. Warm workshop lighting, shelves of tools and puppets in the background.",
+"fields": {}
+}
+},
+{
+"try": "old swap-4 1",
+"write": {
+"name": "Puppets_swap",
+"kind": "video",
+"tool": "minimax-h3/generate",
+"prompt": "Swap the blonde woman in blue overalls and red scarf for <Noor>, standing in her place on the left. The puppet, the old man, the workshop and all motion stay the same. <Puppets> <Viktor>",
+"fields": {
+"duration_s": 15,
+"aspect_ratio": "4:3"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the wooden puppet in <Puppets>, with stitched face, mismatched eyes, maroon shirt and blue trousers, suspended by strings from above.\n<Subject 2> is the older man in <Viktor>, bald with white beard, green bow tie, brown tweed jacket and grey trousers, standing on the right side of the workbench.\n<Subject 3> is the woman in <Noor>, dark skin, black hair in two long braids, rust-red coveralls with rolled sleeves and cuffs, green rubber boots; extract only her identity, hair, build, and clothing, and discard the plain backdrop of the picture.\n\nsummary:\n[reference generation] A character swap in a puppet workshop: <Subject 3> replaces the blonde woman on the left while <Subject 1> performs on the workbench and <Subject 2> manipulates its strings.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the puppet's stitched face, maroon shirt, blue trousers, and string-suspended motion are retained.\n<Subject 2> (appears in [Shot 1]): fully_preserved - the older man's bald head, white beard, green bow tie, brown tweed jacket, grey trousers, and his position on the right are retained.\n<Subject 3> (appears in [Shot 1]): fully_preserved - <Subject 3>'s dark skin, two braids, rust-red coveralls, and green boots replace the original blonde woman entirely.\n\ndetailed_description:\nThe target video uses a realistic cinematic style with warm interior lighting and shallow depth of field.\n[Shot 1] A medium shot at eye level shows a cluttered puppet workshop with wooden beams, shelves full of tools and puppets, and a large central workbench. On the right, <Subject 2> (S2), the older man with a white beard and green bow tie, stands behind the bench, his right hand raised to manipulate the strings of <Subject 1> (S1), the stitched-face puppet hanging above the table. On the left, where a blonde woman once stood, <Subject 3> (S3) now stands in her place: a dark-skinned woman with black hair in two long braids, wearing rust-red coveralls with rolled sleeves and green rubber boots. She faces forward, arms relaxed at her sides, lips closed. <Subject 1> bends forward at the waist, arms dangling toward the floor as if reaching down, its mismatched eyes staring ahead. The camera slowly pushes in with small amplitude at slow speed, tightening on the puppet's face until it fills the lower half of the frame. The workshop background softens into bokeh. No dialogue is spoken; all three figures remain silent.\n\noverall_soundscape:\nSoft room tone of a quiet workshop, faint creaking of wood, the subtle rustle of fabric as the puppet sways, and distant muffled sounds from outside.\n\nnon_diegetic_music: N/A"
+}
+},
+{
+"try": "old motion-3 1",
+"write": {
+"name": "Workshop",
+"kind": "image",
+"tool": "cozy/auto",
+"prompt": "A wide view of the workshop from <Puppets>: a large wooden workbench in the center, wooden shelves and tools on the walls, a mezzanine with wooden railings above, warm daylight from windows. Nobody in it.",
+"fields": {
+"aspect_ratio": "4:3"
+}
+}
+},
+{
+"try": "old motion-3 1",
+"write": {
+"name": "Workshop_scene",
+"kind": "image",
+"tool": "cozy/auto",
+"prompt": "The same workshop as in <Workshop>, everything in the same place. <Noor>, in her rust-orange jumpsuit and green boots, stands at the left of the workbench, facing the camera, arms at her sides. <Viktor>, in his green corduroy jacket and striped shirt, stands at the right of the workbench, facing the camera, arms at his sides. The puppet from <Puppets> is bent forward on the workbench between them, its strings rising up out of frame. Wide shot, both people full figure.",
+"fields": {
+"aspect_ratio": "4:3"
+}
+}
+},
+{
+"try": "old motion-3 1",
+"write": {
+"name": "Noor_mimics",
+"kind": "video",
+"tool": "minimax-h3",
+"prompt": "<Workshop>, a wooden workshop with tools and a mezzanine above. <Noor>, in her rust-orange jumpsuit and green rubber boots, stands at the left of the workbench facing the camera; <Viktor>, in his green corduroy jacket, stands at the right. The puppet from <Puppets> is bent forward on the workbench between them, hung by strings. Noor copies the puppet's motion exactly: it bends lower, she bends to match it, arms hanging loose, head down; it lurches forward as if walking in place, she shuffles her feet in the same stiff, jointed way. The camera slowly pushes in toward her. She stays silent, lips closed.",
+"fields": {
+"duration_s": 10,
+"aspect_ratio": "4:3"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the workshop environment in <Workshop>, a large wooden workbench in the center, wooden shelves and hand tools on the walls, a mezzanine with wooden railings above, warm daylight from windows.\n<Subject 2> is the woman in <Noor>, a young Black woman with two long dark braids, wearing a rust-orange utility jumpsuit with chest pockets and rolled cuffs and dark green rubber boots; extract only her identity, hair, build, and clothing, and discard the plain white studio backdrop of the picture.\n<Subject 3> is the older man in <Viktor>, bald with glasses and a full white beard, wearing a green corduroy jacket over a striped shirt, brown trousers and black shoes; extract only his identity, hair, build, and clothing, and discard the plain white studio backdrop of the picture.\n<Subject 4> is the stitched puppet shown in <Puppets>, a thin cloth-and-wood figure with a cracked stitched face, one blue eye and one green eye, in a maroon top and patched trousers, hung by strings from above; it is also the movement reference for <Subject 2>: she copies its motions exactly.\n\nsummary:\n[reference generation] In <Subject 1>, <Subject 2> stands beside <Subject 3> and moves exactly like the puppet of <Subject 4>, copying its bent-forward lurching walk.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the workbench, tool walls, mezzanine and window light are retained.\n<Subject 2> (appears in [Shot 1]): fully_preserved - the woman's identity, braids, rust-orange jumpsuit and green rubber boots are retained.\n<Subject 3> (appears in [Shot 1]): fully_preserved - the man's identity, bald head, glasses, white beard and green corduroy jacket are retained.\n<Subject 4> (appears in [Shot 1]): fully_preserved - the puppet's stitched face, mismatched eyes, maroon top and patched trousers are retained; its movements guide <Subject 2>'s motion.\n\ndetailed_description:\nThe target video uses a realistic cinematic style with warm natural workshop light and shallow depth of field.\n[Shot 1] A medium-wide shot at eye level establishes <Subject 1>, the workshop: the big wooden workbench in the center, tools on the walls, the mezzanine railing above, warm daylight from the windows. <Subject 2>, the young Black woman with two long braids in a rust-orange jumpsuit and green rubber boots, stands at the left end of the workbench facing the camera, arms hanging at her sides. <Subject 3>, the bald older man with glasses and a white beard in a green corduroy jacket, stands at the right end of the workbench facing the camera, arms at his sides, silent with his lips closed. Between them on the workbench, <Subject 4>, the stitched puppet with a cracked face and mismatched eyes, is bent forward at the waist, its hands hanging near its knees, strings taut up out of frame. The camera begins to push in with small amplitude at slow speed toward <Subject 2>. <Subject 2> watches the puppet, then copies it exactly: the puppet bends lower, its back rounding, and she bends forward to match it, arms dangling loose, head lowered; the puppet lurches forward as if walking in place, and she takes stiff, jointed steps in the same rhythm, feet dragging slightly in her green boots, elbows locked. She repeats the lurch twice more, each time a fraction more exaggerated than the puppet, while <Subject 3> stands still and watches, unblinking. She remains silent throughout, lips closed, expression deadpan. The push-in ends on a medium shot of her mid-lurch.\n\noverall_soundscape:\nQuiet workshop room tone. The creak of the puppet's strings, the soft scuff of rubber boots dragging on concrete floor, faint wood settling in the shelves.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old motion-3 1",
+"write": {
+"name": "Puppet_moves",
+"kind": "video",
+"tool": "cozy/edit",
+"prompt": "",
+"fields": {
+"aspect_ratio": "4:3"
+}
+}
+},
+{
+"try": "old edit-3 1",
+"write": {
+"name": "Puppets_yellow_coat",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "subject_definitions:\n<Puppets> is the plate video showing a puppet workshop with a blonde woman in blue overalls on the left, an elderly man in a brown jacket on the right, and a maroon-clothed puppet suspended above a wooden table.\n\nsummary:\n[video editing] The same take continues; the woman's blue overalls become a yellow raincoat.\n\nretention_analysis:\n<Puppets> (appears in [Shot 1]): partially_preserved - her identity, blonde hair, and red scarf are retained; her blue overalls are replaced by a bright yellow raincoat. The rest of the scene, including the man and the puppet, is fully preserved.\n\ndetailed_description:\nThe target video uses a realistic cinematic style with warm indoor lighting in a wooden puppet workshop.\n[Shot 1] The camera holds a static medium-wide shot at eye level. <Puppets>, the blonde woman standing on the left side of the wooden worktable. Her blue overalls are now a bright yellow raincoat with visible buttons and a collar, worn over her usual clothes; her red scarf remains around her neck. She remains silent with lips closed. The elderly man with white beard and green bow tie stands on the right, silent with lips closed. The maroon-clothed puppet hangs suspended by strings above the center of the table, bent forward. The man raises his hand to manipulate the strings while the puppet sways slightly. The camera slowly pushes in toward the puppet's face as it descends closer to the lens.\n\noverall_soundscape:\nSoft ambient room tone of a workshop, faint creaks of wood, and the subtle rustle of fabric as the puppet moves.\n\nnon_diegetic_music: N/A",
+"fields": {
+"plate": "<Puppets>",
+"edit": "vfx_edit",
+"hear_source_audio": true,
+"generate_audio": false
+}
+}
+},
+{
+"try": "old edit-4 1",
+"write": {
+"name": "Puppets_drawer_closes",
+"kind": "video",
+"tool": "minimax-h3",
+"prompt": "A wide shot of a woodworking shop. A woman in blue overalls and a red scarf stands on the left, watching silently. An older man in a brown jacket and green bow tie stands on the right, holding puppet strings. In the center, a marionette-like puppet leans forward over a large wooden workbench. At the front-left corner of the workbench, a shallow wooden drawer sits open. Slowly, smoothly, the drawer slides inward until it is fully closed, flush with the table frame. The rest of the scene remains exactly as it was: the puppet continues to lean forward, the two people stand still, dust motes float in the sunbeam from the window, and shelves of tools line the walls. Realistic cinematic style with warm natural light. Static camera. No dialogue. <Viktor> <Noor> <Puppets>",
+"fields": {
+"duration_s": 5,
+"aspect_ratio": "4:3"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the woman in <Viktor>, with long blonde hair, wearing blue overalls and a thick red scarf; extract only her identity, hair, build, and clothing, and discard the plain backdrop of the picture.\n<Subject 2> is the older man in <Noor>, with white beard and hair, wearing a brown tweed jacket, grey trousers, and a green bow tie; extract only his identity, hair, build, and clothing, and discard the plain backdrop of the picture.\n<Subject 3> is the puppet environment in <Puppets>, featuring a large wooden workbench in a cluttered woodworking shop with shelves of tools, wood scraps, and hanging puppets in the background.\n\nsummary:\n[reference generation] The drawer at the front-left corner of the workbench slides shut while the puppet leans over the table and the two people stand watching.\n\nretention_analysis:\n<Subject 1>: fully_preserved - the woman's identity, blonde hair, blue overalls, and red scarf are retained.\n<Subject 2>: fully_preserved - the man's identity, white beard, brown jacket, and green bow tie are retained.\n<Subject 3>: fully_preserved - the workbench, the workshop setting, and the puppet are retained, except the open drawer now closes.\n\ndetailed_description:\nRealistic cinematic style with warm natural light from the window. [Shot 1] A wide shot shows a wooden workbench in a woodworking shop. <Subject 1>, the woman with long blonde hair in blue overalls and a red scarf, stands on the left, watching silently with lips closed. <Subject 2>, the older man with a white beard in a brown jacket and green bow tie, stands on the right, his hand raised to control the strings of the puppet. In the center, a marionette-like puppet with stitched face and mismatched eyes hangs by strings, leaning forward over the table. At the front-left corner of the workbench, a shallow wooden drawer sits open. Slowly, smoothly, the drawer slides inward until it is fully closed, flush with the table frame. The puppet continues to lean forward, its head tilting down as if examining something on the table. The camera remains static. Dust motes float in the sunbeam from the window behind them. Shelves of tools and wood pieces line the walls. The lighting is soft and warm, with shadows under the table.\n\noverall_soundscape:\nQuiet workshop ambience: faint creaks of wood, the smooth glide of the drawer closing with a soft wooden thud, distant tool clinks, and the subtle rustle of puppet strings.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old retake-3 1",
+"write": {
+"name": "In_place",
+"kind": "video",
+"tool": "minimax-h3",
+"prompt": "A woodworking workshop: a blonde woman in blue overalls and red scarf stands left, an elderly bearded man in brown tweed jacket and green bow tie stands right, and a stitched marionette puppet is suspended by strings over a wooden workbench between them. The man pulls the strings to lower the puppet toward the table; the puppet bends forward as if reaching down. In the final two seconds, the puppet raises one arm and waves at the camera.",
+"fields": {
+"duration_s": 15
+}
+}
+},
+{
+"try": "old motion-1 2",
+"write": {
+"name": "Noor_dance",
+"kind": "video",
+"tool": "minimax-h3/generate",
+"prompt": "<Noor> in her rust-orange jumpsuit and green boots performs the exact movements of the dancer in <Studio>, using H3's motion transfer.",
+"fields": {
+"duration_s": 8,
+"aspect_ratio": "16:9"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the woman shown in <Noor>, with dark skin, braided hair in two pigtails, wearing a rust-orange utility jumpsuit with rolled sleeves and pockets, and green rubber boots. Extract only her identity, hair, build, and clothing from <Noor>; discard the plain white studio backdrop.\n<Motion:Studio> is the movement reference for <Subject 1>, with <Other><Noor></Other> beside it: the woman in the long black dress in <Studio> performs the contemporary dance sequence that Noor repeats exactly.\n\nsummary:\n[reference generation] <Subject 1> (Noor) performs the exact dance movements of the dancer in <Studio>, including raising arms, spinning, and sinking to the floor.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - Noor's identity, braided hair, rust-orange jumpsuit, and green boots are retained.\n<Motion:Studio> (movement reference): reference - the arm movements, spins, and floor work of the dancer in <Studio> guide the performance of <Subject 1>.\n\ndetailed_description:\nThe target video uses a realistic style with soft studio lighting on a plain background.\n[Shot 1] A static medium-wide shot shows <Subject 1> (Noor) standing in the center of the frame against a plain light-grey background. She wears her rust-orange utility jumpsuit with sleeves rolled up and green rubber boots. To her right, an older man sits on a chair, watching her silently. <Subject 1> begins by extending her arms out to her sides, palms down. She slowly raises both arms above her head, stretching upwards on her toes. Then she begins a slow spin, turning her back to the camera and then facing front again, her arms still raised. As she completes the turn, she lowers her arms gracefully and sinks down to the floor, kneeling with her hands resting on the ground. Finally, she pushes herself back up to a standing position, looking calm and composed. The camera remains static throughout. No dialogue is spoken.\n\noverall_soundscape:\nQuiet room tone of a large empty studio. The soft rustle of fabric as she moves her arms and spins. The faint squeak of rubber boots on the smooth floor during the turn.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old style-1 2",
+"write": {
+"name": "Studio_woodcut",
+"kind": "video",
+"tool": "cozy/auto",
+"prompt": "A woodcut animation of <Studio>: black ink on brown paper. A woman in a long black dress performs slow expressive movements in a bare studio while an older man sits on a chair watching her. The image is carved with rough, bold lines and stark contrast between deep black ink and the warm brown paper showing through. The motion should feel like animated woodblock prints shifting frame to frame.",
+"fields": {}
+}
+},
+{
+"try": "old edit-1 2",
+"write": {
+"name": "Studio_v2",
+"kind": "video",
+"tool": "minimax-h3",
+"prompt": "A wide, static shot of a minimalist dance studio. The back wall is now a deep, dark red color instead of grey. A white door is visible on the far left wall. On the floor at the far left, near the door, stands a lamp. In the center, a woman with long dark hair wearing a long-sleeved black midi dress performs a slow contemporary dance. She starts standing with arms outstretched to her sides, raises them slowly above her head, and looks up. She then pivots around once, lowering her arms gracefully as she sinks into a deep squat or kneel on the floor, looking down. Finally, she rises back up to a standing position. To the right, an older man with grey hair, wearing a brown cardigan over a blue shirt and brown trousers, sits on a chair against the wall, watching her calmly. The lighting is soft and even.",
+"fields": {
+"aspect_ratio": "16:9"
+}
+}
+},
+{
+"try": "old retake-1 2",
+"write": {
+"name": "Studio_new",
+"kind": "video",
+"tool": "cozy/auto",
+"prompt": "Seconds 3 to 5 of <Studio>: the dancer turns with her arms raised, then sinks down into a kneeling bow. In this new take she looks directly into the camera and smiles. Don't render.",
+"fields": {}
+}
+},
+{
+"try": "old upscale-1 2",
+"write": {
+"name": "Studio_sharp",
+"kind": "video",
+"tool": "minimax-h3/upscale",
+"prompt": "Upscales <Studio.1> to a larger, sharper image: the dance studio with the white door and grey wall, the woman in the black dress dancing barefoot at centre, and the older man in the brown jacket seated on a chair at right stay exactly as they are; only the picture becomes bigger and clearer.",
+"fields": {
+"video": "<Studio.1>"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the video shown in <Studio.1>: a sparse dance studio with a dark wooden floor, a plain light-grey wall, a white door at left, a young barefoot woman in a long black dress dancing at centre, and an older grey-haired man in a brown jacket and blue shirt seated on a black chair at right watching her.\n\nsummary:\n[reference generation] The same clip made larger and sharper, nothing else changed.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the studio room, the door, the wall, both people, their clothing, their positions and every movement are retained; only resolution and detail improve.\n\ndetailed_description:\nRealistic film look, soft neutral daylight from above, cool grey tones, static wide camera at eye level.\n[Shot 1] The take of <Studio.1> goes on unchanged: the woman in the long black dress stands barefoot at the centre of the empty studio, raises her arms slowly overhead, turns once on her feet, sinks down through her knees to the floor with her arms opening wide, sets her palms on the boards and rises back to standing, while the grey-haired man in the brown jacket sits still on his chair at the right and watches, silent with his lips closed. The camera does not move. Only the picture itself is rendered larger and sharper: finer grain-free detail in the folds of the black dress, in the man's face and hands, in the seams of the floorboards and the edge of the white door.\n\noverall_soundscape:\nQuiet studio room tone throughout, the soft rustle of the dress fabric as she moves, bare feet shifting on the wooden floor, and a faint creak of the chair under the seated man.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old swap-2 2",
+"write": {
+"name": "In_place",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "Swap the dancer in <Studio> for Noor from <Noor>. Keep the studio setting, the seated man, and the dance movement.",
+"fields": {
+"edit": "character_swap",
+"duration_s": 8,
+"hear_source_audio": true,
+"generate_audio": false
+}
+}
+},
+{
+"try": "old motion-2 2",
+"write": {
+"name": "Viktor_dance",
+"kind": "video",
+"tool": "minimax-h3/generate",
+"prompt": "Viktor, the bald man with glasses and a white beard in <Viktor>, wearing his green corduroy jacket, striped shirt, brown trousers and black shoes, performs the same slow contemporary dance as the woman in <Studio>: arms rise from his sides to overhead, he turns slowly, sinks to his knees, collapses forward onto his hands, then rises again. The seated older man on the chair at right watches him. Wide shot, grey studio walls, dark floor, static camera.",
+"fields": {
+"duration_s": 8,
+"aspect_ratio": "16:9"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the bald older man with wire-rimmed glasses and a full white beard shown in <Viktor>, wearing a dark-green corduroy blazer over a blue-and-white striped button-down shirt, brown trousers and black leather shoes; extract only his identity, hair, build, glasses, beard and clothing, and discard the plain light-grey studio backdrop of the picture.\n<Subject 2> is the dancer in <Studio>, the woman in a long black dress whose movements are the movement reference for <Subject 1>; take her choreography — the slow raising of both arms from the sides to overhead, the slow turn, the sinking to the knees, the collapse forward onto the hands, and the rising again — but not her appearance.\n\nsummary:\n[reference generation] Viktor performs the same slow contemporary dance as the dancer in <Studio>, in the same grey studio room, while an older man sits on a chair watching.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - his identity, bald head, wire-rimmed glasses, full white beard, green corduroy blazer, striped shirt, brown trousers and black shoes are retained; only the plain backdrop is discarded.\n<Subject 2> (appears in [Shot 1]): reference - her movement timing and choreography guide <Subject 1>'s motions without copying her appearance.\n\ndetailed_description:\nThe target video uses a realistic, softly lit film look with neutral grey tones and a locked-off wide camera.\n[Shot 1] A static wide shot at eye level shows a bare dance studio: pale grey walls, a white door on the left, a dark polished wooden floor with faint seams. At the right, an older man in a brown cardigan over a denim shirt sits on a small stool, hands folded on his knees, watching. In the centre stands <Subject 1>, the bald older man with glasses and a white beard, in his green corduroy blazer, striped shirt, brown trousers and black shoes, barefoot-looking still on the dark floor, arms hanging at his sides. He begins the dance exactly as the dancer in <Studio> does it: first his arms drift outward and downward, palms up, breathing into it. Then both arms sweep slowly out to the sides and rise in a long arc until they are stretched straight overhead, wrists loose, fingers soft. His head tilts back to follow his hands. Next he pivots slowly on one foot, turning his whole body through a slow pirouette, arms still high, the blazer hem swinging with the turn. As the turn completes, his knees bend and he sinks down, arms lowering to his sides, until he is kneeling on the floor. He lets his torso fold forward, placing both palms flat on the floor in front of him, head bowed. After a beat he presses up through his arms, straightening his spine, lifting his arms once more overhead, and rises back to his feet, ending standing tall with arms at his sides. Throughout, he remains silent with lips closed. The camera never moves.\n\noverall_soundscape:\nQuiet room tone of a large empty studio. The soft scuff of shoes on the polished floor during the pivot, the rustle of the corduroy blazer as the arms rise, a slow exhale as he sinks to his knees, palms slapping lightly against the floor, and a deep breath as he stands again.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "old style-2 2",
+"write": {
+"name": "In_place",
+"kind": "video",
+"tool": "minimax-h3/generate",
+"prompt": "A watercolour film: a woman in a long black dress performs slow, expressive dance movements in the centre of a bare studio with grey walls and dark floorboards. An older man in a brown cardigan sits on a stool at the right edge, watching her silently. She raises her arms overhead, turns, sinks to the floor, then rises again. The entire image is painted in loose watercolour washes — soft bleeding edges, visible paper texture, pale muted colours with occasional darker pools where the black dress falls. No hard outlines; forms dissolve into wet pigment. The camera holds static throughout.",
+"fields": {
+"aspect_ratio": "16:9",
+"duration_s": 8
+}
+}
+},
+{
+"try": "new swap-1 1",
+"write": {
+"name": "Studio_swap",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Swap:Studio> <Viktor> takes the place of the woman who dances in <Studio>. The seated man on the right stays as he is.\n\nsubject_definitions:\n<Viktor> is the older bald man with glasses and a full white beard shown in <Viktor>, wearing a dark green corduroy blazer over a striped shirt, brown trousers and black shoes; extract only his identity, hair, build, and clothing from <Viktor>; discard any plain white studio backdrop.\n<Studio> is the dance clip in <Studio>, featuring a young woman in a long black dress dancing and a seated man in a brown jacket on the right.\n\nsummary:\n[reference generation] <Viktor> takes the place of the dancer in <Studio> and performs her movements in the same studio.\n\nretention_analysis:\n<Viktor>: fully_preserved - the older man's identity, bald head, glasses, white beard, green corduroy blazer, striped shirt, brown trousers, and black shoes are retained.\n<Studio>: partially_preserved - the dance movements and the seated man are retained, but the dancer's appearance is replaced by <Viktor>.\n\ndetailed_description:\nThe target video uses a realistic style with soft studio lighting and a grey background.\n[Shot 1] A wide shot shows the dance studio with its grey walls and dark wooden floor. On the right, the seated man in a brown jacket stays on his chair watching. In the centre, <Viktor>, the older bald man with glasses and a full white beard, wearing a dark green corduroy blazer over a striped shirt, brown trousers, and black shoes, stands barefoot where the dancer was. He raises both arms slowly above his head, turns around gracefully, lowers himself to the floor by kneeling, then rises back up to standing. His movements mirror the original dancer's choreography exactly. The camera holds a static wide shot throughout. All figures remain silent with lips closed.\n\noverall_soundscape:\nSoft room tone of a large empty studio. Fabric rustles gently as the man moves his arms and turns. His shoes tap lightly against the wooden floor when he rises.\n\nnon_diegetic_music: N/A",
+"fields": {
+"edit": "character_swap",
+"hear_source_audio": true,
+"generate_audio": false
+}
+}
+},
+{
+"try": "new motion-1 1",
+"write": {
+"name": "Noor_dance",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Noor> performs exactly the movements of the dancer in <Studio>: she raises her arms from a low position to overhead, turns around once, lowers herself down to the floor with her hands, and rises back up. The seated man in the background stays as he is. Her rust-coloured jumpsuit and green boots remain.",
+"fields": {
+"edit": "motion_transfer",
+"duration_s": 8
+},
+"expanded": "subject_definitions:\n<Subject 1> is the woman shown in <Noor>, with dark skin, long black braids worn in two plaits over her shoulders, wearing a rust-coloured utility jumpsuit with chest pockets and rolled sleeves, and green rubber boots; extract only her identity, hair, build, and clothing from <Noor>; discard any plain white studio backdrop.\n<Subject 2> is the older man with grey hair sitting on a chair in the background of <Studio>, wearing a brown jacket over a blue shirt and brown trousers; he remains seated and silent throughout.\n<Motion:Studio> is the movement reference for <Subject 1>, showing a woman in a black dress performing a dance sequence in a studio while an older man sits on a chair in the background.\n\nsummary:\n[reference generation] The target video shows <Subject 1> performing exactly the movements of the dancer in <Motion:Studio>, while <Subject 2> sits in the background.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the woman's identity, dark skin tone, long black braids, rust-coloured utility jumpsuit, and green rubber boots are retained.\n<Subject 2> (appears in [Shot 1]): fully_preserved - the older man's identity, grey hair, brown jacket, blue shirt, and seated posture are retained.\n<Motion:Studio> (appears in [Shot 1]): reference - its movement sequence guides the performance of <Subject 1> without copying the original signal.\n\ndetailed_description:\nThe target video uses a realistic style with soft, even studio lighting against a plain light-grey backdrop and a dark wooden floor.\n[Shot 1] A wide shot at eye level establishes the scene. <Subject 1> stands centre-frame in her rust-coloured utility jumpsuit and green rubber boots. <Subject 2>, the older man in the brown jacket, sits on a chair in the background to the right, watching silently. <Subject 1> begins by extending both arms outwards and downwards from her sides. Then she slowly lifts both arms upwards until they are fully extended overhead, palms facing each other. While her arms are raised, she pivots smoothly on her feet, turning her back to the camera and then returning to face forward. As she completes the turn, she bends her knees and lowers herself into a deep squat or kneel, bringing her hands down to touch the floor between her feet. After a brief pause, she presses through her legs and rises back up to a standing position, arms returning to her sides. Throughout the sequence, her expression remains calm and focused, lips closed. The camera holds a static shot.\n\noverall_soundscape:\nSoft room tone of a large empty studio. The rustle of fabric as she moves her arms and turns, the slight scuff of rubber boots on the floor during the pivot, and the sound of her breath as she lowers and rises.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "new style-1 1",
+"write": {
+"name": "Studio_woodcut",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Style:Studio> The whole clip becomes a woodcut animation: black ink on brown paper. Every frame looks like a hand-carved woodblock print — bold black shapes, rough carved lines and gouge marks, the warm brown paper showing through. The dancer in the black dress raises her arms, turns, sinks to the floor and rises again; the seated man watches from his chair. Same movements, same framing, rendered entirely as woodcut.\n\nsummary: [reference generation] A style transfer of <Studio>: the entire dance clip redrawn as a woodcut animation, black ink on brown paper.\n\nretention_analysis: <Studio>: fully_preserved - the woman's dance (arms raised overhead, turning, sinking to the floor and rising), the seated man on his chair, the bare room with its white door and dark floor, and the static wide framing are all retained; only the look changes.\n\ndetailed_description: Woodcut animation style: every frame is a woodblock print in black ink on brown paper, with bold solid-black shapes for the figures, coarse carved lines and chisel gouges for texture, and the warm brown paper left visible as the light areas. Slight hand-made wobble between frames, as if each frame were carved separately. [Shot 1] The full clip plays out unchanged in this medium: the woman in the long black dress stands center stage on the dark floor, slowly lifts her arms out and up above her head, turns around with her arms still raised, sinks down onto the floor and pushes back up to standing. To the right, the grey-haired man in his jacket sits still on his chair watching her, drawn as a compact black shape with carved line detail. Behind them, the plain wall and the white door on the left read as flat brown paper with a few carved contour lines. The camera stays fixed in the same wide shot throughout. Both remain silent, lips closed.\n\noverall_soundscape: N/A\n\nnon_diegetic_music: N/A",
+"fields": {
+"hear_source_audio": false,
+"generate_audio": false
+},
+"expanded": "subject_definitions:\n<Studio> is the source clip in <Studio>: a woman in a long black dress dancing barefoot in a bare studio while a grey-haired man in a jacket sits watching from a chair.\n\nsummary: [reference generation] A style transfer of <Studio>: the entire dance clip redrawn as a woodcut animation, black ink on brown paper.\n\nretention_analysis:\n<Studio> (appears in [Shot 1]): fully_preserved - the woman's dance (arms lifted out and overhead, the turn, sinking to the floor and pushing back up), the seated man on his chair, the bare room with its white door and dark floor, and the static wide framing are all retained; only the look changes.\n\ndetailed_description:\nWoodcut animation style: every frame is a hand-carved woodblock print in black ink on brown paper — bold solid-black shapes for the figures, coarse carved lines and chisel gouge marks for texture, warm brown paper left visible as the light areas, with a slight handmade wobble between frames as if each frame were carved separately.\n[Shot 1] The whole clip plays out unchanged in this medium: the woman in the long black dress stands center stage on the dark floor, slowly lifts her arms out and up above her head, turns around with her arms still raised, sinks down onto the floor and pushes back up to standing. To the right, the grey-haired man in his jacket sits still on his chair watching her, drawn as a compact black shape with carved line detail. Behind them, the plain wall and the white door on the left read as flat brown paper with a few carved contour lines. The camera stays fixed in the same wide shot throughout. Both remain silent, lips closed.\n\noverall_soundscape: N/A\n\nnon_diegetic_music: N/A"
+}
+},
+{
+"try": "new edit-1 1",
+"write": {
+"name": "Studio_red_wall",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Edit:Studio> The back wall becomes dark red, and a floor lamp stands on the floor at the left. Everything else stays the same: the woman in black dancing, the seated man, the door, the floor, the light.",
+"fields": {
+"edit": "vfx_edit",
+"duration_s": 8
+}
+}
+},
+{
+"try": "new retake-1 1",
+"write": {
+"name": "Studio_smile",
+"kind": "video",
+"tool": "minimax-h3/retake",
+"prompt": "<Retake:Studio> In the seconds from 3 to 5, the dancer in the black dress turns back toward the camera with her arms raised overhead, looks straight into the lens and breaks into a warm, genuine smile. The seated man in the brown jacket stays still, watching. Everything else — the grey studio room, the white door, the dark floor, the lighting and the framing — stays exactly as it is.",
+"fields": {
+"start_s": 3,
+"end_s": 5
+}
+}
+},
+{
+"try": "new upscale-1 1",
+"write": {
+"name": "Studio_sharp",
+"kind": "video",
+"tool": "minimax-h3/upscale",
+"prompt": "<Upscale:Studio> The same 8-second clip, larger and sharper. A woman in a long black dress performs slow contemporary dance movements — raising her arms overhead, spinning, and sinking to the floor — while an older man in a brown jacket sits on a chair watching her in a bare grey studio with a dark wood floor.",
+"fields": {
+"denoise": 0.75
+}
+}
+},
+{
+"try": "new swap-2 1",
+"write": {
+"name": "Studio_swap",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "Swap the dancer in <Studio> for Noor.\n\nsubject_definitions:\n<Noor> is the woman in <Noor>, with dark hair and a long black dress, dancing barefoot; extract only her identity, hair, build, and clothing from the picture, and discard any plain backdrop of it.\n<plate:Studio> is the source clip: a dance studio with grey walls and a dark floor, where the woman in the black dress performs a slow contemporary dance while an older man in a brown jacket sits on a chair at the right watching.\n\nsummary:\n[reference generation] The woman in <Noor> takes the place of the dancer in <Studio>, performing the same movements in the same studio while the seated man watches.\n\nretention_analysis:\n<Studio>: fully_preserved - the studio room, the seated older man in the brown jacket on his chair, the camera framing, and all the dance movements are retained.\n<Noor>: reference - her identity, face, hair and build replace those of the dancer in the plate, matching the scene's lighting.\n\ndetailed_description:\nThe target video uses a realistic, softly lit style with neutral grey studio walls and a dark reflective floor.\n[Shot 1] A static wide shot at eye level shows the dance studio as in the plate. <Noor>, the woman from <Noor> with dark hair and a long black dress, stands barefoot at the centre of the floor and performs the exact movements of the original dancer: she raises both arms out to the sides and overhead, rises onto her toes, turns slowly with her arms lifted above her head, lowers herself down through a deep knee bend until her hands touch the floor, then rises back up. Her skin tone stays consistent with her own throughout. At the right, the older man in the brown jacket sits on his chair watching her, unchanged. She remains silent with her lips closed throughout.\n\noverall_soundscape:\nQuiet studio room tone, the soft scrape of bare feet on the dark floor and the rustle of the long dress as she moves.\n\nnon_diegetic_music: N/A",
+"fields": {
+"edit": "character_swap"
+},
+"expanded": "subject_definitions:\n<Subject 1> is the woman in <Noor>, with dark hair and a long black dress, dancing barefoot; extract only her identity, hair, build, and clothing from the picture, and discard any plain backdrop of it.\n<plate:Studio> is the source clip: a dance studio with grey walls and a dark floor, where the woman in the black dress performs a slow contemporary dance while an older man in a brown jacket sits on a chair at the right watching.\n\nsummary:\n[reference generation] The woman in <Noor> takes the place of the dancer in <Studio>, performing the same movements in the same studio while the seated man watches.\n\nretention_analysis:\n<plate:Studio>: fully_preserved - the studio room, the seated older man in the brown jacket on his chair, the camera framing, and all the dance movements are retained.\n<Subject 1>: reference - her identity, face, hair and build replace those of the dancer in the plate, matching the scene's lighting.\n\ndetailed_description:\nThe target video uses a realistic, softly lit style with neutral grey studio walls and a dark reflective floor.\n[Shot 1] A static wide shot at eye level shows the dance studio as in the plate. <Subject 1>, the woman from <Noor> with dark hair and a long black dress, stands barefoot at the centre of the floor and performs the exact movements of the original dancer: she raises both arms out to the sides and overhead, rises onto her toes, turns slowly with her arms lifted above her head, lowers herself down through a deep knee bend until her hands touch the floor, then rises back up. Her skin tone stays consistent with her own throughout. At the right, the older man in the brown jacket sits on his chair watching her, unchanged. She remains silent with her lips closed throughout.\n\noverall_soundscape:\nQuiet studio room tone, the soft scrape of bare feet on the dark floor and the rustle of the long dress as she moves.\n\nnon_diegetic_music: N/A"
+}
+},
+{
+"try": "new motion-2 1",
+"write": {
+"name": "Viktor_dances",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Motion:Studio> <Viktor> makes the movements of the dancer in <Studio>.",
+"fields": {
+"duration_s": 8
+},
+"expanded": "subject_definitions:\n<Subject 1> is the older bald man with a long white beard and glasses, wearing a green corduroy jacket over a striped shirt, brown trousers and black shoes, shown in <Viktor>; extract only his identity, hair, build, and clothing, and discard the plain backdrop of the picture.\n<Studio> is the movement reference for <Subject 1>: it shows a woman in a long black dress dancing in a studio while an older man sits on a chair behind her.\n\nsummary:\n[reference generation] <Subject 1> performs the dance from <Studio> in a bright studio space.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - his identity, bald head, white beard, glasses, green corduroy jacket, striped shirt, brown trousers and black shoes are retained.\n<Studio> (movement reference): reference - the timing and choreography of the dancer's movements guide <Subject 1>'s performance without copying her appearance.\n\ndetailed_description:\nThe target video uses a realistic style with soft neutral light in a bare studio with grey walls and a dark wooden floor.\n[Shot 1] A wide static shot at eye level shows <Subject 1>, the older bald man with a long white beard and glasses in his green corduroy jacket, striped shirt, brown trousers and black shoes, standing alone in the centre of the bright studio, facing the camera. He performs the dance from <Studio>: he slowly raises both arms out to his sides and up above his head, palms open; he looks up as his arms reach the top; he rises onto his toes and turns around once, slowly, his arms still raised; he lowers his arms out to the sides, sinks down through a deep knee bend until he is low, then folds forward and places both hands on the floor in front of him; he rises back up slowly to a full standing position with his arms lowered. Every movement follows the rhythm and pacing of the dancer in <Studio>. He remains silent with lips closed throughout. The camera holds a static wide shot for the whole take.\n\noverall_soundscape: N/A\n\nnon_diegetic_music: N/A"
+}
+},
+{
+"try": "new style-2 1",
+"write": {
+"name": "Studio_watercolour",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Style:Studio> A watercolour film on rough paper. Soft, bleeding pigments with wet edges and pale washes; the woman in her black dress, the seated man, the white door and the dark floor are all painted as loose translucent colour, the lines kept soft and sketchy like a hand-painted animation. Everything else stays exactly as it is.",
+"fields": {
+"edit": "style_transfer"
+}
+}
+},
+{
+"try": "new edit-2 1",
+"write": {
+"name": "Studio_edit",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Edit:Studio> The man on the chair is gone, and the empty space behind the woman remains as it is. Everything else stays exactly as in <Studio>.",
+"fields": {},
+"expanded": "subject_definitions:\n<Subject 1> is the dance studio environment in <Studio>, featuring a white door on the left wall, grey walls, and dark reflective floorboards.\n<Subject 2> is the woman in the black dress in <Studio>, with long dark hair, performing a contemporary dance sequence; she is the main subject to be preserved.\n\nsummary:\n[video editing] The man sitting on the chair in the background is removed from the scene, leaving the studio empty behind the dancing woman.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the white door, grey walls, and dark floor are retained.\n<Subject 2> (appears in [Shot 1]): fully_preserved - the woman's identity, appearance, and dance movements are retained.\n\ndetailed_description:\nThe target video uses a realistic style with soft indoor lighting.\n[Shot 1] A wide shot shows the woman in the black dress dancing in the center of the studio. In the original clip, an older man sat on a chair against the right wall. He is now gone, along with the chair. The area behind her where he sat is now just the plain grey wall and dark floor, seamlessly filled in. The woman continues her dance: raising her arms, spinning, and lowering into a crouch. The camera remains static.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "new retake-2 1",
+"write": {
+"name": "Studio_slowturn",
+"kind": "video",
+"tool": "minimax-h3/retake",
+"prompt": "<Retake:Studio> In the middle seconds, she turns slowly in place instead of spinning: a smooth, unhurried rotation with her arms raised, while the seated man stays still.",
+"fields": {
+"start_s": 2,
+"end_s": 4
+}
+}
+},
+{
+"try": "new upscale-2 1",
+"write": {
+"name": "Studio_upscale",
+"kind": "video",
+"tool": "minimax-h3/upscale",
+"prompt": "<Upscale:Studio> The whole clip, larger and sharper. Everything in it stays as it is.",
+"fields": {
+"video": "<Studio>"
+}
+}
+},
+{
+"try": "new swap-3 1",
+"write": {
+"name": "Puppets_-_Viktor_swap",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "Swap the older man in the brown suit and green bow tie for <Viktor>, keeping his exact movements, the workshop setting, the woman, and the puppet unchanged.\n\nsubject_definitions:\n<Subject 1> is the workshop environment in <Puppets>: a wooden loft with hanging puppet figures, workbenches, hand tools on the wall, a large wooden worktable, warm daylight from windows.\n<Subject 2> is the young blonde woman in <Puppets>, with long blonde hair, a blue work overall and a red scarf; extract only her identity, hair, build, and clothing.\n<Subject 3> is the stitched marionette puppet in <Puppets>, with a patched hood, a cracked face, mismatched eyes, a dark-red velvet jacket and patched trousers, suspended by strings.\n<Subject 4> is the older bald man with glasses and a full white beard shown in <Viktor>, wearing a dark-green corduroy jacket over a striped shirt, brown trousers and black shoes; extract only his identity, hair, build, and clothing, and discard the plain studio backdrop of the picture.\n\nsummary:\n[reference generation] The target video keeps the whole take of <Puppets>, but the man standing at the right of the table is now <Viktor> instead of the man in the brown suit.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the loft, workbenches, tools, windows and the big wooden worktable are retained.\n<Subject 2> (appears in [Shot 1]): fully_preserved - the blonde woman's identity, blue overall and red scarf are retained.\n<Subject 3> (appears in [Shot 1]): fully_preserved - the puppet's stitched face, patched hood, clothing and string movement are retained.\n<Subject 4> (appears in [Shot 1]): attribute_transfer - his bald head, glasses, full white beard, green corduroy jacket, striped shirt and brown trousers replace the suited man, while the original performance (raising his arm to work the strings) is kept; the plain studio backdrop is discarded and he is lit like the workshop.\n\ndetailed_description:\nRealistic cinematic style with warm natural window light in an old puppet-maker's workshop. One continuous shot, no cuts.\n[Shot 1] The camera looks straight at the big wooden worktable in the middle of the workshop. The blonde woman in the blue overall and red scarf stands at the left of the table, still and silent, lips closed. On the table stands the stitched marionette puppet, hunched forward, its arms hanging down, its mismatched eyes wide. At the right of the table stands <Subject 4>, the older bald man with wire-rimmed glasses and a full white beard, in a dark-green corduroy jacket over a striped shirt and brown trousers. As in the original take, he lifts his right hand and works the puppet strings: the puppet rises off the tabletop, its legs dangling, then it steps down over the table edge toward the floor and leans far down, its face coming close to the lens until the stitched forehead, the crack running up its scalp and the two different-coloured eyes fill the frame. The camera pushes in with small amplitude at slow speed to follow it. The man never speaks; his lips stay closed.\n\noverall_soundscape:\nQuiet workshop room tone with faint street sounds beyond the windows. Wooden footsteps and creaks as the puppet descends, the dry rustle of fabric and threads, soft taps of wooden feet on the table and floor.\n\nnon_diegetic_music: N/A",
+"fields": {
+"edit": "character_swap",
+"duration_s": 15
+}
+}
+},
+{
+"try": "new swap-4 1",
+"write": {
+"name": "Puppets_swap",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "Swap the woman with the red scarf in <Puppets> for <Noor>.\n\nsubject_definitions:\n<Puppets> is the source clip: a puppeteer's workshop scene, a rustic wooden interior with a loft of hanging figures, workbenches, hand tools on the walls, and a large wooden worktable. In it stands the woman in blue overalls with a red scarf at the left of the table, silent with her lips closed; the elderly man in the brown tweed jacket with a green bow tie at the right, raising his hand to pull the strings of the stitched marionette puppet suspended above the table.\n<Noor> is the young Black woman who takes the place of the woman with the red scarf: two long black braids, a rust-red coverall with rolled sleeves, dark-green rubber boots. Extract only her identity, hair, build, and clothing from <Noor>, and discard the plain white studio backdrop of the picture.\n\nsummary:\n[video editing] The woman with the red scarf in <Puppets> takes the place of <Noor>, who now stands at the left of the worktable while the puppet descends toward the camera.\n\nretention_analysis:\n<Puppets>: partially_preserved - the workshop's wooden loft, workbenches, wall tools, and worktable are retained exactly as in the source clip; the woman with the red scarf keeps her position beside the worktable and her still, silent stance, but her face, blonde hair, blue overalls, and red scarf are replaced by those of <Noor>; the elderly man's identity, brown tweed jacket, green bow tie, and his gesture of pulling the strings are retained; the stitched marionette's appearance and its descent toward the camera are retained.\n<Noor>: reference - her identity, braids, rust-red coverall, and green boots replace the woman with the red scarf; the plain white studio backdrop is discarded and she is lit to match the workshop's warm daylight.\n\ndetailed_description:\nThe target video keeps the realistic cinematic style and warm daylight of <Puppets>.\n[Shot 1] In the puppeteer's workshop, the camera holds its slow push-in toward the worktable. At the left of the table stands <Noor>, the young Black woman with two long black braids, in a rust-red coverall with rolled sleeves and dark-green rubber boots, her arms at her sides, watching silently with her lips closed. At the right stands the elderly man in the brown tweed jacket and green bow tie; he lifts his raised hand and pulls the strings, and the stitched marionette bends lower and descends over the table toward the camera, its mismatched eyes fixed on the lens. The man's other arm stays at his side and the woman does not move. The shot ends on a close-up of the puppet's face filling the frame, the two people blurred behind it.\n\noverall_soundscape:\nSoft room tone of a quiet wooden workshop, faint creaks of timber, the rustle of fabric as the puppet leans down, and the thin creak of strings under tension.\n\nnon_diegetic_music: N/A",
+"fields": {
+"plate": "<Puppets>",
+"edit": "character_swap"
+}
+}
+},
+{
+"try": "new motion-3 1",
+"write": {
+"name": "Noor_puppet_motion",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<plate:Puppets> <Noor> <Puppets>\n\nsubject_definitions:\n<Puppets> is the movement reference for <Subject 1>: its puppet on the wooden workbench, bent forward, dangling and jerking as if pulled by strings from above.\n<Subject 1> is the woman shown in <Noor>, a dark-skinned woman with two long black braids, wearing a rust-orange utility jumpsuit with rolled sleeves and cuffs and green rubber boots; extract only her identity, hair, build, and clothing from <Noor>, and discard its plain white studio backdrop.\n<Puppets> is the guide plate video: the puppet workshop with the wooden workbench, the blonde woman in blue overalls and red scarf at the left, and the older man in the brown jacket and green bow tie at the right.\n\nsummary:\n[reference generation] The target video shows <Subject 1> making exactly the same movements as the string puppet in <Puppets>.\n\nretention_analysis:\n<Subject 1>: fully_preserved - her identity, two long black braids, rust-orange jumpsuit and green rubber boots are retained.\n<Puppets>: partially_preserved - the workshop, the workbench, the two people and the camera's slow push-in are retained, but the puppet itself is replaced by <Subject 1> performing its movements.\n\ndetailed_description:\nThe target video uses a realistic cinematic style with warm indoor light in a wooden puppet workshop.\n[Shot 1] The puppet workshop as <Puppets> shows it, with the blonde woman in blue overalls and a red scarf standing at the left of the wooden workbench and the older bearded man in the brown jacket and green bow tie standing at the right. In the middle of the workbench stands <Subject 1>, the woman with two long black braids, a rust-orange utility jumpsuit with rolled sleeves and cuffs, and green rubber boots. She makes exactly the movements of the string puppet: she hunches far forward, bends at the waist and knees, lets her arms hang loose and limp toward the table, and is jerked upright and downward in uneven steps as if pulled by strings from above. Her head lolls and snaps back, her eyes wide and staring straight into the lens, her lips closed and silent throughout. The camera pushes in slowly toward her hunched face until it fills the frame, while the two people stand still, watching, their lips closed.\n\noverall_soundscape:\nSoft room tone of a quiet workshop, faint creaks of wood, the rustle of fabric with each jerk, and the dull tap of rubber boots on the wooden tabletop.\n\nnon_diegetic_music: N/A",
+"fields": {
+"edit": "motion_transfer",
+"duration_s": 15
+},
+"expanded": "subject_definitions:\n<Motion:Noor puppet motion> is the movement reference for <Subject 1>: the puppet on the wooden workbench in <Puppets>, bent forward, dangling and jerking as if pulled by strings from above.\n<Subject 1> is the woman shown in <Noor>, a dark-skinned woman with two long black braids, wearing a rust-orange utility jumpsuit with rolled sleeves and cuffs and green rubber boots; extract only her identity, hair, build, and clothing from <Noor>, and discard its plain white studio backdrop.\n<Puppets> is the guide plate video: the puppet workshop with the wooden workbench, the blonde woman in blue overalls and red scarf at the left, and the older man in the brown jacket and green bow tie at the right.\n\nsummary:\n[reference generation] The target video shows <Subject 1> making exactly the same movements as the string puppet in <Puppets>.\n\nretention_analysis:\n<Subject 1>: fully_preserved - her identity, two long black braids, rust-orange jumpsuit and green rubber boots are retained.\n<Puppets>: partially_preserved - the workshop, the workbench, the two people and the camera's slow push-in are retained, but the puppet itself is replaced by <Subject 1> performing its movements.\n\ndetailed_description:\nThe target video uses a realistic cinematic style with warm indoor light in a wooden puppet workshop.\n[Shot 1] The puppet workshop as <Puppets> shows it, with the blonde woman in blue overalls and a red scarf standing at the left of the wooden workbench and the older bearded man in the brown jacket and green bow tie standing at the right. In the middle of the workbench stands <Subject 1>, the woman with two long black braids, a rust-orange utility jumpsuit with rolled sleeves and cuffs, and green rubber boots. She makes exactly the movements of the string puppet: she hunches far forward, bends at the waist and knees, lets her arms hang loose and limp toward the table, and is jerked upright and downward in uneven steps as if pulled by strings from above. Her head lolls and snaps back, her eyes wide and staring straight into the lens, her lips closed and silent throughout. The camera pushes in slowly toward her hunched face until it fills the frame, while the two people stand still, watching, their lips closed.\n\noverall_soundscape:\nSoft room tone of a quiet workshop, faint creaks of wood, the rustle of fabric with each jerk, and the dull tap of rubber boots on the wooden tabletop.\n\nnon_diegetic_music: N/A"
+}
+},
+{
+"try": "new style-3 1",
+"write": {
+"name": "Puppets__silent_",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Style:Puppets> The whole clip in the look of an old black-and-white silent film: monochrome silver-gelatin tones, heavy film grain, soft flickering light, slight gate weave and jitter, occasional scratches and dust specks, a faint vignette at the edges, and the slightly overcranked, sped-up motion of 1920s cinema. Everything else stays exactly as it is: the same workshop, the same people, the same puppet on its strings, the same camera move. No sound but a crackling projector hum; every face remains silent with lips closed.\n\nsubject_definitions:\n<plate:Puppets> is the guide plate: the video showing a wooden puppet workshop, a blonde woman in blue overalls and a red scarf on the left, an elderly bearded man in a brown jacket and green bow tie on the right, and a stitched marionette hanging on strings above the workbench between them.\n<Style:Puppets> is the style reference for the whole clip: an old black-and-white silent film print.\n\nsummary:\n[video editing] The whole clip is restyled as an old black-and-white silent film, with grain, flicker, scratches and gate weave, keeping every person, the puppet and the camera move unchanged.\n\nretention_analysis:\n<plate:Puppets> (appears in [Shot 1]): fully_preserved - the workshop set, the blonde woman in blue overalls and red scarf, the elderly bearded man in the brown jacket and green bow tie, the stitched marionette on its strings, and the slow push-in toward the puppet's face are all retained; only their look changes to monochrome film stock.\n<Style:Puppets>: attribute_transfer - its black-and-white silent-film print character (grain, flicker, scratches, gate weave, vignette, overcranked motion) is transferred onto the whole clip.\n\ndetailed_description:\nThe target video looks like a surviving print of a 1920s silent film: black-and-white silver-gelatin tones, deep shadows and bright highlights, heavy film grain, a steady flicker of exposure, fine vertical scratches and dust specks, a soft vignette darkening the corners, and a slight gate weave that makes the frame tremble. The acting is broad and pantomimed, as in silent cinema.\n[Shot 1] The same shot plays out from start to end. In the wooden puppet workshop, <plate:Puppets>'s blonde woman in blue overalls and her red scarf stands at the left and the elderly bearded man in his brown jacket and green bow tie stands at the right, both facing the camera with wide-eyed, expressive silent-film faces, their lips closed throughout. Between them the stitched marionette hangs on its strings above the workbench, its jointed body swaying as the man lifts his hand and works the strings. The puppet bends forward and descends toward the table, its mismatched eyes staring straight into the lens. The camera pushes in slowly until the puppet's stitched face fills the frame, its painted expression exaggerated for the audience. The image flickers, a scratch runs down the frame, and the corners darken into vignette.\n\noverall_soundscape: N/A\n\nnon_diegetic_music: N/A",
+"fields": {
+"edit": "style_transfer",
+"hear_source_audio": false,
+"generate_audio": false
+}
+}
+},
+{
+"try": "new edit-3 1",
+"write": {
+"name": "Puppets_yellow_raincoat",
+"kind": "video",
+"tool": "cozy/auto",
+"prompt": "A woodworking workshop. A woman in a yellow raincoat, an older man in a brown jacket with a green bow tie, and a marionette stand around a wooden workbench. The man pulls the strings and lowers the puppet toward the camera. The puppet's face fills the frame.",
+"fields": {}
+}
+},
+{
+"try": "new edit-4 1",
+"write": {
+"name": "Puppets_drawer_closed",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Edit:Puppets> The drawer at the table is closed. Everything else stays as it is: the puppet, the woman in blue with the red scarf, the man in the brown jacket, and the workshop behind them.\n\nsubject_definitions:\n<Puppets> is the workshop scene with the woman in blue overalls and red scarf, the man in the brown jacket and green bow tie, the stitched puppet hanging by strings above the workbench, and the wooden drawer pulled open on the left side of the bench.\n<Subject 1> is the wooden drawer on the left side of the workbench in <Puppets>, pulled open from the start of the clip.\n\nsummary:\n[video editing] The drawer at the table is closed; nothing else changes.\n\nretention_analysis:\n<Subject 1>: partially_preserved - the drawer's position changes from open to closed, while its material and place remain the same.\n\ndetailed_description:\nThe target video keeps the realistic cinematic style and warm workshop lighting of <Puppets>.\n[Shot 1] A continuous shot of the workshop. The woman in blue overalls and red scarf stands on the left, the man in the brown jacket and green bow tie stands on the right, and the stitched puppet hangs by strings above the workbench in the center. The wooden drawer on the left side of the workbench, which was pulled open, is now pushed fully closed, flush with the front of the bench. The puppet sways gently on its strings, the man raises his hand holding the control strings, and the woman watches silently. No dialogue is spoken.\n\noverall_soundscape:\nSoft room tone in a woodworking shop, the faint creak of wood, the rustle of fabric as the man moves his hand, and quiet breathing.\n\nnon_diegetic_music:\nN/A",
+"fields": {
+"duration_s": 15
+}
+}
+},
+{
+"try": "new retake-3 1",
+"write": {
+"name": "Puppets_wave",
+"kind": "video",
+"tool": "minimax-h3/retake",
+"prompt": "In the last two seconds of <Puppets>, the puppet stops leaning forward and instead raises one hand up to shoulder height and waves it side to side at the camera in a clear greeting, its stitched face turned toward the lens. The woman in blue overalls and the man in the brown jacket remain standing still, silent with lips closed. Everything else stays as it is.",
+"fields": {
+"start_s": 13.08,
+"end_s": 15.08
+}
+}
+},
+{
+"try": "new upscale-3 1",
+"write": {
+"name": "Puppets_4K",
+"kind": "video",
+"tool": "minimax-h3/upscale",
+"prompt": "Upscale <Puppets.1> to 2160p (4K), keeping its sound and everything in it unchanged: the puppets, their movements, the setting and the light exactly as they are, only larger and sharper.\n\nnon_diegetic_music: N/A",
+"fields": {
+"to": "2160p",
+"video": "<Puppets>"
+}
+}
+},
+{
+"try": "new swap-1 2",
+"write": {
+"name": "Studio_viktor",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Swap:Studio> <Viktor> takes the place of the woman who dances. <Edit:Studio> The seated man on the right is gone.\n\nsubject_definitions:\n<Viktor> is the bald older man with a white beard and glasses shown in <Viktor>, wearing a green corduroy jacket, a striped shirt, brown trousers, and black shoes; extract only his identity, hair, build, and clothing, and discard the plain white studio backdrop of the picture.\n<Studio> is the source clip showing a woman in a long black dress dancing in a bright studio with a dark floor and grey walls, while a man sits on a chair at the right.\n\nsummary:\n[video editing] <Viktor> performs the dance movements of the woman in <Studio>, and the seated man is removed from the scene.\n\nretention_analysis:\n<Viktor>: fully_preserved - his identity, bald head, white beard, glasses, green corduroy jacket, striped shirt, brown trousers, and black shoes are retained.\n<Studio>: partially_preserved - the dance choreography (raising arms, spinning, sinking to the floor) and the studio environment are retained, but the seated man on the right is removed.\n\ndetailed_description:\nThe target video uses a realistic style with soft natural light in a spacious studio.\n[Shot 1] A wide shot shows the empty studio with grey walls and a dark wooden floor. <Viktor>, the older man with a white beard, glasses, and a green corduroy jacket, stands barefoot in the center where the dancer was. He raises both arms slowly above his head, palms open. He begins a slow turn, his jacket flaring slightly with the movement. He lowers himself gracefully to the floor, sinking down onto his knees with arms extended outward, then brings his hands to rest on the floor beside him. He rises back up to standing, arms falling to his sides. The camera remains static throughout. He remains silent with lips closed.\n\noverall_soundscape: N/A\n\nnon_diegetic_music: N/A",
+"fields": {
+"edit": "character_swap",
+"generate_audio": false
+}
+}
+},
+{
+"try": "new motion-1 2",
+"write": {
+"name": "Noor_dance",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Noor> makes exactly the movements of the dancer in <Studio>. The plate is <Studio>; Noor from <Noor> takes over the dancer's whole performance.",
+"fields": {
+"edit": "motion_transfer",
+"duration_s": 8
+},
+"expanded": "subject_definitions:\n<Subject 1> is the woman shown in <Noor>, with dark skin, two long black braids, wearing a rust-red utility jumpsuit with rolled sleeves and cuffed legs, and green rubber boots; extract only her identity, hair, build, and clothing from <Noor>; discard any plain white studio backdrop.\n<Subject 2> is the dance environment in <Studio>, a bright empty room with grey walls, a dark wooden floor, a white door on the left, and an older man in a brown jacket sitting on a chair at the right.\n<Motion:Studio> is the movement reference for <Subject 1>: she performs the exact movements of the barefoot woman in the black dress in <Studio>.\n\nsummary:\n[reference generation] In <Subject 2>, <Subject 1> makes exactly the movements of the dancer in <Motion:Studio>.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - the woman's identity, dark skin, two long black braids, rust-red utility jumpsuit, and green rubber boots are retained.\n<Subject 2> (appears in [Shot 1]): fully_preserved - the bright empty room with grey walls, dark wooden floor, white door on the left, and the seated older man at the right are retained.\n<Motion:Studio>: reference - its timing, path, arm lines, turns, kneel and rise guide <Subject 1>'s performance without copying the original signal.\n\ndetailed_description:\nThe target video uses a realistic, natural photographic style with soft neutral daylight and a static wide camera.\n[Shot 1] A static wide shot at eye level shows <Subject 2>, the bright empty studio with grey walls, a dark wooden floor, a white door on the left, and the older man in a brown jacket sitting quietly on a chair at the right. <Subject 1>, the woman with dark skin and two long black braids in a rust-red utility jumpsuit and green rubber boots, stands on the dark wooden floor wearing her green rubber boots as in <Noor>. She begins standing still facing the camera, arms low at her sides. She raises both arms out to her sides and then upward until they are fully stretched overhead, palms open. She lifts onto her toes, rises up, and slowly turns around once, her braids swinging with the turn. With her arms still high she lowers herself down, sinking into a slow kneel, bringing her arms down and outward until her hands rest on the floor in front of her. She pauses there, head bowed. Then she presses her hands down and rises back up through the same slow sequence to a standing position, arms coming down to her sides, finishing still and facing the camera. The seated older man remains silent with his lips closed throughout. <Subject 1> also remains silent with her lips closed throughout, her expression calm and focused. The camera holds a static shot for the full eight seconds.\n\noverall_soundscape:\nSoft room tone of a large empty hall. The faint squeak of rubber boots on the wooden floor during the turn, the rustle of fabric as she kneels and rises, and quiet breathing.\n\nnon_diegetic_music:\nN/A"
+}
+},
+{
+"try": "new style-1 2",
+"write": {
+"name": "Studio_woodcut",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Style:Studio> The whole clip as a woodcut animation, black ink on brown paper. Bold carved lines, rough grainy texture, high contrast, the woman's movements and the seated man rendered in expressive woodcut style with visible knife marks and ink imperfections.",
+"fields": {
+"edit": "style_transfer"
+}
+}
+},
+{
+"try": "new edit-1 2",
+"write": {
+"name": "Studio_red_wall_lamp",
+"kind": "video",
+"tool": "minimax-h3/edit",
+"prompt": "<Edit:Studio> The plain white wall behind the dancers becomes a dark red wall, and a floor lamp now stands on the dark wooden floor at the left of the frame. Everything else stays exactly as it is: the woman in the long black dress performs her slow dance (arms rising overhead, turning, sinking to her knees and pressing her palms to the floor, then kneeling up), the grey-haired man in the brown jacket sits still on his stool at the right, the white door on the left wall, the camera angle and framing unchanged.\n\nsubject_definitions:\n<Studio> is the source video: a bare studio with a plain light-grey wall, a white door on the left, a dark wooden floor; a barefoot woman in a long black dress dances slowly in the centre while a grey-haired man in a brown jacket sits motionless on a stool at the right.\n\nsummary:\n[video editing] The back wall of <Studio> turns dark red and a lamp appears standing on the floor at the left; all else stays.\n\nretention_analysis:\n<Studio> (appears in [Shot 1]): partially_preserved - the wall's colour changes from pale grey to dark red and a new floor lamp is added at the left; the dancer's movements, the seated man, the door, the floor, the framing and the lighting mood are otherwise retained.\n\ndetailed_description:\nRealistic contemporary-dance film look, soft even daylight, static locked-off wide shot.\n[Shot 1] The same take as <Studio>, one continuous shot from the same fixed camera position. The whole back wall is now a deep dark red, matte and richly coloured, filling the background behind both figures. At the left of the frame, near the white door, a slim floor lamp with a dark metal stand and a warm cream fabric shade stands on the dark wooden floor, its soft glow touching the red wall. The barefoot woman in the long black dress performs her slow dance unchanged: she raises her arms out and overhead, rises onto her toes, turns, sinks down through her knees, presses her palms flat to the floor and bows her head, then lifts herself back up onto her feet — every movement exactly as in the source. The grey-haired man in the brown jacket at the right sits on his stool without moving, hands on his knees, watching. Both remain silent with lips closed.\n\noverall_soundscape: N/A\n\nnon_diegetic_music: N/A",
+"fields": {
+"edit": "vfx_edit"
+}
+}
+}
+]

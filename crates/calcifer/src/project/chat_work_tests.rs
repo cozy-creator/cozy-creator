@@ -3389,3 +3389,34 @@ fn a_question_that_waits_for_a_render_keeps_no_gpu_from_it() {
         chat.api.down().await.unwrap();
     });
 }
+
+/// Recorded boxes written again: what's said of each, and whether Cozy makes its call.
+#[test]
+fn recorded_boxes_written_again() {
+    deep(async {
+        let chat = Chat::new().await;
+        for (name, kind, tool) in [("Studio", "video", "minimax-h3/generate"), ("Puppets", "video", "minimax-h3/generate"), ("Viktor", "image", IMAGE), ("Noor", "image", IMAGE)] {
+            make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": kind, "tool": tool, "fields": {"prompt": "As it is."}})).await;
+        }
+        std::fs::create_dir_all(chat.project.folder.dir.join("files")).unwrap();
+        for (name, kind, fill, end) in [("Studio", "video", "a", "mp4"), ("Puppets", "video", "b", "mp4"), ("Viktor", "image", "c", "png"), ("Noor", "image", "d", "png")] {
+            let (sha, path) = (format!("sha256:{}", fill.repeat(64)), format!("files/{}.{end}", fill.repeat(64)));
+            std::fs::write(chat.project.folder.dir.join(&path), fill).unwrap();
+            chat.project.folder.update_lock(|lock| {
+                lock.files.insert(sha.clone(), super::folder::File { sha256: sha.clone(), path, here: true, ..Default::default() });
+                let files = super::folder::Files::from([(kind.into(), sha)]);
+                lock.asset_mut(name, kind).versions.push(Version { number: 1, id: format!("{name}-1"), files, ..Default::default() });
+            }).unwrap();
+        }
+        let all: Vec<Value> = serde_json::from_str(include_str!("replay.json")).unwrap();
+        for (n, one) in all.iter().enumerate() {
+            let mut write = one["write"].clone();
+            let name = format!("Try_{n}");
+            write["name"] = json!(name);
+            let (status, did) = chat.calls("write_box", write, None).await;
+            let (_, read) = chat.asks(reqwest::Method::GET, &format!("assets/{name}?call=true"), Value::Null).await;
+            println!("REPLAY {}", json!({"try": one["try"], "name": one["write"]["name"], "status": status, "did": did, "tool": read["asset"]["runs"], "call": read["call"], "warnings": read["call_warnings"]}));
+        }
+        chat.api.down().await.unwrap();
+    });
+}
