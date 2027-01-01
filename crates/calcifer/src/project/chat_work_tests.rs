@@ -2947,6 +2947,12 @@ fn a_chat_tells_a_scene_in_as_many_calls_as_it_takes() {
         let again = ("put_thing", json!({"name": "crate 1", "kind": "small_box", "place": "Quay", "where": "on the left side"}));
         let did = chat.does("And then?", &[again.clone(), again, ("who_is_where", json!({})), ("who_is_where", json!({}))]).await;
         assert_eq!(did.iter().map(|did| did.again).collect::<Vec<_>>(), [false, false, false, true], "{did:?}");
+        // One that goes round in it is stopped all the same.
+        let round = |n: usize| ("put_thing", json!({"name": "crate 1", "kind": "small_box", "place": "Quay", "where": if n % 2 == 0 { "on the left side" } else { "on the right side" }}));
+        let answer = chat.answers("Move it about.", &(0..255).map(round).collect::<Vec<_>>());
+        chat.till(|chat| !chat.turn(&answer).ended.is_empty()).await;
+        let turn = chat.turn(&answer);
+        assert_eq!((turn.ended.as_str(), turn.did.values().filter(|did| !did.made.is_empty()).count()), ("It changed the Scene 250 times, so it stopped.", 250));
         chat.api.down().await.unwrap();
     });
 }

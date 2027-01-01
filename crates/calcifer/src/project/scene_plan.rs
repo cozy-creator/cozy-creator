@@ -40,17 +40,17 @@ pub(super) fn any(boxes: &[super::format::Asset]) -> bool {
 /// A shot of the Scene from above, as one of the project's files, and what to say with it.
 pub(super) async fn drawn(project: &Project, name: &str, scene: &Value, number: Option<u32>) -> Result<(String, String), Error> {
     let plan = plan::read(scene).map_err(|_| wrong(format!("{name} can't be drawn as it stands.")))?;
-    let (number, shot, place, picture) = plan.above(number.map(|number| number as usize), 1280, 720).map_err(|why| wrong(format!("{name}: {why}")))?;
-    let png = encode_png_rgb(&picture.data, picture.width as u32, picture.height as u32).map_err(|why| Error::new(Kind::Internal, "scene_picture", why.to_string()))?;
     let access = vault::admit_work(project).await?;
-    let sha256 = tokio::task::block_in_place(|| {
+    let (number, shot, place, sha256) = tokio::task::block_in_place(|| {
         let _read = access.here();
+        let (number, shot, place, picture) = plan.above(number.map(|number| number as usize), 1280, 720).map_err(|why| wrong(format!("{name}: {why}")))?;
+        let png = encode_png_rgb(&picture.data, picture.width as u32, picture.height as u32).map_err(|why| Error::new(Kind::Internal, "scene_picture", why.to_string()))?;
         // Beside its other files and nowhere else: an encrypted project's are encrypted there.
         let dir = &project.folder.dir;
         let io = |why: std::io::Error| Error::new(Kind::Internal, "scene_picture", why.to_string());
         let mut part = tempfile::Builder::new().suffix(".png").tempfile_in(dir).map_err(io)?;
         part.write_all(&png).map_err(io)?;
-        project.folder.keep(part.path())
+        Ok::<_, Error>((number, shot, place, project.folder.keep(part.path())?))
     })?;
     Ok((format!("{name}, shot {number} \"{shot}\" in {place}, from above as it ends. The front is below, and an arrow shows where somebody looks:"), sha256))
 }
@@ -146,7 +146,8 @@ pub(super) async fn call(at: &At<'_>, args: &Args<'_>, function: &str) -> Result
         None => plan::Plan::default(),
         Some(scene) => plan::read(scene).map_err(|wrongs| wrong(format!("{name} can't be changed as it stands: {}", wrongs.into_iter().map(|(at, why)| format!("{at}: {why}")).collect::<Vec<_>>().join(" "))))?,
     };
-    let (next, said) = was.call(if begins { "begin" } else { function }, &given).map_err(wrong)?;
+    // The whole film is told anew from it.
+    let (next, said) = tokio::task::block_in_place(|| was.call(if begins { "begin" } else { function }, &given)).map_err(wrong)?;
     if let Some((_, why)) = next.wrong().into_iter().next() {
         return Err(wrong(why));
     }
@@ -156,7 +157,8 @@ pub(super) async fn call(at: &At<'_>, args: &Args<'_>, function: &str) -> Result
         (true, None) => format!("{said}{}\n\n{GUIDE}", comes_to(&story, next.seconds)),
         (true, Some(_)) => format!("{said}{}", comes_to(&story, next.seconds)),
     };
-    if next == was && held.is_some() {
+    // Begun once more, it has another story, though the film is as long as before.
+    if next == was && held.is_some() && !begins {
         return Ok(Wrote { name, output, said: "Read the Scene".into(), worked: None });
     }
     let mut node = Map::from_iter([("kind".to_owned(), json!(FIELD)), (FIELD.to_owned(), json!(next))]);

@@ -192,3 +192,35 @@ fn what_qwen4_calls_leads_on() {
     assert!(says("close_shot", json!({})).starts_with("Nothing is open: a shot ends by itself as the next one begins."));
     assert!(says("shot", json!({"name": "b", "place": "Gallery", "seconds": 8, "begins": "goes on", "shows": ["Liv"], "size": "medium", "view": "any"})).starts_with("Shot b begins, the film is 16"));
 }
+
+/// A shot that's open and has nothing done in it can't be taken back, and one that another computer took out counts as closed.
+#[test]
+fn an_opened_shot_that_is_gone_is_closed() {
+    let mut plan = Plan::default();
+    let mut says = |plan: &mut Plan, name: &str, args: Value| kept(plan, &json!({"name": name, "args": args}));
+    says(&mut plan, "new_place", json!({"name": "Pier", "kind": "outdoors", "light": "noon"}));
+    says(&mut plan, "put_person", json!({"name": "Wim", "place": "Pier", "where": "in the middle", "pose": "stands"}));
+    for (shot, facing) in [("a", "left"), ("b", "right")] {
+        says(&mut plan, "shot", json!({"name": shot, "place": "Pier", "seconds": 5, "begins": "cut", "shows": ["Wim"], "size": "wide", "view": "any"}));
+        says(&mut plan, "change", json!({"who": "Wim", "facing": facing, "story": "He turns"}));
+    }
+    says(&mut plan, "open_shot", json!({"shot": "b"}));
+    let opened = plan.clone();
+    assert!(says(&mut plan, "take_back", json!({})).starts_with("Taken back: change Wim."));
+    assert_eq!(says(&mut plan, "take_back", json!({})), "Not done: Nothing is done in shot b now. To take out the shot itself, call close_shot and then remove.");
+
+    for (name, args) in [
+        ("change", json!({"who": "Wim", "facing": "us", "story": "He turns"})),
+        ("take_back", json!({})),
+        ("put_person", json!({"name": "Ada", "place": "Pier", "where": "left of", "of": "Wim", "pose": "stands"})),
+        ("put_thing", json!({"name": "rope", "kind": "bag", "place": "Pier", "where": "held by", "of": "Wim"})),
+        ("close_shot", json!({})),
+        ("who_is_where", json!({})),
+    ] {
+        let mut plan = opened.clone();
+        plan.shots.remove("b");
+        let said = says(&mut plan, name, args);
+        assert!(!said.starts_with("Not done"), "{name}: {said}");
+        assert!(name == "who_is_where" || plan.open.is_none(), "{name}");
+    }
+}

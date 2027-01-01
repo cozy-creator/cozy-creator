@@ -367,6 +367,10 @@ impl Plan {
 
     /// Function `name` called with `args`: the plan as it is then, and what's answered. An error changes nothing.
     pub fn call(&self, name: &str, args: &Map<String, Value>) -> Told<(Self, String)> {
+        // One computer opened a shot and another took it out: nothing is open then.
+        if matches!(&self.open, Some(Open::Shot(shot) | Open::Told(shot)) if !self.shots.contains_key(shot)) {
+            return Self { open: None, ..self.clone() }.call(name, args);
+        }
         let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_owned);
         let named = |key: &str| text(key).ok_or_else(|| format!("{name} needs {key}."));
         let seconds = || args.get("seconds").and_then(Value::as_f64).map(|seconds| seconds.round().max(0.) as u32);
@@ -454,8 +458,9 @@ impl Plan {
                 let held = plan.shots.get_mut(&shot).expect("it runs");
                 let said = match held.does.pop() {
                     Some(does) => format!("Taken back: {}.", does.of()),
+                    None if plan.open.is_some() => return Err(format!("Nothing is done in shot {shot} now. To take out the shot itself, call close_shot and then remove.")),
                     None => {
-                        plan.shots.remove(&shot);
+                        plan.takes_out(&shot);
                         format!("Taken back: shot {shot}.")
                     }
                 };
@@ -594,6 +599,16 @@ impl Plan {
         Ok((self, format!("Shot {name} is open, with nothing done in it yet. {now} If you tell nothing, it stays as it was. This is done in it: {done}. Tell it anew, then call close_shot.")))
     }
 
+    /// Takes shot `name` out. Who was put for it is there for the one that follows.
+    fn takes_out(&mut self, name: &str) {
+        let Some(Shot { nth, begins, .. }) = self.shots.remove(name) else { return };
+        let after = self.in_order().into_iter().find(|(_, held)| held.nth > nth).map(|held| held.0.clone());
+        let next = after.and_then(|name| self.shots.get_mut(&name)).map_or(&mut self.next, |held| &mut held.begins);
+        for (name, spot) in begins {
+            next.entry(name).or_insert(spot);
+        }
+    }
+
     fn removes(mut self, name: &str) -> Told<(Self, String)> {
         match &self.open {
             Some(Open::Beginning) => {
@@ -607,13 +622,7 @@ impl Plan {
             Some(Open::Shot(_) | Open::Told(_)) => Err("Call close_shot first.".into()),
             None => {
                 let shot = self.shot_named(name)?;
-                let (nth, begins) = self.shots.remove(&shot).map(|held| (held.nth, held.begins)).expect("it was just found");
-                // Who was put for it is there for the one that follows.
-                let after = self.in_order().into_iter().find(|(_, held)| held.nth > nth).map(|held| held.0.clone());
-                let next = after.and_then(|name| self.shots.get_mut(&name)).map_or(&mut self.next, |held| &mut held.begins);
-                for (name, spot) in begins {
-                    next.entry(name).or_insert(spot);
-                }
+                self.takes_out(&shot);
                 let said = format!("Shot {shot} is out. {}", self.sums_up());
                 Ok((self, said))
             }

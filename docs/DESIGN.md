@@ -248,7 +248,7 @@ A box of kind `scene` holds one in its field `scene`, as how things stand to eac
 
 [`crates/scene-plan`](../crates/scene-plan/) is all that's known of it. `plan` is what's kept, and each of the assistant's functions is one edit of that. `tell` tells the whole film anew from it, call after call, and the edit's own line is the answer: what's true then ("Bastian stands at counter in Kiosk, faces Orla, holds umbrella"), or why it can't be done, and then nothing is written. So a shot in the middle can be told anew while the rest stays; what no longer fits stays in the plan and is said. `solve` turns "behind the counter" into a place, and `film` carries everybody over from shot to shot and gives `crates/scene` its numbers (cl-1957).
 
-A chat is offered `begin_scene` always, and the other functions once the project has a Scene, so no other chat carries them. `begin_scene` answers with how a Scene is told. A call names the Scene if there are several. Calls that tell a Scene don't count towards the 50 things after which a chat that has rendered nothing stops: each is an edit that stands there.
+A chat is offered `begin_scene` always, and the other functions once the project has a Scene, so no other chat carries them. `begin_scene` answers with how a Scene is told. A call names the Scene if there are several. Calls that change a Scene don't count towards the 50 things after which a chat that has rendered nothing stops, as each is a step that stands there; after 250 of them a person is asked.
 
 ### Reusable results
 
