@@ -87,10 +87,10 @@ fn main() {
                 ("sin", sin.desc().clone(), sin.bytes().to_vec()),
             ];
             let named: Vec<(&str, TensorDesc)> = inputs.iter().map(|(n, d, _)| (*n, d.clone())).collect();
-            let inside = std::cell::RefCell::new(Vec::new());
             let names = std::cell::RefCell::new(Vec::new());
             let look = film.join("../inside-truth.safetensors").exists();
             let graph = Ops::record_multi(&named, weights.as_ref(), |ops, v| {
+                let inside = std::cell::RefCell::new(Vec::new());
                 let heads = Attn { approx: if card { Approx::Int8Dense } else { Approx::Exact }, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
                 let branch = Branch { given: [v[2], v[3], v[4]], turns: [v[5], v[6]], rows };
                 let made = transformer(ops, &c, &[branch], [v[0], v[1]], |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads), &inside)?;
