@@ -36,7 +36,7 @@ fn rows_of(x: &[f32], channels: usize) -> Vec<f32> {
 
 fn main() {
     let dir = std::env::args().nth(1).unwrap();
-    let c = TransformerConfig::from_json(&serde_json::from_slice(&std::fs::read(format!("{dir}/config.json")).unwrap()).unwrap()).unwrap();
+    let c: TransformerConfig = serde_json::from_slice(&std::fs::read(format!("{dir}/ours.json")).unwrap()).unwrap();
     println!("{c:?}");
     let store = CheckpointWeightStore::new();
     for (name, (dtype, shape, bytes)) in read(&format!("{dir}/ours.safetensors")) {

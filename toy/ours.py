@@ -22,3 +22,7 @@ for k, v in sd.items():
         if p[-2] in ("up_gate_proj", "shared_expert_fc1", "modality_specific_shared_expert_fc1"): part = halves(part)
         out[".".join(p[:-1] + [kind] + p[-1:]) if kind else k] = part
 save_file({k: v.contiguous().clone() for k, v in out.items()}, sys.argv[3]); print(len(out), "tensors")
+
+m = c["moe_config"]; w = c["hidden_size"]
+json.dump(dict(layers=c["num_layers"], width=w, head_dim=c["head_dim"], kv_heads=c["num_query_groups"], channels=[c["video_in_channels"], c["audio_in_channels"], c["text_in_channels"]], outer=len(c["mm_layers"]) // 2, dense_hidden=w * 4 * 2 // 3 // 128 * 128,
+               experts=dict(heads=H, count=E, top_k=m["top_k"], hidden=m["expert_intermediate_size"], shared_hidden=m["shared_expert_intermediate_size"], scale=m["route_scale"]), time_channels=64), open(sys.argv[3].replace(".safetensors", ".json"), "w"))
