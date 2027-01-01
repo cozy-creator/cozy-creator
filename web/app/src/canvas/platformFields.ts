@@ -12,6 +12,7 @@ export const BOX_METADATA_FIELDS = [
   "description",
   "character",
   "video_timeline",
+  "scene",
   "starred",
   "selected_version",
   "selected_version_id",

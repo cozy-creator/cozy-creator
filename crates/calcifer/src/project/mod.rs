@@ -53,6 +53,7 @@ mod film_tests;
 mod plain_tests;
 #[cfg(test)]
 mod rewrite_tests;
+mod scene_plan;
 #[cfg(test)]
 pub(crate) mod files_room_tests;
 #[cfg(test)]

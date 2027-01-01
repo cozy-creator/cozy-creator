@@ -163,6 +163,7 @@ const KINDS = {
   description: ["a", "a b", "a b, and theirs"],
   character: [hero("<a>", "<b>"), hero("<b>"), hero("<b>", "<theirs>")],
   video_timeline: [cut("<a>", "<b>"), cut("<b>"), cut("<b>", "<theirs>")],
+  scene: [{ people: { Orla: {} } }, { people: { Orla: { pose: "sits" } } }, { people: { Orla: { pose: "sits" }, Theirs: {} } }],
   starred: [false, true, false],
   selected_version: [1, 2, 3],
   selected_version_id: ["a", "b", "theirs"],
