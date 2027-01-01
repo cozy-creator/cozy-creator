@@ -1238,15 +1238,13 @@ impl<'g> Ops<'g> {
     /// round the weights of 128 keys together, and a strong sink would take the precision from its neighbours.
     pub fn attention_with_sinks(&self, q: Value<'g>, (k, v): (Value<'g>, Value<'g>), sinks: Value<'g>, p: &Attn<'g>) -> AuthorResult<Value<'g>> {
         const PLACES: usize = 128;
-        // A caller that asks for 8 bits means the attention.
-        let around = self.with_precision(PrecisionReq::exact_dense());
         let rows = self.net.desc(k)?.shape.get(1).copied().unwrap_or(0);
         let share = -(PLACES as f32).ln();
-        let each = around.add(sinks, around.clamp(sinks, share, share)?)?;
-        let each = around.cast_if_needed(around.reshape(each, &[1, p.heads, 1, 1])?, DType::F32)?;
-        let bias = around.pad(around.expand(each, &[1, p.heads, 1, PLACES])?, &[(0, 0), (0, 0), (0, 0), (0, rows)])?;
+        let each = self.add(sinks, self.clamp(sinks, share, share)?)?;
+        let each = self.cast_if_needed(self.reshape(each, &[1, p.heads, 1, 1])?, DType::F32)?;
+        let bias = self.pad(self.expand(each, &[1, p.heads, 1, PLACES])?, &[(0, 0), (0, 0), (0, 0), (0, rows)])?;
         let empty = [(0, 0), (PLACES, 0), (0, 0), (0, 0)];
-        let kv = (around.pad(k, &empty)?, around.pad(v, &empty)?);
+        let kv = (self.pad(k, &empty)?, self.pad(v, &empty)?);
         self.attention(q, &[kv], &Attn { bias: Some(Bias::Key(bias)), ..*p })
     }
 
@@ -2630,14 +2628,14 @@ mod tests {
     }
 
     #[test]
-    fn attention_in_8_bits_with_sinks_finds_a_kernel_for_every_operation() {
+    fn attention_with_sinks_in_8_bits_gets_the_kernel_that_takes_them() {
         use crate::exec::kernels::{ExecTarget, select_kernels_for_graph};
         let half = |heads: usize| TensorDesc::contiguous(vec![1, 1000, heads, 128], DType::Bf16);
         let inputs = [("q", half(8)), ("k", half(2)), ("v", half(2)), ("sinks", TensorDesc::contiguous(vec![8], DType::F32))];
-        let int8 = PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8);
-        let graph = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| ops.with_precision(int8).attention_with_sinks(x[0], (x[1], x[2]), x[3], &Attn::new(8, 2, 128))).unwrap();
-        let chosen = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
-        assert!(chosen.iter().any(|k| k.kernel_id == "cuda_backend::int8_attention_key_bias"), "{chosen:?}");
+        let int8 = Attn { approx: Approx::Int8Dense, ..Attn::new(8, 2, 128) };
+        let graph = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| ops.attention_with_sinks(x[0], (x[1], x[2]), x[3], &int8)).unwrap();
+        let chosen: Vec<_> = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap().iter().map(|k| k.kernel_id).collect();
+        assert!(chosen.contains(&"cuda_backend::int8_attention_key_bias"), "{chosen:?}");
     }
 
     /// Against the formula as MAGI-2's own code has it: the softmax's result, times the part of the weights that the sink leaves.
