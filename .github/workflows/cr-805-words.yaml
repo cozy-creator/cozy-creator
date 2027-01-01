@@ -1,0 +1,19 @@
+name: cr-805-words
+# Lives on this check branch only: the maker's sampler beside ours.
+on:
+  push:
+    branches: [check/cr-805-words]
+permissions:
+  contents: read
+jobs:
+  sampler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: |
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
+          uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy diffusers transformers scipy
+          git clone -q https://github.com/SandAI-org/MAGI-2-preview /tmp/up && git -C /tmp/up checkout -q f68a0f9; /tmp/v/bin/python toy/sampler.py /tmp/up
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test -p magi-2 --lib samples_as -- --nocapture 2>&1 | grep -E "OURS|^error|panicked|test " -A8 | head -60

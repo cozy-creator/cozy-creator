@@ -60,7 +60,12 @@ fn wrong(why: impl std::fmt::Display) -> AuthorError {
 /// `[1, words, 5120]`
 async fn read<'r>(req: &mut Request<'r>, text: &str) -> Result<Tensor<'r>> {
     let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_taps(Taps::layers([READ_AFTER], LayerPack::Concat)).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail);
-    Ok(req.encode_text(TEXT_ENCODER, &spec).await?.hidden)
+    // On the check branch only: what the encoder reads, [words, 5120] in F32, one file after another.
+    let read = req.encode_text(TEXT_ENCODER, &spec).await?.hidden;
+    let kept = req.readback(&read).await?.to_f32()?;
+    let name = (0..).map(|n| std::env::temp_dir().join(format!("magi-2-words-{n}-{}.f32", kept.len() / 5120))).find(|name| !name.exists()).unwrap();
+    std::fs::write(name, kept.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(wrong)?;
+    Ok(read)
 }
 
 /// What the maker's `FlowUniPCMultistepScheduler` goes through: how much noise is left before each step and after the last, and the
@@ -209,5 +214,21 @@ mod tests {
             assert!((left[at] - want).abs() < 2e-3, "{at}: {}", left[at]);
         }
         assert!(told.iter().zip(&left).all(|(t, l)| t <= l && l - t < 1e-3 + 1e-6));
+    }
+
+    #[test]
+    fn samples_as_the_maker_does() {
+        use super::*;
+        let (left, told) = schedule();
+        let sampler = Sampler::new(SamplerKind::UniPc { order: 2, bh2: true }, Grid::sigmas(left, SigmaSpace::Flow).unwrap(), PredictionKind::Velocity).unwrap();
+        let mut state = strassen::author::sampler::UniPcState::with_variant(2, true).unwrap();
+        let mut x = vec![-1.7_f32, -0.6, 0.05, 0.4, 1.1, 2.3];
+        for (n, step) in sampler.steps().enumerate() {
+            let v: Vec<f32> = x.iter().map(|x| (2.0 * x).sin() + 0.5 * (3.0 * x * told[n]).cos() - 0.3 * x).collect();
+            strassen::author::sampler::step_unipc_f32(&mut x, &v, step, &mut state).unwrap();
+            if [0, 1, 2, 10, 50, 97, 98, 99].contains(&n) {
+                println!("OURS {n} {x:?}");
+            }
+        }
     }
 }
