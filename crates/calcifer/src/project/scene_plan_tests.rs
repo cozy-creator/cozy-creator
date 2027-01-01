@@ -2,7 +2,7 @@ use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Value, json};
 
 use super::read;
-use crate::project::{apply, plain_tests::{self, deep}};
+use crate::project::{apply, assets, plain_tests::{self, deep}};
 
 /// Two people at a kiosk: one brings an umbrella, lays it on the counter and leaves.
 pub(in crate::project) fn kiosk() -> Value {
@@ -92,6 +92,17 @@ fn a_scene_is_a_box_like_any_other() {
         assert_eq!(held(), Some(moved));
         let elsewhere = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": {"Note": {"kind": "text", "text": "a", "scene": kiosk()}}}).to_string()))).await.unwrap_or_else(|why| panic!("{:?}", why.0)).0;
         assert_eq!(elsewhere.errors[0].path, "Note.scene");
+
+        // By the page's way too, which goes past `apply`.
+        let patch = async |fields: Value, tool: Option<&str>| {
+            let body = Bytes::from(json!({"fields": fields, "tool": tool}).to_string());
+            assets::patch(State(api.clone()), Path((project.id.clone(), "Morning".to_owned())), Ok(body)).await.map(drop).map_err(|why| why.0.message.to_string())
+        };
+        let only = Err("Only a box of the kind scene holds a Scene.".to_owned());
+        assert_eq!(patch(json!({"node_kind": "image"}), None).await, only);
+        assert_eq!(patch(json!({}), Some("cozy/auto")).await, Err("This scene box can't use cozy/auto.".to_owned()));
+        assert_eq!(patch(json!({"node_kind": "image", "scene": null}), None).await, Ok(()));
+        assert_eq!(patch(json!({"scene": kiosk()}), None).await, only);
         api.down().await.unwrap();
     });
 }

@@ -179,6 +179,12 @@ impl Written {
             }
         }
         let held = self.get_mut(name)?;
+        if fields.contains_key(SCENE) || fields.contains_key(NODE_KIND) {
+            let after = |field: &str| fields.get(field).or_else(|| held.get(field)).filter(|value| !value.is_null());
+            if after(SCENE).is_some() && after(NODE_KIND).and_then(Value::as_str) != Some(SCENE) {
+                return Err(Error::new(Kind::Validation, "scene", "Only a box of the kind scene holds a Scene."));
+            }
+        }
         super::character::guard(held, &mut translated)?;
         for (field, mut value) in translated {
             if field == NODE_KIND && value.as_str() == Some("video_edit") { value = json!("video"); }
