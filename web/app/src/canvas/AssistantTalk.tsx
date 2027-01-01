@@ -8,7 +8,7 @@ import { called } from "../panels/machines/words"
 import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
-import { type AssistantNow, assistantQuery, boxesOf, lookingAt, shownFor, whatItDid } from "./assistant"
+import { type AssistantNow, assistantQuery, boxesOf, lookingAt, shownFor, whatItDid, writingNow } from "./assistant"
 import { useBoard } from "./board/context"
 import { LET_GO, type LetGo } from "./carry"
 import { branch, endOf, lineOf, moving, type Turn, turnsOf, wentOn } from "./chat"
@@ -70,8 +70,8 @@ function AtWork({ talk, said }: { talk: Talk; said: Turn[] }) {
     : live?.summing || sum ? "Going back over what was said…"
     : live && machine && phase === NOT_RESPONDING ? `${called(machine)} isn't responding…`
     : gettingReady ? `${phase}${who?.title && ["Loading", "Downloading"].includes(phase) ? ` ${who.title}` : ""}…${share === undefined ? "" : ` ${percentOf(share)}%`}`
-    : lookingAt(now) ?? (live ? "Thinking…" : undefined)
-  const waits = live ? !talk.words : work ? !work.asks : false
+    : (live && writingNow(talk.call)) ?? lookingAt(now) ?? (live ? "Thinking…" : undefined)
+  const waits = live ? !talk.words || Boolean(writingNow(talk.call)) : work ? !work.asks : false
   return waits && words ? <p className="chat-note assistant-at-work" role="status">{words}</p> : null
 }
 

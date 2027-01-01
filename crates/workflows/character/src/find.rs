@@ -1,5 +1,5 @@
 //! Stills of somebody, or of a place, out of a video: what shows a video model who comes back into the picture (`cl-1580`).
-use super::{CROP, CropRect, FRAMES, ask, invalid};
+use super::{CROP, CropRect, FRAMES, ask, frame, invalid};
 use cozy_model_catalog::models::{
     birefnet::RemoveBackgroundInput,
     character::{CropInput, FindInVideoInput, FramesInput},
@@ -136,7 +136,7 @@ pub(super) async fn find(req: &mut Request<'_>, input: FindInVideoInput) -> Resu
     }
     req.stage("Looking through the video");
     let video = StagedMedia::with_kind(strassen_model::staged_media_digest(&input.video), MediaKind::Video).map_err(invalid)?;
-    let Frames { frames } = req.spawn(FRAMES, FramesInput { video, at_s }).await?;
+    let Frames { frames } = req.spawn(FRAMES, FramesInput { video, at_s, side: None, numbered: None }).await?;
     let ids: Vec<String> = frames.iter().map(Image::staged_ref).collect();
     let number = json!({"type": "integer", "minimum": 0, "maximum": frames.len()});
     let schema = record(json!({"pictures": {"type": "array", "minItems": look.len(), "maxItems": look.len(), "items": number}}));
@@ -184,7 +184,10 @@ pub(super) async fn frames(req: &mut Request<'_>, input: FramesInput) -> Result<
     let mut frames = vec![];
     for n in 0..shown.frame_count {
         req.check_cancelled()?;
-        let picture = HostImage::from_rgb8(shown.width, shown.height, shown.frame(n).unwrap_or_default().to_vec())?;
+        let (mut width, mut height, mut rgb) = (shown.width, shown.height, shown.frame(n).unwrap_or_default().to_vec());
+        if let Some(side) = input.side { (width, height, rgb) = frame::smaller(width, height, rgb, side)?; }
+        if input.numbered == Some(true) { frame::number(width, height, &mut rgb, n + 1); }
+        let picture = HostImage::from_rgb8(width, height, rgb)?;
         frames.push(req.image_from_host(picture, &ImageEncode::png()).await?);
     }
     Ok(Frames { frames })

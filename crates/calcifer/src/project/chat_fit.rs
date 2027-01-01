@@ -524,7 +524,7 @@ impl Walk {
                 _ = changed.changed() => true,
                 event = heard.recv() => match event {
                     Ok((id, event)) if id == run.id => {
-                        writes |= matches!(event, Event::OutputTextDelta { .. } | Event::ReasoningTextDelta { .. });
+                        writes |= matches!(event, Event::OutputTextDelta { .. } | Event::ReasoningTextDelta { .. } | Event::CallWriting { .. });
                         matches!(event, Event::Queued { .. } | Event::Waiting { .. })
                     }
                     Ok((id, Event::Created { .. } | Event::Queued { .. } | Event::InProgress { .. })) if behind && !writes && !awaited() && slows(&id) => break Some(id),

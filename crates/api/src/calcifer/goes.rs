@@ -20,6 +20,8 @@ pub const DIVIDER: &str = "_/prompt-enhancer/divide";
 pub const BEGAN: &str = "began_s";
 /// What looks in the film so far for who comes back into the picture.
 pub const FINDER: &str = "_/character/find_in_video";
+/// What finds a whole frame that shows what a query says (`cr-580`).
+pub const FRAME_FINDER: &str = "_/character/find_frame";
 /// Its output: a picture of each of them.
 pub const FOUND: &str = "pictures";
 /// The `role` of a picture that is of the take itself: whoever it shows comes back.

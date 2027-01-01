@@ -50,16 +50,24 @@ export function shownFor(calls: readonly Called[]): ReadonlyMap<Called, readonly
 }
 
 const own = (calls: readonly Called[] | undefined) => (calls ?? []).filter((call) => call.own)
-const given = (call: Called): { name?: unknown; names?: unknown } => { try { return JSON.parse(call.arguments) ?? {} } catch { return {} } }
+const given = (call: Pick<Called, "arguments">): { name?: unknown; names?: unknown } => { try { return JSON.parse(call.arguments) ?? {} } catch { return {} } }
 /** The boxes a call is about, by what they were called. */
-export const boxesOf = (call: Called): string[] => [given(call).name, given(call).names].flat().filter((name): name is string => typeof name === "string")
+export const boxesOf = (call: Pick<Called, "arguments">): string[] => [given(call).name, given(call).names].flat().filter((name): name is string => typeof name === "string")
 
 /** What it's looking up, as long as that lasts. None: what it does shows by itself. */
-export function lookingAt(call: Called | undefined): string | undefined {
+export function lookingAt(call: Pick<Called, "name" | "arguments"> | undefined): string | undefined {
   if (!call) return undefined
   const [box] = boxesOf(call)
   if (call.name === "read_box" || call.name === "look_at") return `Looking at ${box ?? "a box"}…`
   return ["list_", "grep_", "explain_"].some((does) => call.name.startsWith(does)) ? "Looking around…" : undefined
+}
+
+/** What it's writing: a call that isn't whole yet, by its name and what is known of its arguments. None: it isn't said. */
+export function writingNow(call: Pick<Called, "name" | "arguments"> | undefined): string | undefined {
+  if (!call) return undefined
+  const [box] = boxesOf(call)
+  if (call.name === "write_box" || call.name === "edit") return `Writing ${box ?? "a box"}…`
+  return call.name === "plan_timeline" ? `Planning ${box ?? "a film"}…` : lookingAt(call)
 }
 
 /** What it really did for a message, a line for each call, in Cozy's words and not the model's; and what it was to do and in the end didn't: a call

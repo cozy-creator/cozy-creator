@@ -501,8 +501,8 @@ impl Version {
         self.made().chain(self.seen())
     }
 
-    /// Those that are its own.
-    pub(crate) fn made(&self) -> impl Iterator<Item = &String> { self.files.values() }
+    /// Those that are its own, also the pictures kept with it.
+    pub(crate) fn made(&self) -> impl Iterator<Item = &String> { self.files.values().chain(self.pictures()) }
 
     /// Those that its chat was shown or looked at. Where they're from decides about them: one that's deleted for good goes, whatever chat saw it (cl-1967).
     /// One that came from nowhere else stays with the chat.
@@ -1646,6 +1646,11 @@ impl Lock {
     pub(crate) fn recorded(&self) -> BTreeSet<String> {
         let unread = self.assets.values().flat_map(|row| &row.unread).flat_map(|unread| &unread.hashes);
         self.listed().into_iter().chain(unread.cloned()).collect()
+    }
+
+    /// The searches whose frames it still lists.
+    pub(crate) fn searches(&self) -> BTreeSet<api::ids::RunId> {
+        self.runs.iter().filter(|row| row.function.starts_with(api::calcifer::goes::FRAME_FINDER)).filter_map(|row| row.run_id.clone()).collect()
     }
 
     /// Those of them that are files of the project's for sure: what a version that can't be read here names may be none.

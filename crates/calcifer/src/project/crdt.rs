@@ -1034,12 +1034,18 @@ impl Document {
         Ok(purged)
     }
 
+    /// The files that `takes`, by their ids, have now or had before: a picture kept with one stays its file when another takes its place.
+    pub(super) fn ever_had(&self, takes: &BTreeSet<&str>) -> BTreeSet<String> {
+        let versions = record_entries(&self.projection, "assets").filter_map(|(_, row)| object(row, "versions")).flatten();
+        versions.filter(|(id, _)| takes.contains(id.as_str())).filter_map(|(_, version)| object(version, "file_exts")).flat_map(Map::keys).cloned().collect()
+    }
+
     /// Those of `files` that no edit names, but for the edits of boxes gone for good: Undo in any other puts such a file back. None while one can't be read.
     fn unnamed_by_edits(&self, mut files: BTreeSet<String>) -> Result<BTreeSet<String>, Error> {
         let there = |id: &str| root_records(&self.projection, "boxes").and_then(|boxes| boxes.get(id)).is_some_and(|row| present(row));
         let emptied = |row: &Value| !row["deleted_ms"].is_null() && row["held"].is_null() && files_in(row, "held_media").is_empty()
             && object(row, "versions").is_none_or(|versions| versions.values().all(|version| version["purged"].as_bool().unwrap_or(false)));
-        let gone: Vec<(String, String)> = record_entries(&self.projection, "assets").filter(|(id, row)| !there(id) && (!present(row) || emptied(row))).map(|(id, row)| (id.clone(), text(row, "name"))).collect();
+        let gone: Vec<_> = record_entries(&self.projection, "assets").filter(|(id, row)| !there(id) && (!present(row) || emptied(row))).map(|(id, row)| super::history::Its::of_box(id, &text(row, "name"))).collect();
         let rows = ops_in(&self.projection)?;
         let whole = rows.len() == record_entries(&self.projection, "history").filter(|(_, row)| present(row)).count();
         match super::history::named_in(rows, &written_of(&self.projection), &gone).filter(|_| whole) {
