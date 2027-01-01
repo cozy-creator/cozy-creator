@@ -286,7 +286,7 @@ The [ordered package list](../crates/cozy-model-catalog/src/models/mod.rs) decla
 
 The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) imports [typed inputs and metadata](../crates/models/flux-3-klein/src/catalog.rs) and supplies its conversion recipes. Both are required Rust sources under `crates/`. A missing input fails compilation. Models without conversions need no recipe. No model library, directory scan or custom build step is required to read the catalog.
 
-On a tool with one required video `plate`, use `<Edit:Video1>` in the prompt to supply that input. A take number or frame range stays attached. A separate ordinary mention can still reference that same video. Only one edit target is allowed. Conflicting explicit inputs are refused. Old saved plate mentions remain readable. The selected tool and edit mode stay unchanged.
+On a tool with one required video `plate`, use `<Edit:Video1>` in the prompt to supply that input. A take number or frame range stays attached. Another mention of that same video is only its name in the words, "the guide video": it isn't sent a second time as a reference (Owner decision 2027-01-01, `cl-1965`). Only one edit target is allowed. Conflicting explicit inputs are refused. Old saved plate mentions remain readable. The selected tool and edit mode stay unchanged.
 
 #### Self-description (cr-426)
 
