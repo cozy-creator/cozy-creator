@@ -722,7 +722,7 @@ pub(crate) fn tables() -> &'static [Table] {
 pub fn tables_digest() -> &'static str {
     static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DIGEST.get_or_init(|| {
-        let tables = TABLES.iter().chain([&super::keep::KEEPS, &super::experts::RULE, &crate::canonical::RULE]).copied();
+        let tables = TABLES.iter().chain([&super::keep::KEEPS, &super::experts::RULE, &super::magi_2::RULE, &crate::canonical::RULE]).copied();
         crate::sha256::hex_digest(tables.collect::<Vec<_>>().join("\0").as_bytes())
     })
 }
