@@ -1,13 +1,13 @@
 // Metadata only. Compiled by cozy-model-catalog, independent of the execution crate.
 
 use cozy_plugin_spec::{
-    AspectRatio, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptForm, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RuntimeKind, SlotKind, SlotSpec, entrypoint_spec,
+    AspectRatio, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptForm, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, entrypoint_spec,
 };
 
 use crate::shared::RATIO_4_EXTRA_JSON;
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.")]
+#[cozy(entrypoint = "generate", summary = "MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
     #[cozy(default)]
     pub prompt: PromptInput,
@@ -67,6 +67,6 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
     },
     prompt_guide: None,
     recipes: &[],
-    retired_fields: &[],
+    retired_fields: &[RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." }],
     capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };
