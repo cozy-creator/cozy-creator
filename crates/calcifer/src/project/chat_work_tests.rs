@@ -1524,6 +1524,39 @@ fn a_client_calls_them_too() {
     });
 }
 
+/// A box says who wrote its full text and whether a render sends it, the assistant's as the rewriter's. So nobody who shows it works that out again.
+#[test]
+fn a_box_says_who_wrote_its_full_text_and_whether_it_holds() {
+    deep(async {
+        let chat = Chat::new().await;
+        let full = "A photograph of a wooden boat at dusk.";
+        let (status, wrote) = chat.calls("write_box", json!({"name": "Boat", "kind": "image", "tool": IMAGE, "prompt": "A boat at dusk.", "expanded": full}), None).await;
+        assert_eq!(status, 200, "{wrote}");
+        let says = async |by: &str, holds: bool| {
+            let read = chat.asks(reqwest::Method::GET, "assets/Boat", json!({})).await.1;
+            let row = read.get("asset").unwrap_or(&read);
+            assert_eq!(row["full"], json!({"model": IMAGE, "by": by, "holds": holds}), "{row}");
+            let held = chat.asks(reqwest::Method::GET, "nodes?names=Boat", json!({})).await.1["nodes"]["Boat"]["enhanced"].clone();
+            assert_eq!((&held[IMAGE]["by"], &held[IMAGE]["active"]), (&json!(by), &json!(holds)), "{held}");
+            // `cozy apply` takes back what `cozy get` said, and who wrote it isn't kept a second time.
+            super::format::enhanced_map(Some(&held)).unwrap();
+            assert!(chat.field("Boat", "enhanced")[IMAGE].get("by").is_none());
+            row["basis"].as_str().unwrap().to_owned()
+        };
+        says("assistant", true).await;
+        chat.edits("Boat", json!({"fields": {"prompt": "A boat at noon."}})).await;
+        let basis = says("assistant", false).await;
+        let rewrite = super::format::EnhancedPrompt { prompt: Some("A wooden boat at noon.".into()), active: true, basis: Some(basis), rewriter: Some("qwen4".into()), ..Default::default() };
+        assert!(super::vlm_routes::persist_enhanced_prompt(&chat.project.folder, "Boat", IMAGE, None, rewrite).unwrap());
+        says("rewriter", true).await;
+        chat.edits("Boat", json!({"fields": {"prompt": "A boat at night."}})).await;
+        says("rewriter", false).await;
+        let read = chat.asks(reqwest::Method::GET, "assets/shot_1", json!({})).await.1;
+        assert_eq!(read.get("asset").unwrap_or(&read).get("full"), None, "none is written");
+        chat.api.down().await.unwrap();
+    });
+}
+
 fn kept(dir: &std::path::Path) -> Option<Value> {
     let db = super::db::open(&dir.join(super::db::DB)).unwrap();
     let mut rows = db.prepare("SELECT value FROM meta WHERE key = 'walk_unread'").unwrap();

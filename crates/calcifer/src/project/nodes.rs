@@ -298,8 +298,10 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     }
     if !view.enhanced.is_empty() {
         let mut enhanced = format::enhanced_to_value(&view.enhanced);
-        for held in enhanced.as_object_mut().into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut) {
+        for (model, held) in enhanced.as_object_mut().into_iter().flatten() {
+            let Some(held) = held.as_object_mut() else { continue };
             held.entry("active").or_insert(json!(false));
+            held.insert(format::BY.to_owned(), json!(view.enhanced[model].by()));
         }
         node.insert(ENHANCED.to_owned(), enhanced);
     }

@@ -3729,6 +3729,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
         messages: vec![],
         inputs: standing.inputs.clone(),
         basis: standing.basis.clone(),
+        full: doc.full_text(i, standing),
         path: main_path(lock, &files),
         files: listed(lock, &files),
         sha256: main.map(|file| file.sha256.clone()),

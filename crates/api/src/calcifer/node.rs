@@ -252,7 +252,7 @@ pub fn schema(tools: &[Tool]) -> Value {
         ("enhanced".to_owned(), json!({
             "type": ["object", "null"],
             "readOnly": true,
-            "description": "What the rewriter wrote from the prompt, by model (`<tool>` or `<tool>@<checkpoint>`). A render doesn't send one that says `active: false`: something it was written from has changed, or the box skips the rewrite or uses another model. It isn't for writing your own: put your own words in the prompt and set `rewriter: off`",
+            "description": "The prompt in full for a model (`<tool>` or `<tool>@<checkpoint>`), `by` the rewriter or the assistant. A render doesn't send one that says `active: false`: something it was written from has changed, or the box skips the rewrite or uses another model. It isn't for writing your own: put your own words in the prompt and set `rewriter: off`",
         })),
         ("approved".to_owned(), json!({"type": ["integer", "null"], "minimum": 1, "description": "The take it stands on"})),
         ("takes".to_owned(), json!({"type": "array", "items": {"$ref": "#/$defs/take"}})),
@@ -699,7 +699,7 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         row("collapsed", "text node only: true to collapse on the canvas"),
         row("<tool id>", "the tool's id IS the YAML key (not `tool:`), mapping to its fields, model slots and loras: cozy explain <tool id>"),
         row("rewriter", "off sends the prompt as you wrote it; null leaves rewriting it to Settings"),
-        row("enhanced", "read-only: what the rewriter wrote from the prompt, by model. active: false is one a render won't send"),
+        row("enhanced", "read-only: the prompt in full, by model, and who wrote it. active: false is one a render won't send"),
         row("approved", "a take number, or null"),
         row("takes", "read-only; an entry with only file: imports that file as the next take"),
         row("rev", "read-only: what apply merges against"),

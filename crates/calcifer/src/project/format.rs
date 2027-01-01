@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use api::{
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
-    calcifer::project::{Read, Timeline, Warning},
+    calcifer::project::{FullText, Read, Timeline, Warning, WrittenBy},
     calcifer::tool::EDIT,
 };
 use serde_json::{Map, Value, json};
@@ -101,6 +101,11 @@ impl EnhancedPrompt {
         self.prompt_non_empty().is_none() && self.negative_non_empty().is_none()
     }
 
+    /// Only the assistant writes one as it plans (`vlm_routes::keep_expansion`).
+    pub(crate) fn by(&self) -> WrittenBy {
+        if self.basis.as_deref().is_some_and(|basis| basis.starts_with(PLANNED)) { WrittenBy::Assistant } else { WrittenBy::Rewriter }
+    }
+
     pub(crate) fn to_value(&self) -> Value {
         let mut map = Map::new();
         if let Some(prompt) = self.prompt_non_empty() {
@@ -151,6 +156,7 @@ impl EnhancedPrompt {
 
 /// `enhanced[model_key].active`: the box shows the draft, not Original.
 const ACTIVE: &str = "active";
+pub(super) const BY: &str = "by";
 /// How the basis of an expansion written with a plan begins (`Doc::planned_basis`).
 const PLANNED: &str = "plan:";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
@@ -264,6 +270,8 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
                     ));
                 }
             },
+            // Said of it as it's read (`EnhancedPrompt::by`), and never kept.
+            BY => {}
             ACTIVE => match v {
                 Value::Null => {}
                 Value::Bool(on) => ep.active = *on,
@@ -1359,6 +1367,12 @@ impl Doc {
     /// references as they stand now. Else Original's words go.
     pub(crate) fn enhanced_in_force(&self, i: usize, stand: &[Standing]) -> Option<&EnhancedPrompt> {
         stand.get(i).filter(|now| now.enhanced).and_then(|_| self.assets[i].shown_enhanced_effective())
+    }
+
+    /// Who wrote the full text that asset `i` has for its model, and whether it's in force.
+    pub(crate) fn full_text(&self, i: usize, now: &Standing) -> Option<FullText> {
+        let by = self.assets[i].shown_enhanced()?.by();
+        Some(FullText { model: self.assets[i].active_model_key()?, by, holds: now.enhanced })
     }
 
     /// Asset `i` has a rewrite of another Original or other references, which a render doesn't send.

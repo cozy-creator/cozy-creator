@@ -1,4 +1,4 @@
-import type { AutoRouteProvenance, JsonValue, Tool, ToolField, ToolModel } from "../api/calcifer"
+import type { AutoRouteProvenance, FullText, JsonValue, Tool, ToolField, ToolModel } from "../api/calcifer"
 import { PLATFORM_FIELDS } from "./platformFields"
 
 /** Canonical tool ID for the built-in opt-in Qwen4-35B Auto router. */
@@ -452,23 +452,21 @@ export function lookupEnhancedForModelKey(
   return match?.[1]
 }
 
-/**
- * Selects ONLY the active model's enhanced entry (never leaking an entry written for a different
- * model such as `minimax-h3-image` after switching the card to `qwen-image-2`, `cl-1740`).
- */
+/** The full text of a box's active model, if a render would send it. Whether it holds is Calcifer's to say (`Asset.full`): what it was written from isn't all here. */
 export function selectActiveEnhancedEntry(
   enhancedMap: Record<string, EnhancedEntry>,
   modelKey: string | null,
-  basis: string | null | undefined,
+  full: FullText | null | undefined,
   enhancerMode: string,
 ): EnhancedEntry | undefined {
-  if (!modelKey || !basis || enhancerMode === "off") return undefined
+  if (!modelKey || !full?.holds || stripKeyPrefix(full.model) !== modelKey || enhancerMode === "off") return undefined
   const held = lookupEnhancedForModelKey(enhancedMap, modelKey)
-  if (!held || held.active !== true) return undefined
-  if (held.rewriter !== enhancerMode) return undefined
-  // One saved without a length and sound stands for any, and one written before the megapixels were set by hand stands (`basis_holds`).
-  const plus = basis.indexOf("+")
-  const legacyBasis = plus > 0 ? basis.slice(0, plus) : null
-  if (!held.basis || (held.basis !== basis && held.basis !== legacyBasis && held.basis !== basis.replace(/\+sized$/, ""))) return undefined
-  return held
+  return held?.active === true && held.rewriter === enhancerMode ? held : undefined
+}
+
+/** Who wrote the full text of `modelKey`, as a person calls them. None where that isn't known, as of a draft that isn't the open one. */
+export function writerOf(entry: EnhancedEntry | undefined, modelKey: string | null, full: FullText | null | undefined): string | undefined {
+  if (!entry?.prompt || !full || stripKeyPrefix(full.model) !== modelKey) return undefined
+  if (full.by === "assistant") return "the assistant"
+  return entry.rewriter === "qwen4" ? "Qwen4" : (entry.rewriter_label ?? undefined)
 }

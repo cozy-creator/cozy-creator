@@ -1534,10 +1534,12 @@ pub struct Asset {
     /// Its memo key's inputs now; None while something it reads has no state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<String>,
-    /// What an Enhanced draft written now is written from: its Original prompt and what it references. A draft whose `basis` differs
-    /// is stale, and a render doesn't send it.
+    /// What a full text written now is written from: its prompt and what it references. Whether the one it has holds is `full`'s to say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
+    /// Its full text for the model it has now. None: none is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full: Option<FullText>,
     /// Its state by output name (`video`, `image`, `latents`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, File>,
@@ -1626,6 +1628,24 @@ pub struct Asset {
 pub enum DirectorNow {
     Begun,
     Asks,
+}
+
+/// A box's prompt in full, in its model's own form, made of its short one. The text itself is `fields.enhanced[model]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct FullText {
+    pub model: String,
+    pub by: WrittenBy,
+    /// A render sends it as things stand. Else something it was written from has changed, or the box skips the rewrite.
+    pub holds: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum WrittenBy {
+    Assistant,
+    Rewriter,
 }
 
 /// Live status of a box's queued or in-progress speculative prompt enhancement (`cl-1855`).

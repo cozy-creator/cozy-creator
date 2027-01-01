@@ -22,10 +22,10 @@ async function open(page: Page, scratch: ScratchProjectHandle) {
     const n = asked.length
     if (state.hold) return
     const read = await page.evaluate(async (url) => (await fetch(url)).json(), box)
-    const { basis, tool, fields } = read.asset ?? read
+    const { basis, full, tool, fields } = read.asset ?? read
     expect(basis && tool).toBeTruthy()
     // One that stands is answered as it is, unless it's to be written anew.
-    if (!ask.force && fields?.enhanced?.[tool]?.basis === basis) return route.fulfill({ json: { status: "cached", model_key: tool } })
+    if (!ask.force && full?.holds) return route.fulfill({ json: { status: "cached", model_key: tool } })
     await patch({ enhanced: { ...fields?.enhanced, [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6", ...(state.chosen && { inferred_params: state.chosen }) } } })
     await route.fulfill({ json: { status: "enhanced" } }).catch(() => {})
   })
@@ -66,7 +66,7 @@ test("a rewrite is only read, and one box can skip it", async ({ page }, info) =
     await page.keyboard.type("A red lighthouse at noon.")
     await expect(words).toHaveText(/^Rewrite \d+\./)
     await expect(state).toHaveCount(0)
-    await expect(title).toHaveText("for MiniMax H3")
+    await expect(title).toHaveText("for MiniMax H3, written by Qwen4")
 
     // No box to type in, no Clear, and typing over it changes nothing.
     await expect(drawer.locator("textarea, input, select, [contenteditable]")).toHaveCount(0)
@@ -115,6 +115,49 @@ test("a rewrite is only read, and one box can skip it", async ({ page }, info) =
     await expect(state).toHaveText(OUTDATED)
     await expect(words).toHaveText(/^Rewrite \d+\./)
     await shots.snap(page, "outdated")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("the full text says who wrote it, and when it's out of date", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("who-wrote-it", info)
+  const scratch = createScratchProject("who_wrote_it")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, buildVideoShotYaml("shot", VIDEO_MODEL, "", 12345).yaml)
+    const { asked, patch, url, prompt, words, refresh, state, title } = await open(page, scratch)
+    await prompt.click()
+    await page.keyboard.type("A red lighthouse at noon.")
+    await expect(words).toHaveText(/^Rewrite \d+\./)
+    await expect(title).toHaveText("for MiniMax H3, written by Qwen4")
+    await expect(state).toHaveCount(0)
+    await shots.snap(page, "by_the_rewriter")
+
+    // The assistant's own function, as a chat calls it: the short prompt and the same in full.
+    const given = { name: "shot", prompt: "A wooden boat at dusk.", expanded: "summary: A wooden boat drifts past the quay at dusk.\n\ndetailed_description: [Shot 1] The boat glides from left to right." }
+    const before = asked.length
+    const status = await page.evaluate(async ([to, body]) => (await fetch(to, { method: "POST", headers: { "content-type": "application/json" }, body })).status, [url().replace(/assets\/[^/]+$/, "functions/write_box"), JSON.stringify({ arguments: given })])
+    expect(status).toBe(200)
+    await expect(prompt).toHaveText(given.prompt)
+    await expect(words).toContainText("A wooden boat drifts past the quay at dusk.")
+    await expect(title).toHaveText("for MiniMax H3, written by the assistant")
+    // It holds, so it stays as the page asks ahead for a rewrite, and no line says that it's old.
+    await expect.poll(() => asked.length).toBeGreaterThan(before)
+    await expect(words).toContainText("A wooden boat drifts past the quay at dusk.")
+    await expect(state).toHaveCount(0)
+    await shots.snap(page, "by_the_assistant")
+
+    await patch({ aspect_ratio: "9:16" })
+    await expect(state).toHaveText(OUTDATED)
+    await expect(title).toHaveText("for MiniMax H3, written by the assistant")
+    await shots.snap(page, "out_of_date")
+    await refresh.click()
+    await expect(words).toHaveText(/^Rewrite \d+\./)
+    await expect(title).toHaveText("for MiniMax H3, written by Qwen4")
+    await expect(state).toHaveCount(0)
     health.assertClean("at the end")
   } finally {
     await page.close()
