@@ -49,7 +49,7 @@ fn prepare(input: &GenerateInput, ctx: &TypedPrepareCtx<'_>) -> ModelResult<Entr
     let (width, height, rows) = ((columns * PIXELS) as u32, (lines * PIXELS) as u32, clip.total() as u32);
     let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
     hints.geometry = Some(DenoiseGeometry::video(width, height, clip.pictures() as u32).with_sequence_tokens(rows, 2 * rows).with_length_counts(true));
-    hints.steps_hint = STEPS as u32;
+    hints.steps_hint = STEPS;
     hints.output_meta.width = width;
     hints.output_meta.height = height;
     hints.output_meta.seed = seed;
