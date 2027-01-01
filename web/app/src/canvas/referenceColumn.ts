@@ -92,14 +92,14 @@ export function matchOmittedReferenceLabel(
 export function readDraftOmittedReferences(
   store: Pick<CanvasStore, "valueOf">,
   name: string,
-  asset: Pick<NonNullable<NodeRecord["asset"]>, "tool" | "basis">,
+  asset: Pick<NonNullable<NodeRecord["asset"]>, "tool" | "full">,
   rewriterSetting = "qwen4",
 ): string[] {
   const enhancerMode = resolveEnhancerMode(store.valueOf(name, "rewriter"), rewriterSetting)
   if (enhancerMode === "off") return []
   const enhancedMap = readEnhancedMap(store.valueOf(name, "enhanced"))
   const modelKey = activeEnhancedModelKey(asset.tool, store.valueOf(name, "models") ?? null)
-  const entry = selectActiveEnhancedEntry(enhancedMap, modelKey, asset.basis, enhancerMode)
+  const entry = selectActiveEnhancedEntry(enhancedMap, modelKey, asset.full, enhancerMode)
   if (!entry) return []
   return Array.isArray(entry.omitted_references)
     ? entry.omitted_references.filter((id): id is string => typeof id === "string" && id.trim().length > 0)

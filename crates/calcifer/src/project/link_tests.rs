@@ -63,7 +63,7 @@ fn half_a_file<const N: usize>(file: Vec<u8>) -> (String, [mpsc::Sender<()>; N])
 }
 
 /// What a link's file is, is told by how it begins: a PNG's header, 96 by 64, and nothing to draw.
-fn picture() -> Vec<u8> {
+pub(super) fn picture() -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x60\x00\x00\x00\x40\x08\x02\x00\x00\x00".to_vec();
     bytes.resize(8192, 7);
     bytes

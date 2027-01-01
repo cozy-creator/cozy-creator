@@ -1,0 +1,143 @@
+use axum::{body::Bytes, extract::{Path, State}};
+use serde_json::{Value, json};
+
+use super::read;
+use crate::project::{apply, assets, plain_tests::{self, deep}};
+
+/// Two people at a kiosk: one brings an umbrella, lays it on the counter and leaves.
+pub(in crate::project) fn kiosk() -> Value {
+    json!({
+        "seconds": 14,
+        "places": {"Kiosk": {"kind": "small_room", "light": "grey morning"}},
+        "people": {
+            "Orla": {"place": "Kiosk", "where": "behind", "of": "counter", "pose": "stands", "facing": "us"},
+            "Bastian": {},
+        },
+        "things": {
+            "counter": {"kind": "counter", "place": "Kiosk", "where": "in the middle"},
+            "umbrella": {"kind": "umbrella", "place": "Kiosk", "where": "held by", "of": "Bastian"},
+        },
+        "shots": {
+            "He comes": {"nth": 1.0, "place": "Kiosk", "seconds": 8, "view": {"shows": ["Orla", "Bastian"], "size": "wide"}, "does": [
+                {"do": "go", "who": "Bastian", "to": {"where": "in front of", "of": "counter", "facing": "Orla"}, "story": "Bastian comes in"},
+                {"do": "lay", "who": "Bastian", "thing": "umbrella", "to": {"where": "on", "of": "counter"}, "story": "He lays the umbrella down"},
+            ]},
+            "He goes": {"nth": 2.0, "place": "Kiosk", "seconds": 6, "goes_on": true, "view": {"shows": ["umbrella"], "size": "close"}, "does": [
+                {"do": "leave", "who": "Bastian", "story": "Bastian leaves"},
+                {"do": "camera", "view": {"shows": ["Orla"], "size": "medium", "from": "face"}},
+            ]},
+        },
+    })
+}
+
+#[test]
+fn what_is_wrong_with_a_scene_is_said_in_a_sentence() {
+    let plan = read(&kiosk()).unwrap();
+    assert_eq!(plan.in_order().iter().map(|shot| shot.0.as_str()).collect::<Vec<_>>(), ["He comes", "He goes"]);
+    assert_eq!(serde_json::to_value(&plan).unwrap(), kiosk(), "read and written it's the same");
+
+    let spoiled: [(&str, Value, &str, &str); 9] = [
+        ("/things/counter/place", json!("Bakery"), "things.counter.place", "There's no place called Bakery."),
+        ("/people/Orla/of", json!("till"), "people.Orla.of", "There's nobody and nothing called till."),
+        ("/shots/He goes/view/shows", json!([]), "shots.He goes.view.shows", "Say whom or what the picture shows."),
+        ("/shots/He goes/view/over", json!("counter"), "shots.He goes.view.over", "There's nobody called counter."),
+        ("/shots/He comes/seconds", json!(16), "shots.He comes.seconds", "A shot lasts 1 to 15 seconds, not 16."),
+        ("/shots/He comes/does/0/who", json!("Bastien"), "shots.He comes.does.0.who", "There's nobody called Bastien."),
+        ("/shots/He comes/does/1/thing", json!("Orla"), "shots.He comes.does.1.thing", "There's no thing called Orla."),
+        ("/people/Umbrella", json!({}), "things.umbrella", "There's a person called umbrella already. Each needs a name of its own."),
+        ("/seconds", json!(0), "seconds", "A film lasts 1 to 600 seconds, not 0."),
+    ];
+    for (at, to, path, why) in spoiled {
+        let mut scene = kiosk();
+        let (held, key) = at.rsplit_once('/').unwrap();
+        scene.pointer_mut(held).unwrap()[key.parse::<usize>().map_or_else(|_| key.to_owned(), |n| n.to_string()).as_str()] = to;
+        assert_eq!(read(&scene).unwrap_err(), [(path.to_owned(), why.to_owned())], "{at}");
+    }
+    let mut unknown = kiosk();
+    unknown["shots"]["He goes"]["speed"] = json!(2);
+    assert!(read(&unknown).unwrap_err()[0].1.starts_with("This is no Scene: unknown field `speed`"));
+}
+
+/// As a file writes one: made, read back, one person changed beside another's change, refused with where the fault is, and taken back by Undo.
+#[test]
+fn a_scene_is_a_box_like_any_other() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let write = async |node: Value| apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": {"Morning": node}}).to_string()))).await.unwrap_or_else(|why| panic!("{:?}", why.0)).0;
+        let held = || project.folder.written().unwrap().get("Morning").and_then(|held| held.get("scene").cloned());
+
+        let made = write(json!({"kind": "scene", "scene": kiosk()})).await;
+        assert!(made.errors.is_empty() && made.conflicts.is_empty(), "{made:?}");
+        assert_eq!(held(), Some(kiosk()));
+        let read = project.folder.node_snapshot().unwrap();
+        let view = crate::project::nodes::view(read.written.get("Morning").unwrap(), &read.lock, &project.folder);
+        assert_eq!((view.kind.as_str(), view.scene.as_ref(), view.fields.is_empty()), ("scene", Some(&kiosk()), true));
+        drop(read);
+
+        let mut moved = kiosk();
+        moved["people"]["Orla"]["pose"] = json!("sits");
+        let blind = write(json!({"scene": moved})).await;
+        assert_eq!(blind.errors.iter().map(|said| said.message.as_str()).collect::<Vec<_>>(), ["no rev; run `cozy get Morning` first"]);
+        assert_eq!(held(), Some(kiosk()));
+        let rev = || api::calcifer::node::rev_of(&project.folder.node_snapshot().unwrap().heads);
+        let changed = write(json!({"scene": moved, "rev": rev()})).await;
+        assert!(changed.errors.is_empty() && changed.conflicts.is_empty(), "{changed:?}");
+        assert_eq!(held(), Some(moved.clone()));
+
+        let mut wrong = moved.clone();
+        wrong["people"]["Orla"]["of"] = json!("till");
+        let refused = write(json!({"scene": wrong, "rev": rev()})).await;
+        assert_eq!(refused.errors.iter().map(|said| (said.path.as_str(), said.message.as_str())).collect::<Vec<_>>(), [("Morning.scene.people.Orla.of", "There's nobody and nothing called till.")]);
+        assert_eq!(held(), Some(moved));
+        let elsewhere = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": {"Note": {"kind": "text", "text": "a", "scene": kiosk()}}}).to_string()))).await.unwrap_or_else(|why| panic!("{:?}", why.0)).0;
+        assert_eq!(elsewhere.errors[0].path, "Note.scene");
+
+        // By the page's way too, which goes past `apply`.
+        let patch = async |fields: Value, tool: Option<&str>| {
+            let body = Bytes::from(json!({"fields": fields, "tool": tool}).to_string());
+            assets::patch(State(api.clone()), Path((project.id.clone(), "Morning".to_owned())), Ok(body)).await.map(drop).map_err(|why| why.0.message.to_string())
+        };
+        let only = Err("Only a box of the kind scene holds a Scene.".to_owned());
+        assert_eq!(patch(json!({"node_kind": "image"}), None).await, only);
+        assert_eq!(patch(json!({}), Some("cozy/auto")).await, Err("This scene box can't use cozy/auto.".to_owned()));
+        assert_eq!(patch(json!({"node_kind": "image", "scene": null}), None).await, Ok(()));
+        assert_eq!(patch(json!({"scene": kiosk()}), None).await, only);
+        api.down().await.unwrap();
+    });
+}
+
+/// Locked and opened again, an encrypted project has its Scene, and outside of it nothing says a word of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encrypted_projects_scene_is_there_after_a_lock() {
+    use crate::project::vault::locking_tests::{VAULT_TEST_SERIAL, locks, make_api, open_test_vault, opened_again};
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    let mut scene = kiosk();
+    scene["places"]["Kiosk"]["light"] = json!("a lamp called Quillfeather");
+    let nodes = json!({"nodes": {"Morning": {"kind": "scene", "scene": scene}}});
+    let made = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap_or_else(|why| panic!("{:?}", why.0)).0;
+    assert!(made.errors.is_empty(), "{made:?}");
+    // The view is a pretended one here, as is what it's kept in: a real one is gone, or encrypted. The lock leaves closed, empty folders in the third.
+    let pretended = [project.folder.dir.clone(), vault.root.join("project.vault.data"), api.machines.hubs.home().vault_views().unwrap()].map(|dir| platform::durable::canonical(&dir).unwrap());
+    drop(project);
+    locks(&api, &vault);
+
+    let mut left = vec![temp.path().to_owned()];
+    while let Some(dir) = left.pop() {
+        if pretended.contains(&platform::durable::canonical(&dir).unwrap()) { continue }
+        for file in std::fs::read_dir(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display())).map(|file| file.unwrap().path()) {
+            if file.is_dir() {
+                left.push(file);
+            } else if let Ok(bytes) = std::fs::read(&file) {
+                assert!(!String::from_utf8_lossy(&bytes).contains("Quillfeather"), "{} names the Scene's lamp", file.display());
+            }
+        }
+    }
+    opened_again(&api, &vault);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    assert_eq!(project.folder.written().unwrap().get("Morning").and_then(|held| held.get("scene").cloned()), Some(scene));
+}

@@ -834,7 +834,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
 
     // When remote latents are unreachable (`allow_latents = false`), even an exact carry match falls back to video pickup.
     let fallback = super::video_timeline::resolve_pickup_handoff(&prev_shot, &prev_take, &cf_56, &next_shot, false).unwrap();
-    assert_eq!(fallback.wire_pickup["take"]["file"], json!(prev_take.video_sha256));
+    assert_eq!((&fallback.wire_pickup["take"]["file"], &fallback.wire_pickup["take"]["own"]), (&json!(prev_take.video_sha256), &json!(true)), "the shot's film holds what's before it, as its offset says");
     assert!(fallback.wire_pickup["take"].get("latents").is_none());
     assert_eq!(fallback.expected_content_offset, 124);
 
@@ -1858,7 +1858,7 @@ fn goes_on_beside_its_plan(v2_timeline: Value, in_draft: bool) {
                 .unwrap();
         assert!(target.contains("minimax-h3/generate"), "{target}");
         assert_eq!(payload["pickup"]["take"]["file"], json!(clip_sha), "{payload}");
-        assert_eq!(payload["pickup"]["out_frame"], json!(120), "{payload}");
+        assert_eq!((&payload["pickup"]["out_frame"], &payload["pickup"]["take"]["own"]), (&json!(120), &json!(true)), "it holds the take before it: {payload}");
         let prompt_text = payload["prompt"]["text"]
             .as_str()
             .or_else(|| payload["prompt"].as_str())
@@ -2333,6 +2333,38 @@ fn edit_plate_matches_shot_ids_canonically_for_film_invalidation() {
             !changed_src.plays.contains_key("Seg_1"),
             "changing edit source must invalidate cached film and trigger re-render"
         );
+        api.down().await.unwrap();
+    });
+}
+
+/// A box whose words say `<pickup:Quay>` goes on from the end of Quay's take, and its own take holds the new part alone. What the assistant wrote in
+/// full beside them is sent as it stands.
+#[test]
+fn a_box_goes_on_from_the_one_its_words_name() {
+    if !strassen_media::ffmpeg_available() || !strassen_media::ffprobe_available() {
+        eprintln!("Skipped, as it needs ffmpeg and ffprobe.");
+        return;
+    }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let clip = root.path().join("quay.mp4");
+        filmed(&clip, "testsrc2=", 5);
+        let sha = project.folder.keep(&clip).unwrap();
+        project.folder.measure(&mut project.folder.lock().unwrap()).unwrap();
+        for (name, prompt) in [("Quay", "A quay."), ("Walk", "<pickup:Quay> She walks on.")] {
+            let held = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": prompt, "duration_s": 5}});
+            assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(held.to_string()))).await.unwrap();
+        }
+        project.folder.update_lock(|lock| lock.asset_mut("Quay", "video").versions.push(Version { number: 1, files: [("video".to_owned(), sha.clone())].into(), ..Default::default() })).unwrap();
+        // Written in full by the assistant before Quay had a take.
+        assert!(super::vlm_routes::keep_expansion(&project.folder, "Walk", "<pickup:Quay> She walks on.", "summary:\n[video continuation] She walks on.\n\ndetailed_description:\n[Shot 1] The same take goes on without a cut.").unwrap());
+        super::render(&api, &project.id, serde_json::from_value(json!({"names": ["Walk"], "on": ["rental"]})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let (target, payload) = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await.unwrap();
+        assert!(target.contains("minimax-h3/generate"), "it's written in full already, so nothing rewrites it: {target}");
+        assert_eq!((&payload["pickup"]["take"]["file"], &payload["pickup"]["take"]["own"], &payload["pickup"]["out_frame"]), (&json!(sha), &json!(false), &json!(120)), "{payload}");
+        let said = payload["prompt"]["text"].as_str().or(payload["prompt"].as_str()).unwrap();
+        assert!(said.trim().starts_with("summary:") && !said.contains("Quay"), "{said}");
         api.down().await.unwrap();
     });
 }

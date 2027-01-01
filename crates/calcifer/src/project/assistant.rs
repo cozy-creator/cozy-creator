@@ -1,7 +1,7 @@
 //! The project's one conversation with its assistant (cl-1925): a chat box like any other (`chat`, `chat_work`, `chat_line`), known by its id, which
 //! the canvas doesn't show. A message goes on from the end of it, says what its person was looking at, and rents nothing. What the assistant may do
 //! unasked is settled here, whatever its guide says.
-use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc};
 
 use api::{
     calcifer::project::{AssistantNow, AssistantSay, LookedAt, MessageNow},
@@ -17,13 +17,13 @@ use serde_json::{Value, json};
 
 use super::{
     Project,
-    chat::{self, Did},
+    chat,
     chat_line::{self, Goes, Message},
     folder::{self, Folder, Lock},
     format::{self, NODE_KIND, TEXT},
-    functions,
+    functions::{self, Wants},
     graph::name_key,
-    nodes, vlm_routes,
+    vlm_routes,
     written::{Boxed, TOOL, Written},
 };
 use crate::api::{Api, Refusal, parse};
@@ -33,16 +33,10 @@ pub(super) const ID: &str = "assistant";
 const NAME: &str = "assistant";
 /// The most takes it starts for one message without its person's yes, over all its calls.
 const UNASKED: usize = 4;
-/// How many boxes it's told of with a message, and how much of each one's words.
-const LISTED: usize = 40;
-const BEGINS: usize = 48;
-/// How it's told of one that isn't there any more.
-const GONE: &str = " is gone";
-
 /// What it's told first, in place of a chat box's `functions::HERE` and `ABLE`. The same from one message to the next, so that what's saved of the
 /// conversation still fits.
 pub(super) const HERE: &str = "You are the assistant of a project in Cozy Creator, a program that makes pictures, videos, sound and words with AI models. The project is a canvas of boxes, each with a name. One that makes something has a tool, a prompt, and takes: what it made so far. In a prompt, <name> stands for what the box of that name shows.";
-pub(super) const ABLE: &str = "Do what the person wants with your functions. They name a box in words of their own: find it in the list, read it, then change it. Answer a question without changing anything. Write a prompt in one to four plain sentences that say everything, as the model that draws sees nothing of this talk. Render a box once it says what they want, unless they want to see it first. Answer briefly, in their language.";
+pub(super) const ABLE: &str = "Do what the person wants with your functions. They name a box in words of their own: find it, read it, then change it. If you can't tell what they mean, ask one short question. If they say no to something, stop there: tell them in a sentence what you'd have done, and don't ask for it again. Answer a question without changing anything. Write a prompt that says everything, as the model that draws sees nothing of this talk. Render a box once it says what they want, unless they want to see it first. Go on until what they asked for is done, and do no more than that. Look at what you made: if something isn't as asked, say in a sentence what and how you'd mend it, and offer to make it anew. Make it anew by yourself only if it failed, or if they've asked you to go on until it's right. Answer briefly, in their language.";
 
 fn found(written: &Written) -> Option<&Boxed> {
     written.boxes.iter().find(|held| held.id == ID)
@@ -130,47 +124,6 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path(id): Path<String>, bod
     }).map(|now| (StatusCode::ACCEPTED, Json(now))).map_err(Refusal)
 }
 
-/// The boxes it's told of beside a message, so that it finds what "the ferry" or "the last one" means: each one's name, kind, newest take and how its
-/// words begin. In a large project those used last; the rest it finds with `list_boxes`. Said whole once, and from then on only what's new or
-/// changed, or a long conversation would be full of it. `after`: the turn the message goes on from.
-pub(super) fn boxes(folder: &Folder, name: &str, after: Option<&String>) -> Result<String, Error> {
-    let read = folder.node_snapshot()?;
-    let others: Vec<&Boxed> = read.written.boxes.iter().filter(|held| held.id != ID).collect();
-    let used = |at: &usize| (read.lock.asset(&others[*at].name).and_then(|held| held.versions.iter().filter_map(|version| version.created_at_ms).max()), *at);
-    let mut last: Vec<usize> = (0..others.len()).collect();
-    last.sort_by_key(|at| std::cmp::Reverse(used(at)));
-    last.truncate(LISTED);
-    last.sort_unstable();
-    let newest = (0..others.len()).filter(|at| used(at).0.is_some()).max_by_key(used);
-    let row = |at: usize| {
-        let view = nodes::view(others[at], &read.lock, folder);
-        let take = read.lock.asset(&view.name).and_then(folder::Asset::latest_succeeded).map(|version| format!(", take {}{}", version.number, if newest == Some(at) { ", the last made" } else { "" })).unwrap_or_default();
-        let words: String = functions::begins(functions::words_of(&view)).chars().take(BEGINS).collect();
-        let words = if words.is_empty() { words } else { format!(": {words}") };
-        format!("<{}> ({}{take}){words}", view.name, view.kind)
-    };
-    // What the model still reads of earlier lists: the newest line of each box.
-    let named = |line: &str| Some(name_key(line.strip_prefix('<')?.split_once('>')?.0));
-    let mut known: BTreeMap<String, String> = BTreeMap::new();
-    if let Some((held, after)) = read.lock.asset(name).and_then(|held| Some((held, held.by_id(after?)?))) {
-        let line = chat::line(held, after).0;
-        for (_, turn) in chat::sent(&line, None).0 {
-            turn.told.lines().filter_map(|line| Some((named(line)?, line))).for_each(|(key, line)| drop(known.entry(key).or_insert_with(|| line.to_owned())));
-        }
-    }
-    let first = known.is_empty();
-    let mut said: Vec<String> = last.into_iter().map(row).filter(|line| named(line).is_none_or(|key| known.get(&key) != Some(line))).collect();
-    for line in known.iter().filter(|(key, line)| read.written.get(key).is_none() && !line.ends_with(GONE)).map(|(_, line)| line) {
-        said.extend(line.split_once('>').map(|(name, _)| format!("{name}>{GONE}")));
-    }
-    if said.is_empty() {
-        return Ok(String::new());
-    }
-    let more = if first && others.len() > LISTED { format!("\nand {} more, which list_boxes finds", others.len() - LISTED) } else { String::new() };
-    let head = if first { functions::BOXES_NOW } else { "[New or changed among the boxes" };
-    Ok(format!("{head}:\n{}{more}\n]", said.join("\n")))
-}
-
 /// What the model is told of what its person was looking at as they wrote. Empty: nothing that's still there.
 pub(super) fn looking(folder: &Folder, at: &LookedAt) -> Result<String, Error> {
     let called = |id: &String| folder.reading_boxes(|written| written.boxes.iter().find(|held| held.id == *id).map(|held| held.name.clone()));
@@ -190,20 +143,33 @@ pub(super) fn looking(folder: &Folder, at: &LookedAt) -> Result<String, Error> {
     if said.is_empty() {
         return Ok(String::new());
     }
-    Ok(format!("[As they write this, the person {}. \"This\" and \"it\" most likely mean that.]", said.join(" and ")))
+    Ok(format!("[The person {}.]", said.join(" and ")))
 }
 
-/// Whether chat `name` may start `more` takes for the message that answer `answer` belongs to without asking: it's the assistant's, a machine is
-/// ready, and with those it has started for it they aren't too many.
-pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, more: usize) -> Result<bool, Error> {
+/// Whether chat `name` may do the render that `wants` describes, for the message that answer `answer` belongs to, without asking: it's the assistant's, a
+/// machine is ready, and with those it has started for it they aren't too many, or its person has said yes to takes of all these boxes already.
+pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, wants: &Wants) -> Result<bool, Error> {
     if !is(&project.folder, name)? {
         return Ok(false);
     }
     let few = project.folder.reading_lock(|lock| {
         let Some(line) = lock.asset(name).and_then(|held| Some(chat::line(held, held.by_id(answer)?).0)) else { return false };
-        let Some(asked) = line.iter().position(|(_, turn)| turn.asks()) else { return false };
-        let started: usize = line[..=asked].iter().flat_map(|(_, turn)| turn.did.values()).flat_map(|did: &Did| &did.made).map(|made| made.takes.len()).sum();
-        started + more <= UNASKED
+        let Some(began) = chat::began(&line) else { return false };
+        let more: usize = wants.takes.values().map(|n| *n as usize).sum();
+        let (mut started, mut agreed) = (0, BTreeSet::new());
+        // Oldest first: what went past the count, somebody has said yes to. That outlasts a message in between, which is counted anew.
+        for (_, turn) in line[..=began].iter().rev() {
+            if turn.asks() {
+                started = 0;
+            }
+            for did in turn.own().filter_map(|call| turn.did.get(&call.id)) {
+                started += did.made.iter().map(|made| made.takes.len()).sum::<usize>();
+                if started > UNASKED {
+                    agreed.extend(did.made.iter().filter(|made| !made.takes.is_empty()).map(|made| &made.box_id));
+                }
+            }
+        }
+        started + more <= UNASKED || wants.takes.keys().all(|name| wants.of.iter().any(|(id, of)| of == name && agreed.contains(id)))
     })?;
     Ok(few && super::director_loop::ready_machine(api, project, &[])?.name.is_some())
 }

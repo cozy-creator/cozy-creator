@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, DRAFTS, VIDEO_TIMELINE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
+    format::{ASSET_TYPE, DRAFTS, VIDEO_TIMELINE, ENHANCED, NODE_KIND, REWRITER, SCENE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -18,7 +18,7 @@ use super::{
 pub(super) const TOOL: &str = "tool";
 const SECTION: &str = "assets";
 /// What a box holds whatever its tool: the platform's words.
-const BOX: [&str; 15] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, DRAFTS];
+const BOX: [&str; 16] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SCENE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER, DRAFTS];
 
 /// A project's boxes and what else it says, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -151,6 +151,12 @@ impl Written {
         super::format::selected_version_id(fields.get(SELECTED_VERSION_ID))?;
         super::format::enhanced_map(fields.get(ENHANCED))?;
         super::format::rewriter_choice(fields.get(REWRITER))?;
+        if let Some(scene) = fields.get(SCENE).filter(|scene| !scene.is_null()) {
+            super::scene_plan::read(scene).map_err(|wrong| {
+                let said: Vec<String> = wrong.into_iter().map(|(at, why)| if at.is_empty() { why } else { format!("{at}: {why}") }).collect();
+                Error::new(Kind::Validation, "scene", said.join("\n"))
+            })?;
+        }
         if fields.contains_key(DRAFTS) {
             return Err(Error::new(Kind::Validation, "drafts_apart", "A box's drafts are written one by one, not with its fields."));
         }
@@ -173,6 +179,12 @@ impl Written {
             }
         }
         let held = self.get_mut(name)?;
+        if fields.contains_key(SCENE) || fields.contains_key(NODE_KIND) {
+            let after = |field: &str| fields.get(field).or_else(|| held.get(field)).filter(|value| !value.is_null());
+            if after(SCENE).is_some() && after(NODE_KIND).and_then(Value::as_str) != Some(SCENE) {
+                return Err(Error::new(Kind::Validation, "scene", "Only a box of the kind scene holds a Scene."));
+            }
+        }
         super::character::guard(held, &mut translated)?;
         for (field, mut value) in translated {
             if field == NODE_KIND && value.as_str() == Some("video_edit") { value = json!("video"); }

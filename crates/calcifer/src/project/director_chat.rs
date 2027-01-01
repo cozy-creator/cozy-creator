@@ -166,6 +166,7 @@ pub(super) fn director_tool_schemas(loop_enabled: bool) -> Vec<Value> {
 pub(super) fn director_function_names(loop_enabled: bool) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = [
         "list_boxes",
+        "grep_search",
         "read_box",
         "look_at",
         timeline_edit::TOOL_NAME,
@@ -1331,7 +1332,7 @@ async fn execute_director_loop(
                     .unwrap_or_else(|_| Value::String(call.arguments.clone()));
 
                 let call_result: Result<Did, Error> = match call.name.as_str() {
-                    "list_boxes" | "read_box" | "look_at" => async {
+                    "list_boxes" | "grep_search" | "read_box" | "look_at" => async {
                         let _access = vault::admit_root(&project.root).await?;
                         project.require_view()?;
                         Ok(execute_read_only_tool(&api, &project, &call.name, &call.arguments).await)
