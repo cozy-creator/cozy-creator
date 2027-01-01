@@ -154,7 +154,7 @@ async fn a_scene_is_told_through_the_functions() {
     };
     let held = |name: &str| project.folder.written().unwrap().get(name).and_then(|held| held.get("scene").cloned());
     assert_eq!(call("who_is_where", json!({})).await.unwrap_err(), "There's no Scene yet. Call begin_scene first.");
-    let begun = call("begin_scene", json!({"name": "Morning", "seconds": 14})).await.unwrap();
+    let begun = call("begin_scene", json!({"name": "Morning", "seconds": 14, "story": "1. Kiosk, Bastian brings an umbrella back, 10 s"})).await.unwrap();
     assert!(begun.starts_with("The film is to be 14 seconds long.") && begun.contains("You plan a film as a crude 3D play"), "{begun}");
     let calls = [
         ("new_place", json!({"name": "Kiosk", "kind": "small_room", "light": "grey morning"}), "Kiosk is there, empty."),
@@ -176,6 +176,7 @@ async fn a_scene_is_told_through_the_functions() {
 
     // Read again later, in another conversation.
     let read = call("read_box", json!({"name": "Morning"})).await.unwrap();
+    assert!(read.contains("brings an umbrella back"), "{read}");
     assert!(read.ends_with("10 of 14 seconds\nPlaces: Kiosk (grey morning)\nPeople: Bastian, Orla\nThings: counter, umbrella\n1. He comes, in Kiosk, 10 s: Bastian comes in; He lays the umbrella down"), "{read}");
 
     // What it looks like from above, as a file of the project's.
@@ -186,7 +187,7 @@ async fn a_scene_is_told_through_the_functions() {
     assert_eq!(call("look_at", json!({"name": "Morning", "take": 4})).await.unwrap_err(), "Morning: It has no shot 4, only 1.");
 
     // A second one: from then on a call says which.
-    call("begin_scene", json!({"name": "Evening", "seconds": 20})).await.unwrap();
+    call("begin_scene", json!({"name": "Evening", "seconds": 20, "story": "1. Dusk, 20 s"})).await.unwrap();
     assert_eq!(call("finish", json!({})).await.unwrap_err(), "Say which Scene in `scene`. There are: Morning, Evening.");
     assert_eq!(call("finish", json!({"scene": "Morning"})).await.as_deref(), Ok("The film is 10 of 14 seconds long."));
     api.down().await.unwrap();

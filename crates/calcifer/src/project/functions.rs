@@ -771,7 +771,7 @@ impl<'a> Args<'a> {
     }
 
     /// Words as they were written.
-    fn words(&self, key: &str) -> Option<&str> {
+    pub(super) fn words(&self, key: &str) -> Option<&str> {
         self.given.get(key).and_then(Value::as_str)
     }
 

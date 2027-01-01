@@ -568,11 +568,16 @@
        "minimum": 5,
        "maximum": 600,
        "description": "How long the film is to be, as it was asked for"
+      },
+      "story": {
+       "type": "string",
+       "description": "The whole film first, as a list of shots, a line each: where, who, what happens, how many seconds. Each lasts 4 to 15, together they last as long as the film, and nothing happens twice"
       }
      },
      "required": [
       "name",
-      "seconds"
+      "seconds",
+      "story"
      ],
      "additionalProperties": false
     }

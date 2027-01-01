@@ -2937,12 +2937,16 @@ fn a_chat_tells_a_scene_in_as_many_calls_as_it_takes() {
     deep(async {
         let mut chat = Chat::new().await;
         let put = |n: usize| ("put_thing", json!({"name": format!("crate {n}"), "kind": "small_box", "place": "Quay", "where": "in the middle"}));
-        let begins = [("begin_scene", json!({"name": "Harbour", "seconds": 120})), ("new_place", json!({"name": "Quay", "kind": "outdoors", "light": "fog"}))];
+        let begins = [("begin_scene", json!({"name": "Harbour", "seconds": 120, "story": "Crates arrive."})), ("new_place", json!({"name": "Quay", "kind": "outdoors", "light": "fog"}))];
         let calls: Vec<_> = begins.into_iter().chain((1..=55).map(put)).collect();
         let did = chat.does("Plan it as a Scene.", &calls).await;
         assert!(did.iter().all(|did| !did.failed), "{did:?}");
         let things = chat.project.folder.written().unwrap().get("Harbour").and_then(|held| held.get("scene")?["things"].as_object().map(serde_json::Map::len));
         assert_eq!((did.len(), things), (57, Some(55)));
+        // The same step once more, as in the next shot, isn't the same done again.
+        let again = ("put_thing", json!({"name": "crate 1", "kind": "small_box", "place": "Quay", "where": "on the left side"}));
+        let did = chat.does("And then?", &[again.clone(), again, ("who_is_where", json!({})), ("who_is_where", json!({}))]).await;
+        assert_eq!(did.iter().map(|did| did.again).collect::<Vec<_>>(), [false, false, false, true], "{did:?}");
         chat.api.down().await.unwrap();
     });
 }

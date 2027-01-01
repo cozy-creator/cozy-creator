@@ -75,7 +75,7 @@ pub(super) fn rows() -> Vec<Row> {
     let names = |about: &str| json!({"type": "array", "items": {"type": "string"}, "description": about});
     let seconds = |about: &str| json!({"type": "integer", "minimum": 4, "maximum": 15, "description": about});
     vec![
-        (BEGIN, "Begins a Scene: a film planned as a crude 3D play before anything is rendered, when several shots share a place and it matters who is where. Answers how it's told.", json!({"name": text("A name for it, as a box"), "seconds": {"type": "integer", "minimum": 5, "maximum": 600, "description": "How long the film is to be, as it was asked for"}}), &["name", "seconds"]),
+        (BEGIN, "Begins a Scene: a film planned as a crude 3D play before anything is rendered, when several shots share a place and it matters who is where. Answers how it's told.", json!({"name": text("A name for it, as a box"), "seconds": {"type": "integer", "minimum": 5, "maximum": 600, "description": "How long the film is to be, as it was asked for"}, "story": text("The whole film first, as a list of shots, a line each: where, who, what happens, how many seconds. Each lasts 4 to 15, together they last as long as the film, and nothing happens twice")}), &["name", "seconds", "story"]),
         ("new_place", "Makes a place of the film, empty.", json!({"name": text("Its name"), "kind": one(&places, "How large"), "light": text("Its light, in a sentence")}), &["name", "kind", "light"]),
         ("put_thing", "Puts a thing somewhere, without anybody doing it: it's there from the beginning.", json!({"name": text("Its name"), "kind": one(&things, "What it is, or what comes nearest in size"), "place": text("The place"), "where": one(&kinds::WHERE, "How it stands to of. held by: somebody has it in their hand. in: it's in a bag or box, out of sight"), "of": of()}), &["name", "kind", "place", "where"]),
         ("put_person", "Puts a person somewhere, without their walking there: where they are at the beginning, or in a new shot. Whoever comes in later isn't put: they come with go.", json!({"name": text("Their name"), "place": text("The place"), "where": one(&stands, "How they stand to of"), "of": of(), "pose": pose(), "facing": facing(), "colour": colour()}), &["name", "place", "where", "pose"]),
@@ -137,6 +137,10 @@ pub(super) async fn call(at: &At<'_>, args: &Args<'_>, function: &str) -> Result
         return Ok(Wrote { name, output, said: "Read the Scene".into(), worked: None });
     }
     let mut node = Map::from_iter([("kind".to_owned(), json!(FIELD)), (FIELD.to_owned(), json!(next))]);
+    // A person reads the story on the box, and so does the chat later on.
+    if let Some(story) = args.words("story").filter(|_| begins) {
+        node.insert("description".into(), story.into());
+    }
     if held.is_some() {
         node.insert("rev".into(), node::rev_of(&read.heads).into());
     }

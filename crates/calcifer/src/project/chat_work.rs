@@ -345,7 +345,9 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
     let (known, refused) = learned(project, name, answer)?;
     let at = At { api, project, by: By::Chat(name, &known) };
     let did = |did: Did| {
-        let again = now.done.iter().any(|(name, was, output)| *name == call.name && *output == did.output && *was == given(call));
+        // What's done in a Scene a second time is another step of it: in the next shot somebody takes the cup again.
+        let told = !did.made.is_empty() && functions::tells_scene(&call.name);
+        let again = !told && now.done.iter().any(|(name, was, output)| *name == call.name && *output == did.output && *was == given(call));
         Did { again, ..did }
     };
     let failed = |error: &Error| {

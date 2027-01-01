@@ -705,6 +705,9 @@ impl Teller {
             let inside = if inside.is_empty() { String::new() } else { format!(" In it there's {}: take that.", and(&inside)) };
             return Err(format!("{thing} is too large to be carried.{inside}"));
         }
+        if kept.thing.held.as_deref() == Some(name) {
+            return Err(format!("{name} holds {thing} already."));
+        }
         // What's in a bag is where the bag is.
         let mut outer = kept;
         for _ in 0..4 {
