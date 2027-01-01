@@ -67,7 +67,7 @@ fn larger<'g>(b: &Ops<'g>, mut x: Value<'g>, in_time: bool) -> Result<Value<'g>>
 /// `n` latent frames, with mean 0 and spread 1 undone, as `4 * n - 3` pictures of -1 to 1. The maker keeps three more pictures of a
 /// window that isn't the first and drops them later; here every window begins as the first does, and the windows are blended.
 pub fn decode<'g>(b: &Ops<'g>, c: &DecoderConfig, latents: Value<'g>) -> Result<Value<'g>> {
-    let eps = c.resnet_norm_eps;
+    let (b, eps) = (&b.sub("decoder"), c.resnet_norm_eps);
     let stages = c.decoder_block_out_channels.len();
     let inner = c.decoder_block_out_channels[stages - 1];
     let mut x = conv(b, "conv_in", latents, inner, [3; 3])?;

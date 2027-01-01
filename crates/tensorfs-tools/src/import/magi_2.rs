@@ -1,6 +1,8 @@
 //! MAGI-2's transformer as `models/magi-2` reads it. The maker stores the weights of a layer's three kinds of row in one tensor, the gates of
 //! an MLP as every second row, all heads' experts in one tensor with the input first, and the hyper-connections' matrices turned. Here each
 //! kind and each head has tensors of its own, outputs first and gates before the other half.
+//!
+//! Its sound comes from Stable Audio Open, of which only the decoder is taken.
 
 use std::sync::Arc;
 
@@ -17,6 +19,12 @@ const KINDS: [&str; 3] = ["video", "audio", "text"];
 pub(crate) fn split(set: &mut SourceSet) -> bool {
     let mut any = false;
     for group in &mut set.groups {
+        if group.tensors.contains_key("pretransform.model.decoder.layers.1.layers.0.alpha") {
+            let all = std::mem::take(&mut group.tensors).into_iter();
+            group.tensors = all.filter_map(|(key, tensor)| Some((key.strip_prefix("pretransform.model.").filter(|key| key.starts_with("decoder."))?.to_owned(), tensor))).collect();
+            any = true;
+            continue;
+        }
         let (Some(streams), Some(norm)) = (group.tensors.get("block.layers.0.mhc_phi_fused_attn"), group.tensors.get("block.layers.0.attention.q_norm.weight")) else { continue };
         let [all, _] = streams.shape[..] else { continue };
         let head_dim = norm.shape[0] / 3;
