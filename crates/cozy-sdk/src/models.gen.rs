@@ -1089,6 +1089,9 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional attached reference images staged for VLM inspection (in slot/asset order; omitted when digests are supplied only via `available_assets[].asset` / `media[].asset`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<MediaInput>>,
+    /// The clip that an edit works on, of which Qwen4 is asked what its person does where the model has to be told (`motion_transfer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<MediaInput>,
     /// Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,

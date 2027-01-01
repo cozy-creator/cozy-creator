@@ -26,6 +26,7 @@ pub mod official;
 pub mod schema;
 mod size;
 pub mod validate;
+mod watch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -1368,7 +1369,31 @@ pub mod ops {
                 }
             }
             let settings = bundle.inferable_params.clone();
-            let bundle = with_settings(bundle, &params);
+            let mut bundle = with_settings(bundle, &params);
+            // The model follows the clip where its words name each movement (cr-804), and the person who asks for it rarely does.
+            if has_spool && bundle.edit_mode.as_deref() == Some("motion_transfer")
+                && let Some(plate) = bundle.available_assets.iter_mut().find(|asset| asset.role == AssetRole::Edit && asset.kind.eq_ignore_ascii_case("video"))
+                && let Some(path) = input.clip.as_ref().and_then(|clip| clip.resolved()).and_then(|clip| clip.path())
+            {
+                let does = match watch::asked(req, path, watch::part(&plate.asset), &bundle.human_prompt) {
+                    Ok((question, pictures)) => {
+                        let env = ChildCallEnvelope::new(Value::Object(question))
+                            .with_models(build_child_model_override("model", &checkpoint, &input.loras))
+                            .with_saved(pictures);
+                        match answer_of(req, QWEN4_ASK_OP, env).await {
+                            Ok(answer) => whole(&answer).map(|does| api::think::strip_think_blocks(does).trim().replace(['<', '>'], "")).map_err(|unused| unused.why),
+                            Err(canceled @ (AuthorError::Cancelled | AuthorError::ChildCancelled { .. })) => return Err(canceled),
+                            Err(err) => Err(err.to_string()),
+                        }
+                    }
+                    Err(why) => Err(why),
+                };
+                match does {
+                    Ok(does) if !does.is_empty() => plate.description = Some(format!("what happens in it, in order: {does}")),
+                    Ok(_) => req.warn("plate", "Qwen4 said nothing about the clip, so the prompt doesn't name its movements."),
+                    Err(why) => req.warn("plate", format!("Qwen4 couldn't look at the clip, so the prompt doesn't name its movements: {why}")),
+                }
+            }
             payload.insert("prompt".into(), Value::String(build_qwen4_user_prompt(&bundle, &attached_image_indices)));
             payload.insert("schema".into(), build_invocation_plan_schema(&bundle, form));
 
@@ -3051,6 +3076,40 @@ N/A";
         // A width and a height that stand in the words are the shape too. "In 4K" is only a size, here the most the model makes.
         for (words, value, read) in [("1920 x 1080", "1920x1080", json!({"aspect_ratio": "16:9", "megapixels": 1920.0 * 1080.0 / 1048576.0})), ("in 4K", "3840x2160", json!({"megapixels": 4.0}))] {
             assert_eq!(ask(&format!("Make it snow in <edit:Wide pier>, {words}"), &sizes, json!({"aspect_ratio": null, "megapixels": {"said": words, "value": value}})).0, read, "{words}");
+        }
+    }
+
+    /// H3 left out a kneeling that its words didn't name (cr-804): Qwen4 is shown the clip first, and the plan is told what happens in it. No
+    /// other edit is, and a clip that can't be read takes no rewrite with it.
+    #[test]
+    fn for_motion_transfer_the_plan_is_told_what_happens_in_the_clip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (clip, broken) = (dir.path().join("clip.mp4"), dir.path().join("broken.mp4"));
+        let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc=s=1344x768:r=24:d=2", "-pix_fmt", "yuv420p"]).arg(&clip).status();
+        assert!(made.unwrap().success());
+        std::fs::write(&broken, "no film").unwrap();
+        let ask = |edit: &str, path: &std::path::Path| {
+            let digest = format!("sha256:{}", "c".repeat(64));
+            let mut staged = StagedInputs::new();
+            staged.insert(ResolvedStagedMedia::from_path(digest.clone(), MediaKind::Video, path.to_path_buf()));
+            let request = json!({"prompt": "<hero> takes the dancer's place", "target_model": "minimax-h3/edit", "edit_mode": edit, "clip": digest, "available_assets": [
+                {"id": "plate", "kind": "video", "role": "edit", "asset": format!("{digest} frames 12-36"), "slot_only": true}, {"id": "hero", "kind": "image", "role": "reference", "asset": ""}]});
+            let text = "subject_definitions:\n<Subject 1> is the man in <hero>.\n\nsummary:\n[video editing] The dancer is replaced by <Subject 1>.\n\nretention_analysis:\n<Subject 1>: attribute_transfer\nThe guide plate: partially_preserved\n\n\
+                detailed_description:\n[Shot 1] <Subject 1> kneels.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A";
+            let plan = json!({"texts": [json!({"references": ["hero"], "params": {}, "prompt": text}).to_string()], "finish_reason": "stop"});
+            let mut answers = json!({"texts": ["The performer kneels."], "finish_reason": "stop"});
+            answers["again"] = plan.clone();
+            let looks = edit == "motion_transfer" && path == clip;
+            let (made, calls) = run_enhance_with_mock(request, staged, dir.path().to_path_buf(), if looks { answers } else { plan });
+            assert!(made.is_ok(), "{made:?}");
+            calls.into_iter().map(|call| call.payload["payload"].clone()).collect::<Vec<_>>()
+        };
+        let calls = ask("motion_transfer", &clip);
+        assert_eq!((calls.len(), calls[0]["images"].as_array().unwrap().len(), calls[0]["prompt"].as_str().unwrap().matches("<__media__>").count()), (2, 16, 16));
+        assert!(calls[1]["prompt"].as_str().unwrap().contains("context_only: true) — what happens in it, in order: The performer kneels."), "{}", calls[1]["prompt"]);
+        for (edit, path) in [("character_swap", &clip), ("motion_transfer", &broken)] {
+            let calls = ask(edit, path);
+            assert!(calls.len() == 1 && !calls[0]["prompt"].as_str().unwrap().contains("what happens in it"), "{edit}");
         }
     }
 

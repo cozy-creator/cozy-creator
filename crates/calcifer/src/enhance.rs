@@ -257,6 +257,12 @@ impl Rewriting {
         if self.mode == EnhancerMode::Qwen4 { "Qwen4".into() } else { self.label.clone() }
     }
 
+    /// The files it looks at, by digest: its pictures, and the clip of an edit.
+    pub(crate) fn looks_at(&self) -> impl Iterator<Item = &str> {
+        let pictures = self.input.get("images").and_then(Value::as_array).into_iter().flatten();
+        pictures.chain(self.input.get("clip")).filter_map(Value::as_str)
+    }
+
     /// What this rewrite is known by in `project`, to `EnhancerService::runs`.
     pub(crate) fn key(&self, project: &str) -> String { owned(project, &self.cache_key) }
 
@@ -1801,6 +1807,12 @@ pub(crate) fn build_bundle_enhancer_input(
         .collect();
     if !image_digests.is_empty() {
         input.insert("images".into(), Value::Array(image_digests));
+    }
+    // Only where the rewriter may have to say what happens in it.
+    let motion = bundle.edit_mode.as_deref().map_or_else(|| inferable_params.iter().any(|param| param.name == "edit"), |edit| edit == "motion_transfer");
+    if motion && let Some(clip) = bundle.available_assets.iter().find(|a| a.role == AssetRole::Edit && a.kind == "video" && a.asset.starts_with("sha256:")) {
+        // A trimmed one isn't cut yet: behind its digest stand the frames (`compile_project_bundle`).
+        input.insert("clip".into(), json!(clip.asset.split(' ').next()));
     }
     input.insert("mode".into(), Value::String(mode.to_owned()));
     if !target_model.trim().is_empty() {
