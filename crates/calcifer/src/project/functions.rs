@@ -1343,7 +1343,7 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     }
     let args = &Args { of: args.of, given };
     let usual;
-    let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
+    let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { usual = (at_the_top(args), String::new()); (&usual.0, "") };
     // After `usually`, which finds the box that the name means.
     let (args, moved) = &in_its_place(at, args).await?;
     let full = args.words("expanded").filter(|words| !words.trim().is_empty());
@@ -1374,6 +1374,18 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     doing.did.output += moved;
     doing.did.output += said;
     Ok(doing)
+}
+
+/// A client's call of `write_box`, whose prompt stands at the top, as the function says: it's its tool's, as in `fields`.
+fn at_the_top<'a>(args: &Args<'a>) -> Args<'a> {
+    let mut given = args.given.clone();
+    if let Some(words) = given.remove("prompt") {
+        match given.entry("fields").or_insert_with(|| json!({})) {
+            Value::Object(fields) => drop(fields.entry("prompt").or_insert(words)),
+            _ => drop(given.insert("prompt".into(), words)),
+        }
+    }
+    Args { of: args.of, given }
 }
 
 /// A chat's call of `write_box` as the rest here takes it: its words may stand at the top or in `fields`, a setting may go by its usual name, a name may
