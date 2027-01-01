@@ -9,6 +9,7 @@ use magi_2::model::{Branch, transformer};
 use magi_2::{TransformerConfig, positions::Rows};
 use strassen::author::CheckpointWeightStore;
 use strassen::author::pipeline::compile_plan_for;
+#[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 use strassen::exec::kernels::ExecTarget;
 use strassen::exec::planner::compile_plan_ladder;
@@ -60,7 +61,10 @@ fn main() {
     println!("FLAGSHIP {name}: {c:?}");
     let weights = Arc::new(CheckpointWeightStore::from_checkpoint("model", checkpoint, &name).unwrap());
     let card = std::env::var_os("CARD").is_some();
+    #[cfg(feature = "cuda")]
     let engine = if card { Engine::cuda(EngineConfig::default()).expect("a card with its kernels") } else { Engine::cpu(SmArch::Sm120) };
+    #[cfg(not(feature = "cuda"))]
+    let engine = Engine::cpu(SmArch::Sm120);
     let room = (of("ROOM_GIB").unwrap_or(27.0) as u64) << 30;
     let budget = HardwareBudget { usable_vram_bytes: room, vram_cap_bytes: Some(room), steps: 16 };
     let f32s = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
