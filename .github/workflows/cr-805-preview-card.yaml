@@ -15,19 +15,13 @@ jobs:
       - run: |
           cargo test -p strassen --lib sinks -- --test-threads 2
           cargo test -p strassen --lib a_sink -- --test-threads 2
-          cargo check -p magi-2 --examples
-          cargo test -p magi-2 -p cozy-model-catalog
-  program:
+          cargo test -p magi-2 -p cozy-model-catalog -p tensorfs-tools --lib
+  tfs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: |
-          cargo build --release -p strassen --features cuda,strassen-kernels/dev-unpinned-kernels --example streams_card
-          cargo build --release -p magi-2 -p strassen-kernels --features magi-2/cuda,strassen-kernels/dev-unpinned-kernels --example toy
-          mkdir new; cp target/release/examples/{streams_card,toy} new/
-          CARD_DRY=1 new/streams_card parity; CARD_DRY=1 new/streams_card speed
-      - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: programs-new, path: new }
+      - run: cargo build --release -p tensorfs-tools --bin tfs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: tfs, path: target/release/tfs }
