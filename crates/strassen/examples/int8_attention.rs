@@ -14,6 +14,9 @@ use strassen::{Engine, HardwareBudget};
 
 fn main() {
     let card = Engine::cuda(EngineConfig::default()).expect("a card with its kernels");
+    if std::env::args().nth(1).is_some() {
+        return println!("the card and its kernels are there");
+    }
     let room = 28 << 30;
     let budget = HardwareBudget { usable_vram_bytes: room, vram_cap_bytes: Some(room), steps: 8 };
     for (rows, heads) in [(4096, 24), (16_384, 56), (30_000, 56), (61_000, 56)] {
