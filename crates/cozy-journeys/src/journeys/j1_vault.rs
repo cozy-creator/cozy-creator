@@ -299,6 +299,9 @@ fn encrypted_with_its_pieces(config: &HarnessConfig, runner: &CozyRunner) -> Res
     let left: Vec<_> = [(home.path(), view.as_path()), (&scratch.path, store.as_path())].into_iter().flat_map(|(root, but)| files_below(root, &[but]))
         .filter(|file| std::fs::read(file).is_ok_and(|bytes| wanted.iter().any(|piece| piece.find(&bytes).is_some()))).collect();
     if !left.is_empty() { return Err(failed(format!("{} files outside the project's store have something of it", left.len()))); }
+    scratch.mark_succeeded();
+    Ok(())
+}
 
 /// A large picture's crop outlasts the encryption of its project: it's kept nowhere, or in the project's store.
 async fn encrypted_while_cropped(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
