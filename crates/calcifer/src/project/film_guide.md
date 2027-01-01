@@ -1,5 +1,7 @@
 # A film
 
+Asked for a Scene, a plan in 3D, or to see who stands where before anything is rendered: call begin_scene, which says how that's done, and make none of the boxes below for it.
+
 **Whatever has to stay the same through the film is made as a picture first. The video model only makes the movement between.**
 
 The film stands on the canvas, where the person sees and changes it, never only in this talk. Put it there in this order, in small calls:

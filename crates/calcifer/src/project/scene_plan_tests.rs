@@ -191,7 +191,10 @@ async fn a_scene_is_told_through_the_functions() {
 
     // A second one: from then on a call says which.
     let begun = call("begin_scene", json!({"name": "Evening", "seconds": 20, "story": [{"what": "Dusk", "seconds": 5}]})).await.unwrap();
-    assert!(begun.contains("The shots of your list last 5 seconds together. Before anything else call begin_scene again with a list that lasts 20"), "{begun}");
+    assert!(begun.contains("The shots of your list last 5 seconds together. Before anything else call begin_scene again with a list that lasts 20: it takes at least 2 shots, and you have 1."), "{begun}");
+    // The same once more changes nothing, and it isn't asked for again and again.
+    let again = call("begin_scene", json!({"name": "Evening", "seconds": 20, "story": [{"what": "Dusk", "seconds": 5}]})).await.unwrap();
+    assert!(again.contains("It's the same list as before, so go on with it"), "{again}");
     call("begin_scene", json!({"name": "Evening", "seconds": 20, "story": [{"what": "Dusk", "seconds": 8}, {"what": "Night falls", "seconds": 12}]})).await.unwrap();
     assert!(call("read_box", json!({"name": "Evening"})).await.unwrap().contains("1. Dusk, 8 s\\n2. Night falls, 12 s"), "the better list stands there");
     assert_eq!(call("finish", json!({})).await.unwrap_err(), "Say which Scene in `scene`. There are: Morning, Evening.");

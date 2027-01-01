@@ -112,14 +112,27 @@ fn about(read: &NodeSnapshot, named: Option<&str>) -> Result<String, Error> {
     }
 }
 
-/// How long the story's shots are together, and what to do if that isn't the film's length.
-fn comes_to(story: &[Value], seconds: Option<u32>) -> String {
+/// The story's shots, a line each: a person reads them on the box, and so does the chat later on.
+fn listed(story: &[Value]) -> String {
+    let line = |(i, shot): (usize, &Value)| format!("{}. {}, {} s", i + 1, shot["what"].as_str().unwrap_or_default().trim_end_matches('.'), shot["seconds"]);
+    story.iter().enumerate().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// How long the story's shots are together, and what to do if that isn't the film's length. `same`: it's the list that stood there.
+fn comes_to(story: &[Value], seconds: Option<u32>, same: bool) -> String {
     let all: u64 = story.iter().filter_map(|shot| shot["seconds"].as_u64()).sum();
     let asked = u64::from(seconds.unwrap_or_default());
-    match all.abs_diff(asked) * 10 > asked {
-        true => format!(" The shots of your list last {all} seconds together. Before anything else call {BEGIN} again with a list that lasts {asked}: give shots more seconds, or tell more of the story where it belongs."),
-        false => String::new(),
+    if all.abs_diff(asked) * 10 <= asked {
+        return String::new();
     }
+    let sum = format!(" The shots of your list last {all} seconds together.");
+    if same {
+        return format!("{sum} It's the same list as before, so go on with it: make the places and the shots, and tell more of the story where it belongs.");
+    }
+    // None lasts longer than 15 seconds.
+    let least = asked.div_ceil(15);
+    let more = if (story.len() as u64) < least { format!("it takes at least {least} shots, and you have {}", story.len()) } else { "give shots more seconds, or tell more of the story where it belongs".to_owned() };
+    format!("{sum} Before anything else call {BEGIN} again with a list that lasts {asked}: {more}.")
 }
 
 /// The Scene that has a shot called `shot`, and the shot's number.
@@ -152,20 +165,19 @@ pub(super) async fn call(at: &At<'_>, args: &Args<'_>, function: &str) -> Result
         return Err(wrong(why));
     }
     let story = if begins { given.get("story").and_then(Value::as_array).cloned().unwrap_or_default() } else { vec![] };
+    let list = listed(&story);
+    let same = begins && held.and_then(|held| held.get("description")?.as_str()) == Some(list.as_str());
     let output = match (begins, held) {
         (false, _) => said,
-        (true, None) => format!("{said}{}\n\n{GUIDE}", comes_to(&story, next.seconds)),
-        (true, Some(_)) => format!("{said}{}", comes_to(&story, next.seconds)),
+        (true, None) => format!("{said}{}\n\n{GUIDE}", comes_to(&story, next.seconds, same)),
+        (true, Some(_)) => format!("{said}{}", comes_to(&story, next.seconds, same)),
     };
-    // Begun once more, it has another story, though the film is as long as before.
-    if next == was && held.is_some() && !begins {
+    if next == was && held.is_some() && (!begins || same) {
         return Ok(Wrote { name, output, said: "Read the Scene".into(), worked: None });
     }
     let mut node = Map::from_iter([("kind".to_owned(), json!(FIELD)), (FIELD.to_owned(), json!(next))]);
-    // A person reads the story on the box, and so does the chat later on.
     if begins {
-        let lines = story.iter().enumerate().map(|(i, shot)| format!("{}. {}, {} s", i + 1, shot["what"].as_str().unwrap_or_default().trim_end_matches('.'), shot["seconds"]));
-        node.insert("description".into(), lines.collect::<Vec<_>>().join("\n").into());
+        node.insert("description".into(), list.into());
     }
     if held.is_some() {
         node.insert("rev".into(), node::rev_of(&read.heads).into());
