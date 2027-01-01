@@ -201,6 +201,21 @@ __global__ void copy_strided_kernel(
     }
 }
 
+// Each number `repeat` times in a row, 16 bytes at once.
+__global__ void repeat_kernel(const void* __restrict__ src, uint4* __restrict__ dst, int elem_bytes, int64_t repeat, int64_t quads) {
+    const int64_t each = repeat * elem_bytes / 16, grid_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < quads; i += grid_stride) {
+        const int64_t from = i / each;
+        uint32_t v;
+        switch (elem_bytes) {
+            case 1: v = static_cast<const uint8_t*>(src)[from] * 0x01010101u; break;
+            case 2: v = static_cast<const uint16_t*>(src)[from] * 0x00010001u; break;
+            default: v = static_cast<const uint32_t*>(src)[from];
+        }
+        dst[i] = {v, v, v, v};
+    }
+}
+
 }  // namespace
 
 cudaError_t launch_batched_transpose_bf16(
@@ -360,6 +375,11 @@ STRASSEN_EXPORT int copy_strided(
     }
     StridedCopyDesc desc;
     int64_t total = 1;
+    // The last axis repeats, and what's before it lies in one piece.
+    int64_t repeat = ndim > 0 && strides[ndim - 1] == 0 ? shape[ndim - 1] : 0;
+    for (int64_t d = ndim - 2, step = 1; repeat > 0 && d >= 0; step *= shape[d], --d) {
+        if (shape[d] != 1 && strides[d] != step) repeat = 0;
+    }
     for (int d = 0; d < kMaxCopyNdim; ++d) {
         if (d < ndim) {
             if (shape[d] < 0 || strides[d] < 0) {
@@ -387,6 +407,11 @@ STRASSEN_EXPORT int copy_strided(
         return static_cast<int>(cudaErrorInvalidValue);
     }
     constexpr int kThreads = 256;
+    if (repeat > 0 && elem_bytes <= 4 && repeat * elem_bytes % 16 == 0 && reinterpret_cast<uintptr_t>(dst) % 16 == 0) {
+        const int64_t quads = total * elem_bytes / 16;
+        repeat_kernel<<<grid_1d(quads, kThreads), kThreads, 0, stream>>>(src, static_cast<uint4*>(dst), elem_bytes, repeat, quads);
+        return static_cast<int>(cudaGetLastError());
+    }
     const unsigned int blocks = grid_1d(total, kThreads);
     switch (elem_bytes) {
         case 1:

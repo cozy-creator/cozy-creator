@@ -12,8 +12,6 @@ use crate::positions::Rows;
 
 const KINDS: [&str; 3] = ["video", "audio", "text"];
 const EPS: f32 = 1e-6;
-/// Rows whose four streams are normed in 32 bits at once.
-const NORMED: usize = 8192;
 
 /// One pass over the rows of a clip with its words. Guidance takes two, with different words.
 #[derive(Clone, Copy)]
@@ -78,15 +76,10 @@ impl<'g> Part<'g, '_> {
         let matrix = format!("mhc_phi_fused_{}", self.name);
         // `own` is a weight that a kind of row has for itself: the Preview's norm, the Flagship's matrix.
         let of = |own: &str, x: Value<'g>| -> Result<Value<'g>> {
-            let rows = b.shape(x)?[1];
-            let pieces = (0..rows).step_by(NORMED).map(|from| {
-                let wide = b.cast(b.slice(x, 1, from, NORMED.min(rows - from))?, DType::F32)?;
-                if flagship { b.linear(own, b.rms_norm(own, wide, EPS)?, count) } else { b.linear(&matrix, b.rms_norm_zero_centered(own, wide, EPS)?, count) }
-            });
-            b.concat(&pieces.collect::<Result<Vec<_>>>()?, 1)
+            if flagship { b.linear(own, b.rms_norm(own, x, EPS)?, count) } else { b.linear(&matrix, b.rms_norm_zero_centered(own, x, EPS)?, count) }
         };
         let said = self.weighted(self.outer, b, if flagship { &matrix } else { "mhc_norm" }, flat, of)?;
-        let said = b.reshape(said, [rows, count])?;
+        let said = b.cast(b.reshape(said, [rows, count])?, DType::F32)?;
         let said = if flagship { said } else { b.scale(said, 1.0 / (all as f32).sqrt())? };
         // Each in its own strength and from its own start.
         let line = |what: &str, from: usize, shape: &[usize]| {
