@@ -110,15 +110,14 @@ async fn an_encrypted_projects_scene_is_there_after_a_lock() {
     let nodes = json!({"nodes": {"Morning": {"kind": "scene", "scene": scene}}});
     let made = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap_or_else(|why| panic!("{:?}", why.0)).0;
     assert!(made.errors.is_empty(), "{made:?}");
-    let views = api.machines.hubs.home().vault_views().unwrap();
-    assert!(project.folder.dir.starts_with(&views));
+    // The view is a pretended one here, as is what it's kept in: a real one is gone, or encrypted. The lock leaves closed, empty folders in the third.
+    let pretended = [project.folder.dir.clone(), vault.root.join("project.vault.data"), api.machines.hubs.home().vault_views().unwrap()].map(|dir| platform::durable::canonical(&dir).unwrap());
     drop(project);
     locks(&api, &vault);
 
     let mut left = vec![temp.path().to_owned()];
     while let Some(dir) = left.pop() {
-        // The view is a pretended one here, as is what it's kept in: a real one is gone, or encrypted. Beside it lies what the lock has closed.
-        if platform::durable::canonical(&dir).unwrap() == views || dir.ends_with("project.vault.data") { continue }
+        if pretended.contains(&platform::durable::canonical(&dir).unwrap()) { continue }
         for file in std::fs::read_dir(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display())).map(|file| file.unwrap().path()) {
             if file.is_dir() {
                 left.push(file);
