@@ -308,6 +308,10 @@ async fn the_copies_of_a_deleted_picture_go_with_it() {
         // A take that was made with it says so, and keeps nothing of it.
         page.ask("POST", "assets", json!({"name": "clip", "exact": true, "kind": "image"})).await;
         folder.update_lock(|lock| lock.asset_mut("clip", "image").list(made_with(&face))).unwrap();
+        // Nor does the film of a shot on a video's Timeline.
+        let shot = Version { id: "film-lamp".into(), number: super::folder::FILMS + 1, of_shot: Some(super::folder::OfShot { shot: "s1".into(), ..Default::default() }), ..made_with(&face) };
+        folder.update_lock(|lock| lock.asset_mut("clip", "image").list(shot)).unwrap();
+        assert!(folder.lock().unwrap().asset("clip").unwrap().films[0].request.is_some());
         page.ask("DELETE", "assets/Performer", Value::Null).await;
         // It showed one of its own, too, which no take has.
         folder.update_lock(|lock| {
@@ -361,7 +365,7 @@ fn a_picture_deleted_for_good_leaves_the_chats() {
         let (lamp, pier, given, words) = (keep("lamp.png", b"a lamp"), keep("pier.png", b"a pier"), keep("given.png", b"only given"), keep("words.txt", b"She stands by the lamp."));
         for name in ["Lamp", "Pier"] { page.ask("POST", "assets", json!({"name": name, "exact": true, "kind": "image"})).await; }
         let called = |id: &str| serde_json::from_value::<api::calcifer::project::Called>(json!({"id": id, "name": "look_at", "arguments": "{}", "own": true})).unwrap();
-        let did = |name: &str, sha256: &str| Did { output: format!("{name} take 1, image:"), file: Some(Looked { name: name.into(), kind: "image".into(), sha256: sha256.to_owned() }), ..Did::default() };
+        let did = |name: &str, sha256: &str| Did { output: format!("{name} take 1, image:"), file: Some(Looked { name: name.into(), kind: "image".into(), sha256: sha256.to_owned(), of: None }), ..Did::default() };
         let shown = |key: &str, sha256: &str| json!({"key": key, "type": "image", "file": sha256, "description": "", "role": "reference"});
         let answer = |id: u8| {
             let mut version = super::chat_tests::turn(id, 1, None, "");

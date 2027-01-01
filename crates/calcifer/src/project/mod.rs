@@ -503,7 +503,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/messages/{take}", get(chat_line::read).patch(chat_line::change))
         .route("/v1/projects/{id}/read", post(assets::read_many))
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
-        .route("/v1/projects/{id}/assets/{name}/films/{film}", post(films::choose).delete(films::discard))
+        .route("/v1/projects/{id}/assets/{name}/films/{film}", get(films::read).post(films::choose).delete(films::discard))
         .route("/v1/projects/{id}/assets/{name}/shots/{shot}/refs/{index}/picture", get(cutouts::picture))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/seen", post(unseen::seen))
@@ -10026,6 +10026,7 @@ impl Walk {
                             seed: used_seed,
                             tool: Some(maker.target()),
                             fields: Some(shot_fields),
+                            request: submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()),
                             ..Default::default()
                         },
                         run: 0,
