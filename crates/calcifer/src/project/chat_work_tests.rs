@@ -1551,6 +1551,41 @@ fn a_box_says_who_wrote_its_full_text_and_whether_it_holds() {
         says("rewriter", true).await;
         chat.edits("Boat", json!({"fields": {"prompt": "A boat at night."}})).await;
         says("rewriter", false).await;
+
+        // Whoever rewrites prompts now: this model has a rewriter of its own. Nobody's text is out of date for that, the assistant's isn't left for it, and
+        // Qwen4's is, as a render goes by the one that's set.
+        let set = async |mode: &str| {
+            let ask = api::calcifer::ConfigSetRequest { key: "calcifer.prompt_enhancer".into(), value: Some(mode.into()) };
+            let _ = crate::settings::patch(axum::extract::State(chat.api.clone()), axum::Json(ask)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        };
+        let by_qwen4 = async |name: &str, tool: &str| {
+            let read = chat.asks(reqwest::Method::GET, &format!("assets/{name}"), json!({})).await.1;
+            let basis = read.get("asset").unwrap_or(&read)["basis"].as_str().unwrap().to_owned();
+            let rewrite = super::format::EnhancedPrompt { prompt: Some("In full.".into()), active: true, basis: Some(basis), rewriter: Some("qwen4".into()), ..Default::default() };
+            assert!(super::vlm_routes::persist_enhanced_prompt(&chat.project.folder, name, tool, None, rewrite).unwrap());
+        };
+        by_qwen4("Boat", IMAGE).await;
+        for (mode, holds) in [("qwen4", true), ("official", false), ("off", false), ("qwen4", true)] {
+            set(mode).await;
+            says("rewriter", holds).await;
+        }
+        // One without its own is rewritten by Qwen4 all the same.
+        const VIDEO: &str = "minimax-h3/generate";
+        make(&chat.api, &chat.project, json!({"name": "Film", "exact": true, "kind": "video", "tool": VIDEO, "fields": {"prompt": "A boat."}})).await;
+        by_qwen4("Film", VIDEO).await;
+        set("official").await;
+        let read = chat.asks(reqwest::Method::GET, "assets/Film", json!({})).await.1;
+        assert_eq!(read.get("asset").unwrap_or(&read)["full"], json!({"model": VIDEO, "by": "rewriter", "holds": true}), "{read}");
+        let (status, wrote) = chat.calls("write_box", json!({"name": "Boat", "prompt": "A boat at dusk.", "expanded": full}), None).await;
+        assert_eq!(status, 200, "{wrote}");
+        says("assistant", true).await;
+        set("off").await;
+        says("assistant", false).await;
+        set("official").await;
+        super::render(&chat.api, &chat.project.id, serde_json::from_value(json!({"names": ["Boat"], "on": ["rental"]})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let (target, payload) = tokio::time::timeout(Duration::from_secs(60), first_run(&chat.api, &chat.project)).await.unwrap();
+        assert!(target.contains(IMAGE), "nothing rewrites it: {target}");
+        assert_eq!(payload["prompt"]["text"].as_str().or(payload["prompt"].as_str()), Some(full), "{payload}");
         let read = chat.asks(reqwest::Method::GET, "assets/shot_1", json!({})).await.1;
         assert_eq!(read.get("asset").unwrap_or(&read).get("full"), None, "none is written");
         chat.api.down().await.unwrap();

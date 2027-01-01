@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use api::{
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
-    calcifer::project::{FullText, Read, Timeline, Warning, WrittenBy},
+    calcifer::project::{Read, Timeline, Warning, WrittenBy},
     calcifer::tool::EDIT,
 };
 use serde_json::{Map, Value, json};
@@ -104,6 +104,11 @@ impl EnhancedPrompt {
     /// Only the assistant writes one as it plans (`vlm_routes::keep_expansion`).
     pub(crate) fn by(&self) -> WrittenBy {
         if self.basis.as_deref().is_some_and(|basis| basis.starts_with(PLANNED)) { WrittenBy::Assistant } else { WrittenBy::Rewriter }
+    }
+
+    /// Whether it's sent while `mode` rewrites prompts, once it holds. The assistant's goes with any but `off`: it's no rewrite, somebody asked for it.
+    pub(crate) fn goes_with(&self, mode: &EnhancerMode) -> bool {
+        *mode != EnhancerMode::Off && (self.by() == WrittenBy::Assistant || self.rewriter.as_deref() == Some(mode.as_str()))
     }
 
     pub(crate) fn to_value(&self) -> Value {
@@ -1367,12 +1372,6 @@ impl Doc {
     /// references as they stand now. Else Original's words go.
     pub(crate) fn enhanced_in_force(&self, i: usize, stand: &[Standing]) -> Option<&EnhancedPrompt> {
         stand.get(i).filter(|now| now.enhanced).and_then(|_| self.assets[i].shown_enhanced_effective())
-    }
-
-    /// Who wrote the full text that asset `i` has for its model, and whether it's in force.
-    pub(crate) fn full_text(&self, i: usize, now: &Standing) -> Option<FullText> {
-        let by = self.assets[i].shown_enhanced()?.by();
-        Some(FullText { model: self.assets[i].active_model_key()?, by, holds: now.enhanced })
     }
 
     /// Asset `i` has a rewrite of another Original or other references, which a render doesn't send.

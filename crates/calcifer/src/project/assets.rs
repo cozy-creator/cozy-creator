@@ -471,7 +471,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     let function = package.maker()?.map(|maker| maker.function).unwrap_or_default();
                     let callable = package.callable(&function).ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {function}.", package.name)))?;
                     let (mut fields, reserved, stand, title) = (doc.inputs_for(i, &callable), package.reserved(), &model.stand, package.title());
-                    let enhanced = doc.enhanced_in_force(i, stand);
+                    let enhanced = super::vlm_routes::sent(&api, doc, i, stand);
                     if enhanced.is_none() {
                         fields = doc.told_fields(i, fields);
                     }

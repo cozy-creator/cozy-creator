@@ -456,13 +456,13 @@ async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[S
         names => names.iter().map(|name| named(&written, name)).collect::<Result<_, _>>()?,
     };
     let mut views: Vec<(View, Option<u32>)> = wanted.iter().filter_map(|(name, one)| Some((view(written.get(name)?, &lock, folder), *one))).collect();
-    // A rewrite that a render wouldn't send as things stand isn't active (`Doc::enhanced_in_force`).
+    // A rewrite that a render wouldn't send as things stand isn't active (`vlm_routes::sent`).
     if views.iter().any(|(view, _)| !view.enhanced.is_empty())
         && let Ok(doc) = Doc::of(folder, &written, &lock)
     {
         let stand = doc.stand(&lock);
         for (view, _) in &mut views {
-            let sent = doc.find(&view.name).filter(|&i| doc.enhanced_in_force(i, &stand).is_some()).and_then(|i| doc.assets[i].active_model_key());
+            let sent = doc.find(&view.name).filter(|&i| super::vlm_routes::sent(api, &doc, i, &stand).is_some()).and_then(|i| doc.assets[i].active_model_key());
             view.enhanced.iter_mut().for_each(|(key, held)| held.active = sent.as_ref() == Some(key));
         }
     }

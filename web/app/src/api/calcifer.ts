@@ -1497,7 +1497,7 @@ export type Framing = "fill" | "fit";
  */
 export type FullText = { model: string, by: WrittenBy,
 /**
- * A render sends it as things stand. Else something it was written from has changed, or the box skips the rewrite.
+ * A render sends it as things stand. Else something it was written from has changed, or another rewriter is set, or none.
  */
 holds: boolean, };
 

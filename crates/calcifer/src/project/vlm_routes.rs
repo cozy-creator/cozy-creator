@@ -11,6 +11,7 @@ use std::{
 };
 
 use ::api::{
+    calcifer::project::FullText,
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
 };
@@ -594,6 +595,23 @@ pub(super) fn resolve_tool_interface(
     Some((pkg, title, ep_name, iface))
 }
 
+/// Asset `i`'s full text for its model, if a render sends it as things stand: it holds (`Doc::enhanced_in_force`), and goes with what rewrites prompts
+/// now, by its box's choice or Settings'. Who shows one, reads it or changes it asks this.
+pub(super) fn sent<'a>(api: &Api, doc: &'a Doc, i: usize, stand: &[format::Standing]) -> Option<&'a format::EnhancedPrompt> {
+    let held = doc.enhanced_in_force(i, stand)?;
+    let mut mode = super::rewriter_of(None, &doc.assets[i], &api.machines.prompt_enhancer());
+    if mode == EnhancerMode::Official && let Some((package, _, function, interface)) = resolve_tool_interface(api, &doc.target(i)) {
+        mode = crate::enhance::effective_enhancer_mode(&mode, &package, Some(&interface), &function);
+    }
+    held.goes_with(&mode).then_some(held)
+}
+
+/// Who wrote the full text that asset `i` has for its model, and whether it's `sent`.
+pub(super) fn full_text(api: &Api, doc: &Doc, i: usize, stand: &[format::Standing]) -> Option<FullText> {
+    let by = doc.assets[i].shown_enhanced()?.by();
+    Some(FullText { model: doc.assets[i].active_model_key()?, by, holds: sent(api, doc, i, stand).is_some() })
+}
+
 /// Atomically persists an enhanced prompt into project CRDT state under `enhanced[model_key]`,
 /// guarding against overwriting newer prompt edits (`expected_basis`).
 pub(super) fn persist_enhanced_prompt(
@@ -823,7 +841,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         if !asked.force
             && !pins_changed
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
-            && existing.rewriter.as_deref() == Some(effective_mode.as_str())
+            && existing.goes_with(&effective_mode)
             && ::api::param_inference::still_fits(callable, existing.inferred_params.keys(), &explicit_fields)
         {
             let mut reply = json!({

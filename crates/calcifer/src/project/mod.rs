@@ -3237,7 +3237,8 @@ fn now_heard(api: &Api, key: String, package: Package) {
     package_came(api);
 }
 
-/// The open projects are read again, as a package came: a word that nothing knew may be its.
+/// The open projects are read again, as a package came: a word that nothing knew may be its. Or as what rewrites prompts changed: which full texts are sent
+/// goes by that.
 pub(crate) fn package_came(api: &Api) {
     api.projects.heard_changes.fetch_add(1, Ordering::Relaxed);
     api.projects.now_open().iter().for_each(|project| crate::events::project_settled(&project.folder.dir));
@@ -3729,7 +3730,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
         messages: vec![],
         inputs: standing.inputs.clone(),
         basis: standing.basis.clone(),
-        full: doc.full_text(i, standing),
+        full: None,
         path: main_path(lock, &files),
         files: listed(lock, &files),
         sha256: main.map(|file| file.sha256.clone()),
@@ -6027,7 +6028,8 @@ async fn reads_here(host: &Host, dir: &FsPath, hub: &str, asking: &Asking, name:
     reads.extend(job.divider.iter().flat_map(|divider| divider.1.iter().cloned()));
     // One Cozy has no prompt guide for is only rewritten by what its box names.
     let guided = ::api::builtins::find(&package.name).is_some() || interface.prompt_guide.is_some() || asset.rewriter.is_some();
-    if guided && job.goes <= 1 && asking.doc.enhanced_in_force(at, &asking.stand).is_none()
+    let mode = crate::enhance::effective_enhancer_mode(rewriter, &package.name, Some(&interface), &renderer.function);
+    if guided && job.goes <= 1 && asking.doc.enhanced_in_force(at, &asking.stand).is_none_or(|held| !held.goes_with(&mode))
         && let Some(rewriting) = crate::enhance::rewriting_ahead(&package.name, &renderer.function, &interface, &asset.made, pictures, rewriter.clone())
     {
         reads.extend(rewriter_models(host, hub, dir, &rewriting, Some(&here)).await.map(|(_, models)| models).unwrap_or_default());
@@ -8984,6 +8986,8 @@ impl Walk {
                                     &explicit_fields,
                                 )
                         });
+                    // A rewriter named for this render alone writes, whoever wrote what's there.
+                    let goes = |ep: &format::EnhancedPrompt| ep.goes_with(&effective_mode) && (take_rewriter.is_none() || ep.rewriter.as_deref() == Some(effective_mode.as_str()));
                     let cached_ep = if pickup_adds_inferable {
                         None
                     } else if is_auto {
@@ -8994,13 +8998,13 @@ impl Walk {
                                 ep.active
                                     && !ep.is_empty()
                                     && format::basis_holds(ep.basis.as_deref(), standing.basis.as_deref())
-                                    && ep.rewriter.as_deref() == Some(effective_mode.as_str())
+                                    && goes(ep)
                                     && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
-                                ep.rewriter.as_deref() == Some(effective_mode.as_str())
+                                goes(ep)
                                     && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
                     };

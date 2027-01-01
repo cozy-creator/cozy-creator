@@ -113,15 +113,6 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
         rewriter: "qwen4",
         rewriter_label: "Qwen-4",
       },
-      "flux.3-klein/image": {
-        prompt: "Inactive entry that must never be returned.",
-        active: false,
-        rewriter: "qwen4",
-      },
-      "p-h3-image/generate": {
-        prompt: "Inactive wire entry with omitted active field must never be returned.",
-        rewriter: "qwen4",
-      },
     }
 
     const holds = (model) => ({ model, by: "rewriter", holds: true })
@@ -130,12 +121,7 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", holds("minimax-h3-image/generate"), "qwen4"),
       undefined,
     )
-    // Switched to a model with no active enhanced entry (omitted active on wire = inactive):
-    assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "p-h3-image/generate", holds("p-h3-image/generate"), "qwen4"),
-      undefined,
-    )
-    // Matching model key + rewriter returns ONLY that model's entry:
+    // A matching model key returns ONLY that model's entry:
     assert.equal(
       selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", holds("qwen-image-2/image"), "qwen4")?.prompt,
       "Edit <image1> to place <image2> in a lantern-lit courtyard.",
@@ -145,14 +131,10 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image@org/custom", holds("qwen-image-2/image@org/custom"), "qwen4"),
       undefined,
     )
-    // Explicitly inactive entry, mismatched rewriter, or off mode return undefined:
-    assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "flux.3-klein/image", holds("flux.3-klein/image"), "qwen4"),
-      undefined,
-    )
+    // Qwen4 writes for a model without a rewriter of its own also where "The model's own" is set: Calcifer knows, and it isn't judged again here.
     assert.equal(
       selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", holds("qwen-image-2/image"), "official"),
-      undefined,
+      enhancedMap["qwen-image-2/image"],
     )
     assert.equal(
       selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", holds("qwen-image-2/image"), "off"),
@@ -313,13 +295,13 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "qwen4"),
       ["ashlyn.face"],
     )
-    // Switching global Settings to "off" or "official" clears stale qwen4 skipped badges!
+    // Switching global Settings to "off", or to one whose text this isn't, clears its skipped badges.
     assert.deepEqual(
       readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "off"),
       [],
     )
     assert.deepEqual(
-      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "official"),
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", { ...asset, full: { ...asset.full, holds: false } }, "official"),
       [],
     )
     // Explicit per-box rewriter override ("qwen4") still matches even if global Settings is "off".

@@ -876,7 +876,7 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let mut fields: Map<String, Value> = ABOUT.iter().filter_map(|field| Some(((*field).to_owned(), held.remove(*field)?))).collect();
     fields.extend(block.and_then(|block| block.as_object().cloned()).unwrap_or_default());
     // The full text that its model gets: `edit` finds its text there too.
-    fields.extend(full_of(&at.project.folder, &name)?.filter(|(_, holds)| *holds).map(|(full, _)| ("expanded".to_owned(), full.into())));
+    fields.extend(full_of(at.api, &at.project.folder, &name)?.filter(|(_, holds)| *holds).map(|(full, _)| ("expanded".to_owned(), full.into())));
     let saw = Saw { name: name.clone(), id, etag, rev: Some(read.rev) };
     if let Some(field) = field {
         let value = one(&name, field, &fields)?;
@@ -1207,7 +1207,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let (now, etag) = (own(field), held.etag());
     drop(read);
     // Its full text is looked through too: what stands in both is the short one's, and the full one is written anew from that.
-    let full = if field == "prompt" && !old.is_empty() && !now.contains(old) { full_of(&at.project.folder, &name)?.filter(|(full, _)| full.contains(old)) } else { None };
+    let full = if field == "prompt" && !old.is_empty() && !now.contains(old) { full_of(at.api, &at.project.folder, &name)?.filter(|(full, _)| full.contains(old)) } else { None };
     if let Some((_, false)) = full {
         return Err(wrong(format!("Failed to edit. That stands only in {name}'s full text, which is from before its words changed: it's written anew from them before the render. What its `prompt` doesn't say yet belongs there, in a few words. To keep a full text of your own, give the whole of it to write_box as `expanded`.")));
     }
@@ -1231,10 +1231,10 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 }
 
 /// The full text of box `name` for its model, and whether it holds: one from before its words changed isn't sent.
-fn full_of(folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
+fn full_of(api: &Api, folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
     let (doc, lock) = (format::Doc::load(folder)?, folder.lock()?);
     let Some(i) = doc.find(name) else { return Ok(None) };
-    let holds = doc.enhanced_in_force(i, &doc.stand(&lock)).is_some();
+    let holds = super::vlm_routes::sent(api, &doc, i, &doc.stand(&lock)).is_some();
     Ok(doc.assets[i].shown_enhanced().and_then(|held| held.prompt.clone()).map(|full| (full, holds)))
 }
 

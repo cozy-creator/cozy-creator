@@ -104,8 +104,12 @@ pub(crate) async fn patch(
         crate::project::answers_with(&api, model).map_err(crate::api::Refusal)?;
     }
     let machines = api.machines.clone();
+    let rewriter = machines.prompt_enhancer();
     let updated = tokio::task::spawn_blocking(move || machines.patch_setting(&ask))
         .await
         .map_err(|e| crate::api::Refusal(Error::new(ErrorKind::Internal, "settings_write", e.to_string())))?;
+    if api.machines.prompt_enhancer() != rewriter {
+        crate::project::package_came(&api);
+    }
     updated.map(axum::Json).map_err(crate::api::Refusal)
 }
