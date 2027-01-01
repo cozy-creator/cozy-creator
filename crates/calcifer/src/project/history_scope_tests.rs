@@ -926,18 +926,31 @@ fn says(project: &Project, name: &str) -> String {
     project.folder.reading_boxes(|written| written.get(name).map_or("its box is gone", |held| held.get("text").unwrap().as_str().unwrap()).to_owned()).unwrap()
 }
 
-/// What can be seen can be undone: whoever asks at once for the last step back gets the one that's just there, and not the one before or none.
+/// What can be seen can be undone: whoever asks at once for the last step back gets the one that's just there, and not the one before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edit_is_undone_as_soon_as_its_seen() {
+    undone_as_soon_as_seen(false).await;
+}
+
+/// The same of one box alone, where no step is before it: there's something to undo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_boxs_first_edit_is_undone_as_soon_as_its_seen() {
+    undone_as_soon_as_seen(true).await;
+}
+
+async fn undone_as_soon_as_seen(in_its_box: bool) {
     let root = tempfile::tempdir().unwrap();
     let (api, project, page) = two_notes(root.path()).await;
     let page = Arc::new(page);
+    let scope = in_its_box.then(|| format!("node:{}", project.folder.written().unwrap().get("One").unwrap().id));
+    let last = HistoryStep { scope, ..HistoryStep::default() };
     for round in 0..200 {
         let words = format!("Round {round}");
         let (writing, writes) = (page.clone(), words.clone());
         let write = tokio::spawn(async move { writing.patch_json("assets/One", json!({"fields": {"text": writes}})).await });
         while says(&project, "One") != words { std::hint::spin_loop(); }
-        let back = stepping(&api, &project, &HistoryStep::default(), By { via: "page".into(), client: None }, Way::Back, &|_| Ok(())).await.unwrap_or_else(|Refusal(why)| panic!("round {round}: {}", why.message));
+        let back = stepping(&api, &project, &last, By { via: "page".into(), client: None }, Way::Back, &|_| Ok(())).await;
+        let back = back.unwrap_or_else(|Refusal(why)| panic!("round {round}: {} {}", why.code, why.message));
         assert_eq!((back.entries.len(), says(&project, "One").as_str(), says(&project, "Two").as_str()), (1, "First", "First"), "round {round}");
         write.await.unwrap();
     }
