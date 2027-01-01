@@ -106,3 +106,23 @@ pub(super) fn or_list(words: &[String]) -> String {
         [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `previs` is for a Scene alone so far (cr-804): nobody is offered it, and whoever sets it gets it.
+    #[test]
+    fn a_value_that_isnt_offered_is_taken_where_its_set() {
+        let tool = api::builtins::tool_of("minimax-h3/edit").unwrap();
+        let edit = tool.fields.iter().find(|field| field.field == "edit").unwrap();
+        let offered = edit.options.clone().unwrap();
+        assert!(offered.contains(&json!("motion_transfer")) && !offered.contains(&json!("previs")), "{offered:?}");
+        let interface = api::builtins::find("minimax-h3").unwrap().interface();
+        let declared = interface.callables.iter().find(|callable| callable.name == "edit").unwrap().request.fields.iter().find(|field| field.name == "edit").unwrap();
+        assert_eq!(api::param_inference::InferableParamSpec::from_interface_field("edit", declared).unwrap().choices, offered, "what Qwen4 chooses from");
+        let set = |value: &str| checked(edit, &json!(value), reads_of("minimax-h3/edit"));
+        assert_eq!(set("previs").unwrap(), (json!("previs"), vec![]));
+        assert!(set("previz").is_err());
+    }
+}
