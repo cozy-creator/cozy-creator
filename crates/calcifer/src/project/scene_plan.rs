@@ -114,9 +114,9 @@ fn about(read: &NodeSnapshot, named: Option<&str>) -> Result<String, Error> {
     }
 }
 
-/// The story's shots, a line each: a person reads them on the box, and so does the chat later on.
+/// The story's shots, a line each: a person reads them on the box, and so does the chat later on. A box's description names nobody, so `<Lena>` is Lena.
 fn listed(story: &[Value]) -> String {
-    let line = |(i, shot): (usize, &Value)| format!("{}. {}, {} s", i + 1, shot["what"].as_str().unwrap_or_default().trim_end_matches('.'), shot["seconds"]);
+    let line = |(i, shot): (usize, &Value)| format!("{}. {}, {} s", i + 1, shot["what"].as_str().unwrap_or_default().trim_end_matches('.').replace(['<', '>'], ""), shot["seconds"]);
     story.iter().enumerate().map(line).collect::<Vec<_>>().join("\n")
 }
 

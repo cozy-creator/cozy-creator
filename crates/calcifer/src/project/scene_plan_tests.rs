@@ -154,7 +154,7 @@ async fn a_scene_is_told_through_the_functions() {
     };
     let held = |name: &str| project.folder.written().unwrap().get(name).and_then(|held| held.get("scene").cloned());
     assert_eq!(call("who_is_where", json!({})).await.unwrap_err(), "There's no Scene yet. Call begin_scene first.");
-    let begun = call("begin_scene", json!({"name": "Morning", "seconds": 14, "story": [{"what": "Kiosk: Bastian brings an umbrella back.", "seconds": 10}, {"what": "He leaves", "seconds": 4}]})).await.unwrap();
+    let begun = call("begin_scene", json!({"name": "Morning", "seconds": 14, "story": [{"what": "Kiosk: <Bastian> brings an umbrella back.", "seconds": 10}, {"what": "He leaves", "seconds": 4}]})).await.unwrap();
     assert!(begun.starts_with("The film is to be 14 seconds long.") && begun.contains("You plan a film as a crude 3D play"), "{begun}");
     let calls = [
         ("new_place", json!({"name": "Kiosk", "kind": "small_room", "light": "grey morning"}), "Kiosk is there, empty."),
