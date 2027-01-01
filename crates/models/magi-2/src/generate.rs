@@ -26,6 +26,8 @@ const SHIFT: f64 = 7.0;
 const GUIDANCE: [f32; 2] = [5.0, 7.0];
 const SAMPLE_RATE: u32 = 44_100;
 const MAX_WORDS: u32 = 7000;
+/// The maker reads the words after this block of Qwen3.5's 64, counted from 0, without the norm at its end (`skip_layer = 2`).
+const READ_AFTER: u32 = 61;
 const NOT_WANTED: &str = include_str!("../assets/not_wanted.txt");
 
 /// The decoder's tiles: pixels along the side and how many of them two tiles share; latent frames that each adds and shares. With three
@@ -57,7 +59,7 @@ fn wrong(why: impl std::fmt::Display) -> AuthorError {
 
 /// `[1, words, 5120]`
 async fn read<'r>(req: &mut Request<'r>, text: &str) -> Result<Tensor<'r>> {
-    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail);
+    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_taps(Taps::layers([READ_AFTER], LayerPack::Concat)).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail);
     Ok(req.encode_text(TEXT_ENCODER, &spec).await?.hidden)
 }
 
@@ -198,14 +200,32 @@ async fn shown(req: &mut Request<'_>, clip: Rows, rows: &[f32], [left, right]: &
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// By the maker's `FlowUniPCMultistepScheduler.set_timesteps(100, shift=7.0)`.
     #[test]
     fn the_schedule_is_the_makers() {
-        let (left, told) = super::schedule();
+        let (left, told) = schedule();
         assert_eq!((left.len(), told.len()), (101, 100));
         for (at, want) in [(0, 0.999_856_9), (50, 0.874_78), (99, 0.066_0)] {
             assert!((left[at] - want).abs() < 2e-3, "{at}: {}", left[at]);
         }
         assert!(told.iter().zip(&left).all(|(t, l)| t <= l && l - t < 1e-3 + 1e-6));
+    }
+
+    /// The maker's own sampler gives these numbers for the same velocity, which bends: with a straight one every solver agrees.
+    #[test]
+    fn samples_as_the_maker_does() {
+        use strassen::author::sampler::{UniPcState, step_unipc_f32};
+        let (left, told) = schedule();
+        let sampler = Sampler::new(SamplerKind::UniPc { order: 2, bh2: true }, Grid::sigmas(left, SigmaSpace::Flow).unwrap(), PredictionKind::Velocity).unwrap();
+        let mut state = UniPcState::with_variant(2, true).unwrap();
+        let mut x = [-1.7_f32, -0.6, 0.05, 0.4, 1.1, 2.3];
+        for (step, told) in sampler.steps().zip(told) {
+            let v = x.map(|x| (2.0 * x).sin() + 0.5 * (3.0 * x * told).cos() - 0.3 * x);
+            step_unipc_f32(&mut x, &v, step, &mut state).unwrap();
+        }
+        let maker = [-3.013291, -0.347141, -0.232552, -0.155655, 0.477777, 3.389678];
+        assert!(x.iter().zip(maker).all(|(ours, maker)| (ours - maker).abs() < 1e-4), "{x:?}");
     }
 }

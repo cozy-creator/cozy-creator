@@ -104,46 +104,6 @@ impl Store {
         Ok(Some(new))
     }
 
-    /// Upgrades any legacy `cozytensors.repo/1` ref files in this store to `cozytensors.model/1`
-    /// under the `refs` record lock when the store opens (xs-250). Only files that actually carry
-    /// the legacy format take the lock and rewrite.
-    pub(super) fn convert_legacy_refs(&self) -> Result<()> {
-        let dir = self.root.join("refs");
-        let mut legacy = Vec::new();
-        for org in fs::read_dir(&dir).map_err(fail("list", &dir))? {
-            let org = org.map_err(fail("list", &dir))?.path();
-            if !org.is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(&org).map_err(fail("list", &org))? {
-                let path = entry.map_err(fail("list", &org))?.path();
-                if path.extension().is_some_and(|ext| ext == "json") {
-                    if let Ok(bytes) = fs::read(&path) {
-                        if matches!(Model::convert_legacy_repo(&bytes), Ok(Some(_))) {
-                            legacy.push(path);
-                        }
-                    }
-                }
-            }
-        }
-        if legacy.is_empty() {
-            return Ok(());
-        }
-        let _refs = self.refs_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        for path in legacy {
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(fail("read", &path)(error)),
-            };
-            if let Some(model) = Model::convert_legacy_repo(&bytes).map_err(|e| invalid(&path, e))? {
-                let encoded = model.to_json().map_err(|e| invalid(&path, e))?;
-                self.commit(&path, &encoded, true)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Every model record, by name. Strict: fails on any unreadable or corrupt ref file so GC and
     /// retention never drop objects referenced by a ref they could not read.
     pub fn refs(&self) -> Result<Vec<Model>> {
@@ -238,9 +198,9 @@ mod model_compatibility_tests {
     use crate::format::{Model, ReleaseVisibility, Tree};
 
     #[test]
-    fn fresh_model_writes_model_v1_only_and_store_converts_legacy_repo_on_open() {
+    fn a_model_is_written_as_model_v1() {
         let dir = tempfile::tempdir().unwrap();
-        let (writer, store) = crate::store::test_store(dir.path());
+        let (_writer, store) = crate::store::test_store(dir.path());
         let (header, weights, tokenizer) = crate::store::file::tests::fixture();
         store.put_bytes(&weights).unwrap();
         store.put_bytes(&tokenizer).unwrap();
@@ -259,33 +219,6 @@ mod model_compatibility_tests {
         assert!(wire.get("commits").is_none());
         assert_eq!(wire["releases"][0]["visibility"], "public");
         assert_eq!(wire["checkpoints"].as_array().unwrap().len(), 1);
-        drop(store);
-        drop(writer);
-
-        let legacy_path = dir.path().join("refs/fixture/legacy.json");
-        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
-        let legacy = serde_json::json!({
-            "format": "cozytensors.repo/1",
-            "name": "fixture/legacy",
-            "commits": [&tree],
-            "releases": [{"version": "1.0", "lanes": {"fp16": &tree}}],
-            "deleted": ["0.9"]
-        });
-        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
-        assert!(Model::from_json(&legacy_bytes).is_err());
-        std::fs::write(&legacy_path, &legacy_bytes).unwrap();
-
-        let (_reopened_w, reopened) = crate::store::test_store(dir.path());
-        let converted_raw = std::fs::read(&legacy_path).unwrap();
-        let converted: serde_json::Value = serde_json::from_slice(&converted_raw).unwrap();
-        assert_eq!(converted["format"], "cozytensors.model/1");
-        assert!(converted.get("commits").is_none());
-        assert_eq!(converted["releases"][0]["visibility"], "public");
-        assert_eq!(converted["deleted"], serde_json::json!(["0.9"]));
-
-        let loaded = reopened.get_ref("fixture/legacy").unwrap().unwrap();
-        assert_eq!(loaded.checkpoints, [tree.clone()]);
-        assert_eq!(loaded.resolve(Some("1.0"), Some("fp16")).unwrap().2, tree);
     }
 
     #[test]

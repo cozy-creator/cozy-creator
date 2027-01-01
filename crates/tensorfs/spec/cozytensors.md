@@ -739,10 +739,7 @@ A model document records one named model's checkpoints and releases:
 - A **store** or **static origin** holds `refs/<org>/<name>.json` and `blobs/…` (§1). A machine's
   local model (`local/<name>`) can resolve its newest saved checkpoint when it has no releases.
 
-**Single format.** Writers emit `cozytensors.model/1` only (xs-250). When opening a local store
-that still holds older `cozytensors.repo/1` documents, the store converts them in place to
-`cozytensors.model/1` under its `refs` lock. This mutable-document transition does not change
-immutable tree, header or chunk bytes or identities.
+**Single format.** Writers emit `cozytensors.model/1` and readers take nothing else (xs-250).
 
 **Resolution.** A consumer selects a model checkpoint by id, or a release (default: newest public)
 and one lane. The Hub selects a lane by actual stored kinds and byte sizes, hardware support and

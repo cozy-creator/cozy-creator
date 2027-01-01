@@ -77,4 +77,4 @@ To change a shot that's there, use edit, and give its `expanded` anew with it.
 
 Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list: make what isn't there yet, and offer to change the rest. Then tell the person in a few sentences what the film shows.
 
-What a shot needs beyond its length, such as keyframes or no sound at all, is set with write_box and `fields`: the settings below say what there is. How a clip is edited, made anew in part or made larger stands in the guide minimax-h3.
+What a shot needs beyond its length, such as keyframes or no sound at all, is set with write_box and `fields`: the settings below say what there is.
