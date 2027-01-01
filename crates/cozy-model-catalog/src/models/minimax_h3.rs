@@ -55,6 +55,7 @@ pub struct H3VideoTakeInput {
     pub video: Option<StagedMedia>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latents: Option<StagedMedia>,
+    /// In a pickup: the result is this take and the new part behind it. Else the new part alone.
     #[serde(default)]
     pub own: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

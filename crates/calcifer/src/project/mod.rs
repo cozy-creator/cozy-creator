@@ -3267,7 +3267,8 @@ fn now_heard(api: &Api, key: String, package: Package) {
     package_came(api);
 }
 
-/// The open projects are read again, as a package came: a word that nothing knew may be its.
+/// The open projects are read again, as a package came: a word that nothing knew may be its. Or as what rewrites prompts changed: which full texts are sent
+/// goes by that.
 pub(crate) fn package_came(api: &Api) {
     api.projects.heard_changes.fetch_add(1, Ordering::Relaxed);
     api.projects.now_open().iter().for_each(|project| crate::events::project_settled(&project.folder.dir));
@@ -3759,6 +3760,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
         messages: vec![],
         inputs: standing.inputs.clone(),
         basis: standing.basis.clone(),
+        full: None,
         path: main_path(lock, &files),
         files: listed(lock, &files),
         sha256: main.map(|file| file.sha256.clone()),
@@ -6056,7 +6058,8 @@ async fn reads_here(host: &Host, dir: &FsPath, hub: &str, asking: &Asking, name:
     reads.extend(job.divider.iter().flat_map(|divider| divider.1.iter().cloned()));
     // One Cozy has no prompt guide for is only rewritten by what its box names.
     let guided = ::api::builtins::find(&package.name).is_some() || interface.prompt_guide.is_some() || asset.rewriter.is_some();
-    if guided && job.goes <= 1 && asking.doc.enhanced_in_force(at, &asking.stand).is_none()
+    let mode = crate::enhance::effective_enhancer_mode(rewriter, &package.name, Some(&interface), &renderer.function);
+    if guided && job.goes <= 1 && asking.doc.enhanced_in_force(at, &asking.stand).is_none_or(|held| !held.goes_with(&mode))
         && let Some(rewriting) = crate::enhance::rewriting_ahead(&package.name, &renderer.function, &interface, &asset.made, pictures, rewriter.clone())
     {
         reads.extend(rewriter_models(host, hub, dir, &rewriting, Some(&here)).await.map(|(_, models)| models).unwrap_or_default());
@@ -8912,6 +8915,19 @@ impl Walk {
             let lock = measured.as_ref().unwrap_or(lock);
             let unknown = || Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {}.", package.name, maker.function));
             let callable = package.callable(&maker.function).ok_or_else(unknown)?;
+            // Its words may say what it goes on from: the end of that box's take. Then its expansion was written for that.
+            let picked_here = pickup.is_some();
+            let pickup = pickup.or_else(|| {
+                let (j, version) = doc.picks_up(i, &callable)?;
+                let number = version.or_else(|| stand[j].version()).or_else(|| Some(lock.asset(&doc.assets[j].name)?.latest_succeeded()?.number))?;
+                let files = doc.version_files(j, number, lock)?;
+                let file = lock.files.get(folder::main_of(&files)?)?;
+                Some(api::calcifer::project::Pickup { take: format!("<{}.{number}>", doc.assets[j].name), out_frame: u32::try_from(file.frames).ok().filter(|frames| *frames > 0)? })
+            });
+            if let Some((j, _)) = doc.picks_up(i, &callable).filter(|_| pickup.is_none()) {
+                let of = &doc.assets[j].name;
+                return Err(Error::new(Kind::Validation, "pickup_no_take", format!("{name} goes on from {of}, and there's no video of it to go on from.")).remedy(format!("Render {of} first, or take <pickup:{of}> out.")));
+            }
             let fields = match &auto_plan {
                 Some(plan) => build_auto_effective_fields(
                     &base_fields,
@@ -8990,7 +9006,7 @@ impl Walk {
                     || take_rewriter.is_some();
                 divide = long;
                 if eligible && !long {
-                    let pickup_adds_inferable = pickup.is_some()
+                    let pickup_adds_inferable = picked_here
                         && callable.request.fields.iter().any(|f| {
                             f.is_inferable()
                                 && f.when().is_some_and(|w| w.field == "pickup")
@@ -9000,6 +9016,8 @@ impl Walk {
                                     &explicit_fields,
                                 )
                         });
+                    // A rewriter named for this render alone writes, whoever wrote what's there.
+                    let goes = |ep: &format::EnhancedPrompt| ep.goes_with(&effective_mode) && (take_rewriter.is_none() || ep.rewriter.as_deref() == Some(effective_mode.as_str()));
                     let cached_ep = if pickup_adds_inferable {
                         None
                     } else if is_auto {
@@ -9010,13 +9028,13 @@ impl Walk {
                                 ep.active
                                     && !ep.is_empty()
                                     && format::basis_holds(ep.basis.as_deref(), standing.basis.as_deref())
-                                    && ep.rewriter.as_deref() == Some(effective_mode.as_str())
+                                    && goes(ep)
                                     && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
-                                ep.rewriter.as_deref() == Some(effective_mode.as_str())
+                                goes(ep)
                                     && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
                     };
@@ -9213,12 +9231,11 @@ impl Walk {
                     turn.pasted = pasted.to_vec();
                     turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID);
                     if turn.asks() {
-                        let is_assistant = doc.assets[i].id == assistant::ID && !turn.functions.is_empty();
-                        let told = if is_assistant { String::new() } else { functions::told(self.folder(), &turn.functions)? };
-                        let boxes = if is_assistant { assistant::boxes(self.folder(), &name, turn.after.as_ref())? } else { String::new() };
                         let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
-                        let looks = [boxes, looks].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
-                        chat::tells(&now, &name, prompt, &mut input, &mut turn, told, looks);
+                        if !looks.is_empty() {
+                            turn.told = looks;
+                            input.insert(prompt.to_owned(), turn.question());
+                        }
                     }
                     // A range cut for this question is a file of the project's from here, as later turns send it again.
                     for file in turn.files().filter(|file| !now.files.contains_key(*file)) {

@@ -1220,7 +1220,7 @@ export class CanvasStore {
     const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
     if (!usual.ratio || !control?.inferable || mode === "off") return usual
     const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
-    const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
+    const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.full, mode)
     if (!rewrite) {
       // While what's typed is unread, the frame stays as the words before it had it, and the prompt where it is.
       const typing = !usual.from && rec.ui.autoFrom === "your words" && textsIn(valueIn(rec, mainText(fields)?.field ?? "")).some((text) => text.trim())

@@ -429,7 +429,7 @@ pub fn fl2va_prompt(
     has_last_frame: bool,
     duration_s: f64,
 ) -> String {
-    let stripped = rewrite_headers(text, true);
+    let stripped = rewrite_headers(&without_reference_sections(text), true);
     let rest = after_alignment_instruction(&stripped).unwrap_or(stripped.trim());
     let body = if rest.is_empty() || has_imd_header(rest) || starts_with_base_audio_header(rest) {
         rest.to_owned()
@@ -560,10 +560,15 @@ pub fn segment_call(
     }
     let mut sections = parse_sections(&work);
 
-    let (mut retained, mut copied_audio) = (BTreeSet::new(), BTreeSet::new());
+    let (mut retained, mut copied_audio, mut kept_subjects) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     if let Some(ra) = sections.get("retention_analysis") {
         for line in work[ra.body_start..ra.body_end].lines() {
             let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
+            if let Some((who, kept)) = trimmed.split_once(':')
+                && !kept.trim().is_empty()
+            {
+                kept_subjects.extend(find_mentions(who).into_iter().map(|(_, _, inner)| name_key(inner)));
+            }
             if let Some((inner, after)) = leading_mention(trimmed)
                 && !after.split_once(':').is_some_and(|(_, r)| r.trim().is_empty())
                 && let Some(idx) = index.lookup(inner)
@@ -600,7 +605,7 @@ pub fn segment_call(
         .filter_map(|r| r.voice_owner.as_ref().map(|o| (r.name.clone(), index.speaker_tag(&work, o))))
         .collect();
 
-    let (own, named_only) = apply_author_subject_def_edits(&mut work, &sections, &index, &used_names);
+    let (own, named_only, subjects) = apply_author_subject_def_edits(&mut work, &sections, &index, &used_names);
     work = index.renumber(&work, &child);
 
     let (mut definitions, mut retention, mut tasks) = (Vec::new(), Vec::new(), BTreeSet::new());
@@ -631,6 +636,10 @@ pub fn segment_call(
             definitions.push(format!("{} is the synchronized audio track of {slot}.", slot_of(&r.name, "audio")));
         }
         if own.contains(&(r.name.clone(), r.kind.slot_kind())) {
+            if !retained.contains(&(r.name.clone(), "picture")) {
+                let unsaid = subjects.get(&r.name).into_iter().flatten().filter(|subject| !kept_subjects.contains(&name_key(subject)));
+                retention.extend(unsaid.map(|subject| format!("<{subject}>: {KEEP_LOOK_RETENTION}")));
+            }
             continue;
         }
         if r.returns {
@@ -652,7 +661,7 @@ pub fn segment_call(
                 .lookup(owner)
                 .map(|i| index.pool[i].name.as_str())
                 .unwrap_or(owner.as_str());
-            format!("the voice-timbre reference for <{canonical_owner}>{spk}")
+            format!("the voice-timbre reference for <{}>{spk}", subjects.get(canonical_owner).filter(|made| made.len() == 1).and_then(BTreeSet::first).map_or(canonical_owner, String::as_str))
         });
         let mut def = if let Some(line) = of_text {
             // By the name as the text writes it, and with whose voice it is where the text names nobody.
@@ -922,10 +931,12 @@ fn apply_author_subject_def_edits(
     sections: &BTreeMap<&'static str, SectionSpan>,
     index: &RefIndex,
     used_names: &BTreeSet<String>,
-) -> (BTreeSet<(String, &'static str)>, BTreeMap<String, String>) {
+) -> (BTreeSet<(String, &'static str)>, BTreeMap<String, String>, BTreeMap<String, BTreeSet<String>>) {
     // Clips and sounds that a line defines by their name alone, with that line: H3 knows them by their label (cr-812).
     let mut named_only: BTreeMap<String, String> = BTreeMap::new();
     let mut own: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+    // The subjects that lines make of a picture they name alone: `<Subject 2> is the woman in <Ella>.`
+    let mut subjects_of: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let sd_start = sections.get("subject_definitions").map_or(0, |s| s.body_start);
     if let Some(sd) = sections.get("subject_definitions") {
@@ -1012,6 +1023,17 @@ fn apply_author_subject_def_edits(
                             .or_insert(line_end);
                     }
                 }
+            } else if slot_bound_images.is_empty()
+                && let (Some(&idx), None) = (distinct_named_images.first(), distinct_named_images.iter().nth(1))
+                && let Some(subject) = only_subject(&mentions)
+                && !index.pool[idx].returns
+                && !matches!(index.pool[idx].kind, PromptReferenceKind::WorldState | PromptReferenceKind::EditImage)
+                && let Some(&(slot_kind, slot_num)) = slot_for_idx.get(&idx)
+            {
+                // The line says which picture the subject is from, so it isn't defined a second time, and it's called by its number from here on.
+                edits.extend(named_image_mentions.iter().map(|&(from, to, _)| (line_start + from, line_start + to, format_media_tag(slot_kind, slot_num))));
+                own.entry((index.pool[idx].name.clone(), slot_kind)).or_insert(line_end);
+                subjects_of.entry(idx).or_default().insert(subject.to_owned());
             }
             if let Some((first, _)) = leading_mention(trimmed)
                 && let Some(ref_idx) = index.lookup(first)
@@ -1022,6 +1044,22 @@ fn apply_author_subject_def_edits(
                     && r.kind.ref_kind() != RefKind::Image
                 {
                     named_only.entry(r.name.clone()).or_insert_with(|| trimmed.to_owned());
+                }
+            }
+        }
+        // Everywhere else, in the other definitions too, the box's name means who was made of it.
+        let done: BTreeSet<usize> = edits.iter().map(|edit| edit.0).collect();
+        for (from, outside) in [(0, &work[..sd.header_start]), (sd.body_start, &work[sd.body_start..sd.body_end]), (sd.body_end, &work[sd.body_end..])] {
+            for (start, end, inner) in find_mentions(outside) {
+                if !done.contains(&(from + start))
+                    && parse_media_label(&name_key(inner)).is_none()
+                    && let Some(idx) = index.lookup(inner)
+                    && let Some(subjects) = subjects_of.get(&idx)
+                    && let Some(&(slot_kind, slot_num)) = slot_for_idx.get(&idx)
+                {
+                    // Two people of one picture are both meant by its name, so it's the picture there.
+                    let called = subjects.first().filter(|_| subjects.len() == 1).map_or_else(|| format_media_tag(slot_kind, slot_num), |subject| format!("<{subject}>"));
+                    edits.push((from + start, from + end, called));
                 }
             }
         }
@@ -1038,7 +1076,33 @@ fn apply_author_subject_def_edits(
     for (s, e, rep) in edits {
         work.replace_range(s..e, &rep);
     }
-    (own.into_keys().collect(), named_only)
+    let subjects = subjects_of.into_iter().map(|(idx, subjects)| (index.pool[idx].name.clone(), subjects));
+    (own.into_keys().collect(), named_only, subjects.collect())
+}
+
+/// The one `Subject N` that a line speaks of. None: none, or several.
+fn only_subject<'a>(mentions: &[(usize, usize, &'a str)]) -> Option<&'a str> {
+    let mut named = mentions.iter().map(|&(_, _, inner)| inner).filter(|inner| {
+        name_key(inner).strip_prefix("subject ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let first = named.next()?;
+    named.all(|other| name_key(other) == name_key(first)).then_some(first)
+}
+
+/// `text` without the sections that speak of references, where it's written in six of them and there are none: the base form has no place for them.
+fn without_reference_sections(text: &str) -> String {
+    let normal = normalize_prompt_headers(text);
+    let sections = parse_sections(&normal);
+    if !sections.contains_key("detailed_description") || !["subject_definitions", "retention_analysis"].iter().any(|name| sections.contains_key(name)) {
+        return text.to_owned();
+    }
+    let mut spans: Vec<SectionSpan> = ["subject_definitions", "summary", "retention_analysis"].iter().filter_map(|name| sections.get(name).copied()).collect();
+    spans.sort_by_key(|span| std::cmp::Reverse(span.header_start));
+    let mut kept = normal;
+    for span in spans {
+        kept.replace_range(span.header_start..span.body_end, "");
+    }
+    kept.trim().to_owned()
 }
 
 fn format_media_tag(slot_kind: &str, num: usize) -> String {
@@ -1577,6 +1641,52 @@ detailed_description:
         );
         assert!(!c4.prompt.contains("<front>"), "must not duplicate <front>:\n{}", c4.prompt);
         assert!(!c4.prompt.contains("<profile>"), "must not duplicate <profile>:\n{}", c4.prompt);
+    }
+
+    /// What Cozy's guide teaches: each subject is said to be from a box, by the box's name. H3 gets each of them once, by its picture's number.
+    #[test]
+    fn a_subject_from_one_named_picture_is_defined_once() {
+        let example = include_str!("../PROMPT_EXAMPLES.md").split("```").nth(1).unwrap().trim();
+        let refs = ["Cafe", "Ella", "Finn"].map(|name| PromptReference::new(name, PromptReferenceKind::Subject));
+        let call = segment_call(example, &refs, &SegmentCallOptions::default());
+        assert!(call.warnings.is_empty(), "{:?}", call.warnings);
+        let expected = example.replace("<Cafe>", "<Picture 1>").replace("<Ella>", "<Picture 2>").replace("<Finn>", "<Picture 3>");
+        assert_eq!(call.prompt.trim(), expected);
+
+        // Where the scene calls them by their boxes' names, they're the subjects too.
+        let by_name = "subject_definitions:\n<Subject 1> is the woman in <Ella>.\n\nsummary:\n[reference generation] <Ella> waits.\n\nretention_analysis:\n<Ella>: fully_preserved - her face.\n\ndetailed_description:\n[Shot 1] <Ella> waits.\n\nnon_diegetic_music:\nN/A";
+        let call = segment_call(by_name, &refs, &SegmentCallOptions::default());
+        assert_eq!(call.prompt.trim(), by_name.replace("in <Ella>", "in <Picture 1>").replace("<Ella>", "<Subject 1>"));
+        assert_eq!(call.references.len(), 1);
+
+        // Two people of one picture: its name means both.
+        let couple = "subject_definitions:\n<Subject 1> is the woman in <Couple>.\n<Subject 2> is the man in <Couple>.\n\nsummary:\n[reference generation] <Couple> dance.\n\nretention_analysis:\n<Couple>: fully_preserved - both of them.\n\ndetailed_description:\n[Shot 1] <Couple> dance, <Subject 2> leads.\n\nnon_diegetic_music:\nN/A";
+        let call = segment_call(couple, &[PromptReference::new("Couple", PromptReferenceKind::Subject)], &SegmentCallOptions::default());
+        assert_eq!(call.prompt.trim(), couple.replace("<Couple>", "<Picture 1>"));
+
+        // A name in another definition means who was made of it.
+        let coat = "subject_definitions:\n<Subject 1> is the woman in <Ella>.\n<Subject 2> is the coat of <Ella>, as in <Coat>.\n\nsummary:\n[reference generation] <Ella> waits.\n\nretention_analysis:\n<Subject 1>: fully_preserved - her face.\n<Subject 2>: fully_preserved - the coat.\n\ndetailed_description:\n[Shot 1] <Ella> waits in <Subject 2>.\n\nnon_diegetic_music:\nN/A";
+        let call = segment_call(coat, &[PromptReference::new("Ella", PromptReferenceKind::Subject), PromptReference::new("Coat", PromptReferenceKind::Subject)], &SegmentCallOptions::default());
+        assert!(call.prompt.contains("<Subject 2> is the coat of <Subject 1>, as in <") && !call.prompt.contains("<Ella>"), "{}", call.prompt);
+
+        // Whose looks the text says nothing of, H3 is told to keep them.
+        let unsaid = couple.replace("retention_analysis:\n<Couple>: fully_preserved - both of them.\n\n", "").replace("<Couple>", "<Ella>");
+        let call = segment_call(&unsaid, &refs, &SegmentCallOptions::default());
+        assert!(call.prompt.contains(&format!("retention_analysis:\n<Subject 1>: {KEEP_LOOK_RETENTION}\n<Subject 2>: {KEEP_LOOK_RETENTION}\n")), "{}", call.prompt);
+
+        // A voice is said to be of the subject, too.
+        let voiced = [PromptReference::new("Ella", PromptReferenceKind::Subject), PromptReference::new("Her voice", PromptReferenceKind::Audio).with_voice_owner("Ella")];
+        let call = segment_call(by_name, &voiced, &SegmentCallOptions::default());
+        assert!(call.prompt.contains("is the voice-timbre reference for <Subject 1>") && !call.prompt.contains("<Ella>"), "{}", call.prompt);
+    }
+
+    /// Six sections for a shot without any reference are the base form's: what speaks of references goes.
+    #[test]
+    fn a_shot_without_references_has_no_sections_about_them() {
+        let six = "subject_definitions:\nN/A\n\nsummary:\n[keyframe completion] A lift.\n\nretention_analysis:\nN/A\n\ndetailed_description:\nCold light.\n[Shot 1] The door opens.\n\noverall_soundscape:\nA hum.\n\nnon_diegetic_music:\nN/A";
+        let base = fl2va_prompt(six, true, false, 5.0);
+        assert!(base.contains("integrated_multimodal_description: Cold light.\n[Shot 1] The door opens."), "{base}");
+        assert!(!["subject_definitions", "retention_analysis", "keyframe completion"].iter().any(|gone| base.contains(gone)), "{base}");
     }
 
     #[test]

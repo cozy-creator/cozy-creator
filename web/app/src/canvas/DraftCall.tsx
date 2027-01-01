@@ -53,18 +53,18 @@ function Call({ name, view, chosen, asWritten = false, ...drawn }: { name: strin
 /** The call of a draft whose words are written out for its model first. */
 function RewrittenCall({ name, view, words, model }: { name: string; view: NodeRecord; words: string; model: string }) {
   const layer = useFocusLayer()
-  const { off, entry, rewrite, stale, presentation, note, omittedRefs, pinnedRefs, can, refresh, cancel, include, letGo } = useRewriting({ name, view, prompt: words, blurTick: layer?.left ?? 0 })
+  const { off, entry, by, aside, rewrite, stale, presentation, note, omittedRefs, pinnedRefs, can, refresh, cancel, include, letGo } = useRewriting({ name, view, prompt: words, blurTick: layer?.left ?? 0 })
   const writing = presentation.phase === "enhancing" || presentation.phase === "queued"
   const state: CallState | undefined = writing
     ? { is: "writing", says: presentation.phase === "queued" ? "Waits for Qwen4" : "Qwen4 is writing it" }
-    : !off && !rewrite && stale ? { is: "old", says: "Your words have changed since" } : undefined
+    : !off && !aside && !rewrite && stale ? { is: "old", says: "Your words have changed since" } : undefined
   const prompt = off ? words : rewrite || stale
   const of = (ids: readonly string[], item: FocusReferenceItem) => ids.find((id) => nameKey(id) === nameKey(item.targetName) || nameKey(id).startsWith(`${nameKey(item.targetName)}.`))
   return (
     <Call
       name={name}
       view={view}
-      title={off ? `for ${model}, as you wrote it` : `for ${model}`}
+      title={`for ${model}${off ? ", as you wrote it" : by && !state ? `, written by ${by}` : ""}`}
       state={state}
       prompt={prompt || undefined}
       sections={sectionsOf(prompt)}

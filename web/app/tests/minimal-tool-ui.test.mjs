@@ -197,14 +197,13 @@ describe("cl-1844: inferred_params chip formatting and EnhancedPromptDrawer pres
         "minimax-h3": {
           prompt: "[Shot 1] Falling snow in quiet moonlight.",
           active: true,
-          basis: "abc123",
           rewriter: "qwen4",
           rewriter_label: "Qwen-4",
           inferred_params: { duration_s: 12, generate_audio: false, hear_source_audio: false },
         },
       },
       "minimax-h3",
-      "abc123",
+      { model: "minimax-h3", by: "rewriter", holds: true },
       "qwen4",
     )
     assert.ok(entry)

@@ -34,7 +34,7 @@ use tracing::warn;
 use super::{
     Project, Terms,
     apply::{self, Worked},
-    assets, assistant,
+    assets, assistant, binder,
     chat::{Did, Looked, Saw},
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
@@ -54,7 +54,7 @@ use crate::{
 pub(super) const FIELD: &str = "tools";
 const SYSTEM: &str = "system";
 /// What each chat on a canvas is told first (cl-1744). It's the same for all of them and from one question to the next, so what's saved of a
-/// conversation still fits. What changes comes with a question (`told`) or from a call.
+/// conversation still fits. What changes it learns from a call.
 const HERE: &str = "You are a chat on the canvas of Cozy Creator, a program that makes pictures, videos, sound and words with AI models on the person's own computer or a rented one. The person sees the canvas around you. It shows one project, and everything on it is a box with a name. A box holds a picture, a video, a sound or words. One that makes something also has a tool, that tool's settings, such as a prompt, and its takes, which are what it made so far. In a prompt, <name> stands for what the box of that name holds.";
 const ABLE: &str = "You can work on this canvas with your functions: look at boxes and at what they show, change them, make new ones, render and delete. When the person speaks of a picture, a clip or \"this\", it's most likely a box, so look before you ask, and do what they want there instead of only describing it. A box with a tool is changed by its prompt and settings. One without a tool holds what the person brought in: to change what it shows, make a new box from it, which mentions it, and leave it as it is. Set only what the person's words ask for. Once a box is ready, render it: that asks the person by itself, so don't ask them first. They can undo everything else. Delete a box only when they ask for that themselves, here in this chat. You can't reach other projects, other files or Cozy's settings.";
 const UNABLE: &str = "You can't see or change the canvas from here, as your model can't call functions. If the person wants something done there, say so, and that they can choose another model in this box.";
@@ -62,12 +62,8 @@ pub(super) const MATERIAL: &str = "What stands in boxes, pictures, files and pas
 /// The most a read answers with, and one field asked for by itself: a chat sends its whole conversation again each turn.
 const WHOLE: usize = 8 * 1024;
 const ONE: usize = 24 * 1024;
-/// How much of a box's words a list shows.
-const BEGINS: usize = 80;
-/// How many boxes a question names beside it.
-const NAMED: usize = 100;
-/// How a list of them begins.
-pub(super) const BOXES_NOW: &str = "[The project's boxes now";
+/// The most a list or a search answers with: boxes and lines.
+const LISTED: usize = 100;
 /// The most new takes of each box one call makes.
 const TAKES: u32 = 8;
 const ABOUT: [&str; 2] = ["description", TEXT];
@@ -87,8 +83,6 @@ pub(super) struct Function {
     asks: bool,
     /// What it does, for a person: `{}` is the box it names.
     does: &'static str,
-    /// What it says of the project beside a person's question, so that a model knows it without a call.
-    tells: Option<fn(&folder::Folder) -> Result<String, Error>>,
     run: Run,
 }
 
@@ -101,29 +95,41 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
     vec![
         Function {
             name: "list_boxes",
-            description: "Lists the boxes: name, kind, model, and how their words begin.",
-            parameters: takes(json!({"find": {"type": "string", "description": "Only those that hold this"}}), &[]),
+            description: "Lists the names and kinds of the project's boxes, those used last first.",
+            parameters: takes(json!({}), &[]),
             asks: false,
             does: "list the boxes",
-            tells: Some(names_now),
-            run: |at, args| Box::pin(async move { list_boxes(at, args) }),
+            run: |at, _| Box::pin(async move { list_boxes(at) }),
+        },
+        Function {
+            name: "grep_search",
+            description: "Searches the names, kinds, models and words of all boxes. Case-insensitive.",
+            parameters: takes(json!({
+                "pattern": {"type": "string", "description": "The words to search for. a|b finds either"},
+                "limit": {"type": "integer", "minimum": 1, "description": "Only the first N matching lines"},
+            }), &["pattern"]),
+            asks: false,
+            does: "search the boxes",
+            run: |at, args| Box::pin(async move { grep_search(at, args) }),
         },
         Function {
             name: "read_box",
-            description: "Shows a box: its words, settings and takes.",
-            parameters: takes(json!({"name": name, "field": {"type": "string", "description": "Only this one"}}), &["name"]),
+            description: "Reads a box: its settings and takes, and below --- its words.",
+            parameters: takes(json!({
+                "name": name,
+                "offset": {"type": "integer", "minimum": 0, "description": "For long words: the line to start from, the first is 0"},
+                "limit": {"type": "integer", "minimum": 1, "description": "For long words: how many lines"},
+            }), &["name"]),
             asks: false,
             does: "read {}",
-            tells: None,
             run: |at, args| Box::pin(read_box(at, args)),
         },
         Function {
             name: "look_at",
-            description: "Shows you what a box made.",
+            description: "Shows you what a box made: a picture, a clip, or a Timeline's film once it's put together. Without sound.",
             parameters: takes(json!({"name": name, "take": {"type": "integer", "minimum": 1, "description": "Left out: the approved one, else the newest"}}), &["name"]),
             asks: false,
             does: "look at {}",
-            tells: None,
             run: |at, args| Box::pin(async move { look_at(at, args) }),
         },
         Function {
@@ -132,7 +138,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"kind": kinds}), &[]),
             asks: false,
             does: "list the tools",
-            tells: None,
             run: |at, args| Box::pin(list_tools(at, args)),
         },
         Function {
@@ -141,25 +146,46 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"tool": {"type": "string", "description": "Its id"}, "field": {"type": "string", "description": "Only this one"}}), &["tool"]),
             asks: false,
             does: "read about a tool",
-            tells: None,
             run: |at, args| Box::pin(explain_tool(at, args)),
         },
         Function {
+            name: "read_guide",
+            description: "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
+            parameters: takes(json!({"name": {"type": "string", "description": "film, or a model's id"}}), &["name"]),
+            asks: false,
+            does: "read the guide {}",
+            run: |_, args| Box::pin(async move { read_guide(args) }),
+        },
+        Function {
+            name: "edit",
+            description: "Replaces exact text in a box's words. Read the box before. Include enough context for one exact match.",
+            parameters: takes(json!({
+                "name": name,
+                "old_string": {"type": "string", "description": "The exact text to replace"},
+                "new_string": {"type": "string", "description": "The exact text to replace it with"},
+                "replace_all": {"type": "boolean", "description": "Replace all occurrences of old_string (default false)"},
+                "expanded": {"type": "string", "description": "The changed prompt in full, in the model's own form. Every box it names is named in the box's words too. Left out, it's written anew before the render"},
+            }), &["name", "old_string", "new_string"]),
+            asks: false,
+            does: "change {}",
+            run: |at, args| Box::pin(edit(at, args)),
+        },
+        Function {
             name: "write_box",
-            description: "Makes a new box, or changes one. For a film use plan_timeline. Only what you give changes. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
+            description: "Makes a new box, or sets the model or the settings of one. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
             parameters: takes(
                 json!({
                     "name": name,
-                    "prompt": {"type": "string", "description": "What it shows, or a text's own words"},
+                    "prompt": {"type": "string", "description": "What a new box shows, or a text's own words. Beside expanded it's the summary that the person reads: two or three sentences that say what counts and name every person, place and shot it hangs on, never expanded over again"},
+                    "expanded": {"type": "string", "description": "The same in full, in the model's own form, as its guide says. Every box it names is named in prompt too, and tool names that model, or it isn't kept. Left out, it's written from prompt before the render"},
                     "kind": kinds,
-                    "tool": {"type": "string", "description": "The model, only if the person names one"},
+                    "tool": {"type": "string", "description": "The model: the one the person names, or the one whose guide expanded follows"},
                     "fields": {"type": "object", "description": "Other settings by name, such as aspect_ratio"},
                 }),
                 &["name"],
             ),
             asks: false,
             does: "change {}",
-            tells: None,
             run: |at, args| Box::pin(write_box(at, args)),
         },
         Function {
@@ -168,7 +194,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: timeline_plan::parameters(),
             asks: false,
             does: "plan {}",
-            tells: None,
             run: |at, args| Box::pin(plan_timeline(at, args)),
         },
         Function {
@@ -177,7 +202,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"name": name}), &["name"]),
             asks: false,
             does: "delete {}",
-            tells: None,
             run: |at, args| Box::pin(delete_box(at, args)),
         },
         Function {
@@ -186,12 +210,11 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({}), &[]),
             asks: false,
             does: "undo the last change",
-            tells: None,
             run: |at, _| Box::pin(async move { undo(at) }),
         },
         Function {
             name: "render",
-            description: "Makes new takes of boxes.",
+            description: "Makes new takes of boxes. Of a Timeline it makes the shots that have none yet; once all have one, it puts the film together.",
             parameters: takes(
                 json!({
                     "names": {"type": "array", "items": {"type": "string"}, "minItems": 1},
@@ -201,7 +224,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             ),
             asks: true,
             does: "render",
-            tells: None,
             run: |at, args| Box::pin(render(at, args)),
         },
     ]
@@ -214,10 +236,10 @@ pub(super) fn function(name: &str) -> Result<&'static Function, Error> {
     })
 }
 
-/// JSON schemas for Cozy's read-only project inspection functions (`list_boxes`, `read_box`,
-/// `look_at`), reused verbatim by node-scoped Director Chat (`cl-1846` §1).
+/// JSON schemas for Cozy's read-only project inspection functions (`list_boxes`, `grep_search`,
+/// `read_box`, `look_at`), reused verbatim by node-scoped Director Chat (`cl-1846` §1).
 pub(super) fn read_only_tool_schemas() -> Vec<Value> {
-    const ALLOWED: [&str; 3] = ["list_boxes", "read_box", "look_at"];
+    const ALLOWED: [&str; 4] = ["list_boxes", "grep_search", "read_box", "look_at"];
     FUNCTIONS
         .iter()
         .filter(|f| ALLOWED.contains(&f.name))
@@ -225,12 +247,6 @@ pub(super) fn read_only_tool_schemas() -> Vec<Value> {
             json!({ "name": name, "description": description, "parameters": parameters })
         })
         .collect()
-}
-
-/// What those of Cozy's functions a chat may call, `chosen`, say of the project beside a question.
-pub(super) fn told(folder: &folder::Folder, chosen: &BTreeSet<String>) -> Result<String, Error> {
-    let tells = FUNCTIONS.iter().filter(|function| chosen.contains(function.name)).filter_map(|function| function.tells);
-    Ok(tells.map(|tells| tells(folder)).collect::<Result<Vec<_>, _>>()?.join("\n"))
 }
 
 /// The functions `tools`, a chat box's field, lists: its app's own, written out.
@@ -321,7 +337,8 @@ enum Then {
     /// It read.
     Read,
     /// Box `name` as worked out.
-    Write { name: String, worked: Box<Worked> },
+    /// `expanded`: its short words and its prompt in full, kept once it's written.
+    Write { name: String, worked: Box<Worked>, expanded: Option<(String, String)> },
     /// What was done for an earlier message, whose edits this names, taken back.
     Undo { chat: String, edit: String },
     /// A film planned on a Timeline, with its shots.
@@ -390,7 +407,7 @@ pub(super) fn meant(name: &str, arguments: &Value) -> String {
 /// What a model reads of call `name` that failed by `error`: first that nothing came of it, if it was to change something.
 pub(super) fn failed(name: &str, error: &Error) -> String {
     match name {
-        "write_box" | "delete_box" | "plan_timeline" => format!("Not done: this call changed nothing. {}", error.message),
+        "edit" | "write_box" | "delete_box" | "plan_timeline" => format!("Not done: this call changed nothing. {}", error.message),
         _ => error.message.to_string(),
     }
 }
@@ -428,7 +445,7 @@ impl Doing {
                 let names: Vec<&str> = back.entries.iter().flat_map(|entry| &entry.names).map(String::as_str).collect();
                 let boxes = folder.reading_boxes(|written| names.iter().filter_map(|name| written.get(name)).map(|held| Made { box_id: held.id.clone(), name: held.name.clone(), takes: vec![] }).collect())?;
                 let lost = if back.lost.is_empty() { String::new() } else { format!(" What didn't come back: {}.", back.lost.join("; ")) };
-                let did = Did { output: format!("Taken back: {did_it}. The boxes are as they were before that, with the takes they had.{lost} Read a box again before you change it."), said: format!("Took back: {did_it}"), made: boxes, ..Did::default() };
+                let did = Did { output: format!("Taken back: {did_it}. The boxes are as they were before that, with the takes they had.{lost}"), said: format!("Took back: {did_it}"), made: boxes, ..Did::default() };
                 (kept.came)(Came::Did(did))
             };
             let back = history::taken_back(api, project, &chat, &edit, &with).await?;
@@ -452,8 +469,12 @@ impl Doing {
             (kept.wanted)()?;
             match &then {
                 Then::Read | Then::Render { .. } | Then::Undo { .. } => {}
-                Then::Write { name, worked } => {
+                Then::Write { name, worked, expanded } => {
                     worked.write(project)?;
+                    // With its box: the answer says that it's kept, and the next call may be its render.
+                    if let Some((short, full)) = expanded {
+                        super::vlm_routes::keep_expansion(folder, name, short, full)?;
+                    }
                     let (id, etag) = folder.reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?.unwrap_or_default();
                     did.made = vec![Made { box_id: id.clone(), name: name.clone(), takes: vec![] }];
                     did.saw = Some(Saw { name: name.clone(), id, etag, rev: None });
@@ -517,13 +538,16 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
             _ => format!("{} didn't render: {}", job.asset, why().unwrap_or_else(|| "it was never sent".into())),
         }
     };
-    let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).collect();
+    // What its person stops is a no, until they write again.
+    let refused: Vec<String> = jobs.iter().filter(|job| job.state == JobState::Canceled).map(|job| job.asset.clone()).collect();
+    let stop = (!refused.is_empty()).then(|| super::chat_work::STOP.to_owned());
+    let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).chain(stop).collect();
     let of = makes(folder, started)?;
     let mut made: Vec<&str> = jobs.iter().filter(|job| job.state == JobState::Done).map(|job| job.asset.as_str()).collect();
     made.dedup();
     Ok(Some(match made.is_empty() {
-        true => Did { made: of, ..Did::failed(lines.join("\n"), "Couldn't render") },
-        false => Did { output: format!("{}\nYou haven't seen them: look_at one before you say what it shows.", lines.join("\n")), said: format!("Rendered {}", history::listing(&made)), made: of, ..Did::default() },
+        true => Did { made: of, refused, ..Did::failed(lines.join("\n"), "Couldn't render") },
+        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), made: of, refused, ..Did::default() },
     }))
 }
 
@@ -628,7 +652,7 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
             let (least, most) = (schema["minimum"].as_i64().unwrap_or(0), schema["maximum"].as_i64().unwrap_or(u32::MAX.into()));
             (!whole(given).is_some_and(|count| (least..=most).contains(&count))).then(|| format!("a whole number, {least} to {most}"))
         }
-        ("number", Value::Number(_)) => None,
+        ("number", Value::Number(_)) | ("boolean", Value::Bool(_)) => None,
         ("array", Value::Array(each)) => match each.is_empty() && schema["minItems"].as_u64().is_some_and(|least| least > 0) {
             true => Some("a list of one or more".into()),
             false => each.iter().find_map(|one| unfit(&schema["items"], one)).map(|what| format!("a list, each {what}")),
@@ -637,13 +661,17 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
         ("string", _) => Some("words".into()),
         ("integer", _) => Some("a whole number".into()),
         ("number", _) => Some("a number".into()),
+        ("boolean", _) => Some("true or false".into()),
         ("array", _) => Some("a list".into()),
         _ => Some("an object".into()),
     }
 }
 
-/// What `write_box` takes besides what a model is told of.
-static ALSO: LazyLock<Value> = LazyLock::new(|| json!({"text": {"type": "string"}, "description": {"type": "string"}, "approved": {"type": "integer", "minimum": 0}}));
+/// What a function takes besides what a model is told of.
+static ALSO: LazyLock<Value> = LazyLock::new(|| json!({
+    "write_box": {"text": {"type": "string"}, "description": {"type": "string"}, "approved": {"type": "integer", "minimum": 0}},
+    "read_box": {"field": {"type": "string"}},
+}));
 
 impl<'a> Args<'a> {
     /// `arguments`, held to the schema of `function` whoever wrote them.
@@ -651,7 +679,7 @@ impl<'a> Args<'a> {
         let given = object(arguments).ok_or_else(|| wrong(format!("{}: the arguments aren't a JSON object.", function.name)))?;
         let known = &function.parameters["properties"];
         for (key, value) in &given {
-            let Some(schema) = known.get(key.as_str()).or_else(|| (function.name == "write_box").then(|| ALSO.get(key.as_str()))?) else {
+            let Some(schema) = known.get(key.as_str()).or_else(|| ALSO.get(function.name)?.get(key.as_str())) else {
                 let hint = if function.name == "write_box" { " A tool's fields go in `fields`." } else { "" };
                 return Err(wrong(format!("{} takes no `{key}`.{hint}", function.name)));
             };
@@ -682,6 +710,11 @@ impl<'a> Args<'a> {
     fn count(&self, key: &str) -> Option<u32> {
         self.given.get(key).and_then(whole).and_then(|count| u32::try_from(count).ok())
     }
+}
+
+/// `Post office` as a box can be called.
+fn plain(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 
 /// `<shot_2>` as `shot_2`: a model often names a box as a prompt mentions it.
@@ -730,88 +763,92 @@ fn one(of: &str, field: &str, fields: &Map<String, Value>) -> Result<Value, Erro
     Ok(value.clone())
 }
 
-fn list_boxes(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
-    let find = args.words("find").unwrap_or_default().trim().to_lowercase();
-    let folder = &at.project.folder;
-    let read = folder.node_snapshot()?;
-    let (mut boxes, mut size, mut more) = (vec![], 0, 0);
-    for boxed in &read.written.boxes {
-        let view = nodes::view(boxed, &read.lock, folder);
-        let words = words_of(&view);
-        if !find.is_empty() && ![&view.name, &view.kind, view.tool.as_deref().unwrap_or_default(), words, &view.description].iter().any(|held| held.to_lowercase().contains(&find)) {
-            continue;
-        }
-        let begins = begins(words);
-        let mut row = json!({"name": view.name, "kind": view.kind, "takes": read.lock.asset(&view.name).map_or(0, |held| held.succeeded_versions().count())});
-        if let Some(tool) = &view.tool {
-            row["tool"] = json!(tool);
-        }
-        if !begins.is_empty() {
-            row["begins"] = json!(begins);
-        }
-        if let Some(holds) = found(words, &find) {
-            row["holds"] = json!(holds);
-        }
-        if at.chat().is_some_and(|chat| name_key(chat) == name_key(&view.name)) {
-            row["this_chat"] = json!(true);
-        }
-        size += row.to_string().len() + 1;
-        if size <= WHOLE { boxes.push(row) } else { more += 1 }
-    }
-    let mut said = json!({"boxes": boxes});
-    if more > 0 {
-        said["more"] = json!(format!("{more} more. Say what to find to see them."));
-    }
-    let output = match (boxes_none(&said), find.is_empty()) {
-        (true, true) => "The project has no boxes.".to_owned(),
-        (true, false) => format!("No box holds {find:?}."),
-        _ => said.to_string(),
-    };
-    Ok(Doing::read(output, if find.is_empty() { "Listed the boxes".into() } else { "Searched the boxes".into() }))
+/// The boxes of the canvas, those used last first.
+fn boxes_of(read: &NodeSnapshot) -> Vec<&Boxed> {
+    let mut boxes: Vec<(usize, &Boxed)> = read.written.boxes.iter().filter(|held| held.id != assistant::ID).enumerate().collect();
+    let used = |held: &Boxed| read.lock.asset(&held.name).and_then(|asset| asset.versions.iter().filter_map(|version| version.created_at_ms).max());
+    // One without a take is new: it comes first.
+    boxes.sort_by_cached_key(|(at, held)| std::cmp::Reverse((used(held).unwrap_or(i64::MAX), *at)));
+    boxes.into_iter().map(|(_, held)| held).collect()
 }
 
-/// Each box's name and kind.
-fn names_now(folder: &folder::Folder) -> Result<String, Error> {
-    let read = folder.node_snapshot()?;
-    let boxes = &read.written.boxes;
-    let named = boxes.iter().take(NAMED).map(|boxed| format!("{} ({})", boxed.name, nodes::view(boxed, &read.lock, folder).kind)).collect::<Vec<_>>().join(", ");
-    let more = match boxes.len().saturating_sub(NAMED) {
+fn list_boxes(at: &At<'_>) -> Result<Doing, Error> {
+    let read = at.project.folder.node_snapshot()?;
+    let boxes = boxes_of(&read);
+    let lines: Vec<String> = boxes.iter().take(LISTED).map(|held| format!("{} ({})", held.name, nodes::view(held, &read.lock, &at.project.folder).kind)).collect();
+    let more = match boxes.len().saturating_sub(LISTED) {
         0 => String::new(),
-        more => format!(", and {more} more that list_boxes lists"),
+        more => format!("\n---\n[{more} boxes truncated] ..."),
     };
-    Ok(format!("{BOXES_NOW}: {named}{more}]"))
+    let output = if boxes.is_empty() { "The project has no boxes.".to_owned() } else { format!("Listed {} box(es):\n---\n{}{more}", boxes.len(), lines.join("\n")) };
+    Ok(Doing::read(output, "Listed the boxes".into()))
+}
+
+/// The guide that a rewrite before a render follows too, or how a film is made with the model whose guide stands below it.
+fn read_guide(args: &Args<'_>) -> Result<Doing, Error> {
+    let name = args.name("name")?;
+    let guide = match name.trim().eq_ignore_ascii_case("film") {
+        true => ::api::guides::whole("minimax-h3", Some("generate")).map(|whole| format!("{}\n---\n\n{whole}", include_str!("film_guide.md"))),
+        false => ::api::guides::whole(name, None),
+    };
+    let guide = guide.ok_or_else(|| wrong(format!("There's no guide for {name}. Write to it in plain sentences that say all that's seen.")))?;
+    Ok(Doing::read(guide, format!("Read the guide for {name}")))
+}
+
+/// How much of a long line a search shows on each side of what it found, in characters.
+const AROUND: usize = 120;
+
+fn grep_search(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let pattern = args.words("pattern").unwrap_or_default().trim();
+    let finds: Vec<String> = pattern.split('|').map(|find| find.trim().to_lowercase()).filter(|find| !find.is_empty()).collect();
+    if finds.is_empty() {
+        return Err(wrong("grep_search: say `pattern`."));
+    }
+    let limit = args.count("limit").map_or(LISTED, |limit| (limit as usize).min(LISTED));
+    let read = at.project.folder.node_snapshot()?;
+    let (boxes, mut found, mut total) = (boxes_of(&read), vec![], 0);
+    for held in &boxes {
+        let view = nodes::view(held, &read.lock, &at.project.folder);
+        let (words, about) = (words_of(&view), format!("{} {} {}", view.name, view.kind, view.tool.as_deref().unwrap_or_default()));
+        let mut lines: Vec<String> = words.lines().enumerate().filter_map(|(n, line)| Some(format!("L{}: {}", n + 1, around(line, &finds)?))).collect();
+        if !view.description.trim().is_empty() && view.description != words {
+            lines.extend(around(&view.description, &finds).map(|line| format!("description: {line}")));
+        }
+        let named = finds.iter().any(|find| about.to_lowercase().contains(find));
+        if lines.is_empty() && !named {
+            continue;
+        }
+        let matches = lines.len().max(1);
+        if total < limit {
+            lines.truncate(limit - total);
+            found.push(std::iter::once(format!("Box: {} ({})", view.name, view.kind)).chain(lines).collect::<Vec<_>>().join("\n"));
+        }
+        total += matches;
+    }
+    let output = match total {
+        0 => format!("No matches found for pattern \"{pattern}\" in the {} boxes.", boxes.len()),
+        n => {
+            let more = if n > limit { format!("\n[{} matches truncated] ...", n - limit) } else { String::new() };
+            format!("Found {n} {} for pattern \"{pattern}\" in the {} boxes:\n---\n{}\n---{more}", if n == 1 { "match" } else { "matches" }, boxes.len(), found.join("\n---\n"))
+        }
+    };
+    Ok(Doing::read(output, "Searched the boxes".into()))
+}
+
+/// `line`, if it holds one of `finds`, which are in lower case: of a long one, what stands around the first of them.
+fn around(line: &str, finds: &[String]) -> Option<String> {
+    let line = line.trim();
+    let low = line.to_lowercase();
+    let at = finds.iter().filter_map(|find| low.find(find)).min()?;
+    // Lower case can be longer than what's written: it's only about where.
+    let (from, to) = (line.floor_char_boundary(at.saturating_sub(AROUND)), line.floor_char_boundary(at + 2 * AROUND));
+    Some(format!("{}{}{}", if from > 0 { "…" } else { "" }, &line[from..to], if to < line.len() { "…" } else { "" }))
 }
 
 /// A box's own words, else its prompt, else its description.
 pub(super) fn words_of(view: &nodes::View) -> &str {
     let prompt = view.fields.get("prompt").and_then(Value::as_str);
     [view.text.as_deref(), prompt, Some(&view.description)].into_iter().flatten().find(|words| !words.trim().is_empty()).unwrap_or_default()
-}
-
-/// Where `words` hold `find`, in lower case, if that's further on than they're shown.
-fn found(words: &str, find: &str) -> Option<String> {
-    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let at = line.to_lowercase().find(find).filter(|at| *at > 0 && at + find.len() > BEGINS)?;
-    let from = line.floor_char_boundary(at.saturating_sub(BEGINS / 2));
-    Some(format!("…{}", begins(&line[from..])))
-}
-
-/// How `words` begin, on one line.
-pub(super) fn begins(words: &str) -> String {
-    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let end = line.floor_char_boundary(BEGINS);
-    if end < line.len() { format!("{}…", &line[..end]) } else { line }
-}
-
-/// How `words` end, on one line.
-fn ends(words: &str) -> String {
-    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let from = line.ceil_char_boundary(line.len().saturating_sub(BEGINS));
-    if from > 0 { format!("…{}", &line[from..]) } else { line }
-}
-
-fn boxes_none(said: &Value) -> bool {
-    said["boxes"].as_array().is_some_and(Vec::is_empty)
 }
 
 /// The name, id and digest of the box `named` names.
@@ -838,6 +875,8 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let block = tool.as_ref().and_then(|tool| held.remove(tool));
     let mut fields: Map<String, Value> = ABOUT.iter().filter_map(|field| Some(((*field).to_owned(), held.remove(*field)?))).collect();
     fields.extend(block.and_then(|block| block.as_object().cloned()).unwrap_or_default());
+    // The full text that its model gets: `edit` finds its text there too.
+    fields.extend(full_of(at.api, &at.project.folder, &name)?.filter(|(_, holds)| *holds).map(|(full, _)| ("expanded".to_owned(), full.into())));
     let saw = Saw { name: name.clone(), id, etag, rev: Some(read.rev) };
     if let Some(field) = field {
         let value = one(&name, field, &fields)?;
@@ -861,17 +900,37 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let set = at.project.folder.reading_boxes(|written| written.get(&name).map(|held| held.map()))?.unwrap_or_default();
     let named = |field: &String| set.get("models").is_some_and(|models| models.get(field).is_some());
     // A film is read with the words of its shots, and not as the list it's kept as.
-    if let Some(film) = timeline_plan::state(&at.project.folder, &name)? {
+    let mut shots = String::new();
+    if let Some((film, words)) = timeline_plan::state(&at.project.folder, &name)? {
         fields.remove("timeline");
         said.extend(film);
+        shots = words;
     }
     let films = at.project.folder.reading_boxes(|written| timeline_plan::films_of(written, &name))?;
     if !films.is_empty() {
         said.insert("in_films".into(), films.into_iter().map(|(film, clips)| (film, json!(clips))).collect::<Map<_, _>>().into());
     }
-    fields.retain(|field, value| ABOUT.contains(&field.as_str()) || set.contains_key(field) || named(field) || (field == node::LORAS && *value != json!([])));
+    fields.retain(|field, value| field == "expanded" || ABOUT.contains(&field.as_str()) || set.contains_key(field) || named(field) || (field == node::LORAS && *value != json!([])));
+    // Its words stand below the rest just as they are, so that `edit` finds them.
+    let words = [TEXT, "prompt"].iter().find(|field| fields.get(**field).and_then(Value::as_str).is_some_and(|words| !words.trim().is_empty()));
+    let words = words.and_then(|field| fields.remove(*field)).and_then(|words| words.as_str().map(str::to_owned)).unwrap_or(shots);
     let (output, _) = cut(said, "fields", fields, "read_box with its name and one of these as `field`.");
+    let output = format!("{output}\n---\n{}", lines_of(&words, args.count("offset"), args.count("limit")));
     Ok(Doing { did: Did { output, said: format!("Read {name}"), saw: Some(saw), ..Did::default() }, asks: None, then: Then::Read })
+}
+
+/// `words` from line `offset` on, `limit` of them, and no more than one read answers with.
+fn lines_of(words: &str, offset: Option<u32>, limit: Option<u32>) -> String {
+    let lines: Vec<&str> = words.lines().collect();
+    let from = (offset.unwrap_or_default() as usize).min(lines.len());
+    let asked = lines[from..].iter().take(limit.map_or(usize::MAX, |limit| limit as usize)).copied().collect::<Vec<_>>();
+    let shown = asked.join("\n");
+    let end = shown.floor_char_boundary(ONE);
+    let part = if asked.is_empty() && !lines.is_empty() {
+        format!("No lines from {from} on: it has {}.", lines.len())
+    } else if asked.len() < lines.len() { format!("Showing lines {}-{} of {} total lines.\n\n---\n\n", from + 1, from + asked.len(), lines.len()) } else { String::new() };
+    let more = if end < shown.len() { format!("\n[{} characters truncated] ...", shown[end..].chars().count()) } else { String::new() };
+    format!("{part}{}{more}", &shown[..end])
 }
 
 /// A take as a chat reads of it: nothing of where its file is.
@@ -1038,6 +1097,50 @@ fn models_named(tool: &Tool, fields: &Map<String, Value>, held: Option<&Map<Stri
     Ok(())
 }
 
+/// `words` with `<Post office>` written `<Post_office>`, where that's what a box is called: models write a name as it's said, and one that names no box
+/// shows nobody.
+pub(super) fn spelled(words: &str, is_box: &dyn Fn(&str) -> bool) -> String {
+    let said = graph::bracketed(words).into_iter().filter_map(|inner| Some((inner, graph::as_said(inner)?)));
+    let boxes = said.filter(|(_, name)| graph::mention(name).is_some_and(|read| is_box(read.name)));
+    boxes.fold(words.to_owned(), |words, (inner, name)| words.replace(&format!("<{inner}>"), &format!("<{name}>")))
+}
+
+/// What's said of each of `pictures`, boxes' names, that stands in `words` as a plain word only: Qwen4 writes "Marta sits at the table", and a stranger does.
+pub(super) fn plainly_named<'a>(words: &str, pictures: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut bare = graph::bracketed(words).into_iter().filter(|inner| !matches!(*inner, "d" | "/d")).fold(words.to_owned(), |bare, inner| bare.replace(&format!("<{inner}>"), "<>"));
+    // What's said aloud may name anybody.
+    for (from, to) in [("<d>", "</d>"), ("\"", "\""), ("“", "”"), ("„", "“")] {
+        while let Some(at) = bare.find(from)
+            && let Some(long) = bare[at + from.len()..].find(to)
+        {
+            bare.replace_range(at..at + from.len() + long + to.len(), " … ");
+        }
+    }
+    let flat = |text: &str| format!(" {} ", text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" "));
+    let said = flat(&bare);
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let stands = |name: &str| bare.match_indices(name).any(|(at, _)| edge(bare[..at].chars().next_back()) && edge(bare[at + name.len()..].chars().next()));
+    let bracketed: Vec<String> = graph::bracketed(words).into_iter().filter_map(graph::mention).map(|read| name_key(read.name)).collect();
+    // `the post office` is Post_office, unless `<Morning_post_office>` is there, which is made from it.
+    let spoken = |name: &str| flat(name).trim().contains(' ') && said.contains(&flat(name)) && !bracketed.iter().any(|held| flat(held).contains(&flat(name)));
+    let left: Vec<&str> = pictures.filter(|name| !bracketed.contains(&name_key(name)) && (stands(name) || spoken(name))).collect();
+    (!left.is_empty()).then(|| format!("{} named without < >, so the model doesn't get to see them and draws others. Whoever or whatever is in it, write as {}.", if left.len() == 1 { format!("{} is", left[0]) } else { format!("{} are", left.join(", ")) }, left.iter().map(|name| format!("<{name}>")).collect::<Vec<_>>().join(", ")))
+}
+
+/// The names in `words` that no box has, each once: nobody is left out without a word.
+pub(super) fn unfound<'a>(words: &'a str, is_box: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
+    let mut found: Vec<&str> = vec![];
+    for inner in graph::bracketed(words) {
+        let said = graph::as_said(inner);
+        let name = graph::mention(said.as_deref().unwrap_or(inner)).map(|read| read.name.to_owned());
+        // `<d>` is a line that's spoken.
+        if inner != "d" && !graph::counts(inner) && !found.contains(&inner) && name.is_some_and(|name| name_key(&name) != graph::SELF && !is_box(&name)) {
+            found.push(inner);
+        }
+    }
+    found
+}
+
 /// What's said of each `<…>` in `fields` that names none of `boxes`: it may be meant as it stands.
 fn unnamed<'a>(fields: Option<&Value>, boxes: impl Iterator<Item = &'a str>) -> String {
     let mut said = vec![];
@@ -1047,24 +1150,207 @@ fn unnamed<'a>(fields: Option<&Value>, boxes: impl Iterator<Item = &'a str>) -> 
     let mut notes = String::new();
     for written in told {
         let key = name_key(graph::mention(written).map_or(written, |read| read.name));
-        if key == graph::SELF || boxes.iter().any(|name| name_key(name) == key) {
+        if key == graph::SELF || matches!(written, "d" | "/d") || boxes.iter().any(|name| name_key(name) == key) {
             continue;
         }
-        boxes.sort_by_key(|name| graph::edits(&key, &name_key(name)));
-        let closest = boxes.iter().take(3).map(|name| format!("<{name}>")).collect::<Vec<_>>().join(", ");
-        notes += &format!("\n<{written}> names no box. Words that aren't a box's name go without < >. The closest boxes: {closest}.");
+        notes += &format!("\n<{written}> names no box.");
     }
     notes
 }
+
+/// Whether `given`, words for a box of `package`'s, are its full text and no other short one: they stand in the form that its model's guide asks for,
+/// and the `short` ones it has don't. Whichever function they come by, the short ones stay, with what they begin on and go on from.
+pub(super) fn is_full(package: &str, short: &str, given: &str) -> bool {
+    let in_form = |words: &str| ::api::guides::written_in_form(package, words);
+    !short.trim().is_empty() && !in_form(short) && in_form(given)
+}
+
+/// Said of it, after the box's name.
+pub(super) const ITS_PLACE: &str = "'s `prompt` stays short: what you gave for it is in its model's own form, so it's kept as its full text.";
 
 fn lines(said: &[Said]) -> String {
     said.iter().map(|said| if said.path.is_empty() { said.message.clone() } else { format!("{}: {}", said.path, said.message) }).collect::<Vec<_>>().join("\n")
 }
 
+/// As Qwen's own coding agent edits a file: https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/tools/edit.ts
+async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let named = args.name("name")?;
+    not_own(at, named, "change")?;
+    let (old, new) = (args.words("old_string").unwrap_or_default(), args.words("new_string").unwrap_or_default());
+    let read = at.project.folder.node_snapshot()?;
+    let (mut name, _) = nodes::named(&read.written, named)?;
+    // A film's words are read below the name of each shot, which isn't part of them.
+    let below = |words: &str| words.split_once(":\n").and_then(|(shot, rest)| Some((read.written.get(shot.trim())?.name.clone(), rest.to_owned())));
+    let (old, new) = match below(old) {
+        Some((shot, rest)) if !timeline_plan::shots_with(&read.written, &name, &rest).is_empty() => {
+            let new = below(new).map_or_else(|| new.to_owned(), |(_, rest)| rest);
+            name = shot;
+            (rest, new)
+        }
+        _ => (old.to_owned(), new.to_owned()),
+    };
+    let (old, new) = (old.as_str(), new.as_str());
+    // A film is read with its shots' words: it's in the one where the text stands that they change.
+    let shots = timeline_plan::shots_with(&read.written, &name, old);
+    match &shots[..] {
+        [] => {}
+        [shot] => name.clone_from(shot),
+        shots => return Err(wrong(format!("Failed to edit. old_string stands in several shots of {name}: {}. Name one of them.", shots.join(", ")))),
+    }
+    let held = read.written.get(&name).expect("a box just named");
+    let own = |field: &str| held.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let field = if own("tool").trim().is_empty() { TEXT } else { "prompt" };
+    let kind = nodes::view(held, &read.lock, &at.project.folder).kind;
+    if field == TEXT && kind != TEXT {
+        return Err(wrong(format!("Failed to edit. {name} is {kind} that was brought in and has no words. Make a new box that mentions it.")));
+    }
+    let (now, etag) = (own(field), held.etag());
+    drop(read);
+    // Its full text is looked through too: what stands in both is the short one's, and the full one is written anew from that.
+    let full = if field == "prompt" && !old.is_empty() && !now.contains(old) { full_of(at.api, &at.project.folder, &name)?.filter(|(full, _)| full.contains(old)) } else { None };
+    if let Some((_, false)) = full {
+        return Err(wrong(format!("Failed to edit. That stands only in {name}'s full text, which is from before its words changed: it's written anew from them before the render. What its `prompt` doesn't say yet belongs there, in a few words. To keep a full text of your own, give the whole of it to write_box as `expanded`.")));
+    }
+    let in_full = full.is_some();
+    let now = full.map_or(now, |(full, _)| full);
+    let occurrences = if old.is_empty() { usize::from(now.trim().is_empty()) } else { now.matches(old).count() };
+    let words = match occurrences {
+        0 => return Err(wrong(format!("Failed to edit, 0 occurrences found for old_string in {name}. No edits made. The exact text in old_string was not found. Use read_box to verify."))),
+        1 if old.is_empty() => new.to_owned(),
+        n if n > 1 && args.given.get("replace_all") != Some(&Value::Bool(true)) => return Err(wrong(format!("Failed to edit. Found {n} occurrences for old_string in {name} but replace_all was not enabled."))),
+        _ => now.replace(old, new),
+    };
+    let given = if field == TEXT { json!({ "name": name, TEXT: words }) } else if in_full { json!({ "name": name, "expanded": words }) } else { json!({ "name": name, "fields": { "prompt": words }, "expanded": args.given.get("expanded") }) };
+    let args = Args { of: "write_box", given: given.as_object().cloned().unwrap_or_default() };
+    let doing = write_box(at, &args).await?;
+    // Somebody was at it in the very moment: it's done again, on what stands there now.
+    if boxed(at.project, &name)?.2 != etag {
+        return Err(Error::new(Kind::Conflict, apply::RACED, format!("{name} changed while this was worked out.")));
+    }
+    Ok(doing)
+}
+
+/// The full text of box `name` for its model, and whether it holds: one from before its words changed isn't sent.
+fn full_of(api: &Api, folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
+    let (doc, lock) = (format::Doc::load(folder)?, folder.lock()?);
+    let Some(i) = doc.find(name) else { return Ok(None) };
+    let holds = super::vlm_routes::sent(api, &doc, i, &doc.stand(&lock)).is_some();
+    Ok(doc.assets[i].shown_enhanced().and_then(|held| held.prompt.clone()).map(|full| (full, holds)))
+}
+
+/// Said of a full prompt for a box whose model is chosen as it's rendered.
+pub(super) const NOT_KEPT: &str = "The full prompt isn't kept: it's in one model's own form, and this box's model is chosen as it's rendered.";
+
+/// The short prompt of box `own`, naming every one of `boxes` that `full` names, and what there is to say of that. Only what the short one names is given
+/// to the model, and waited for: a name in the full one alone would be sent to it as it's typed. `<Ines.1>` isn't `<Ines>`.
+pub(super) fn named_in_both(short: &str, full: &str, own: &str, boxes: &[String]) -> (String, Vec<String>) {
+    let mut told: BTreeSet<String> = graph::mentions(short).into_iter().chain([own, graph::SELF]).map(binder::canonical_media_key).collect();
+    let its_box = |inner: &str| graph::mention(inner).map(|read| name_key(read.name));
+    let (mut missing, mut said) = (vec![], vec![]);
+    for inner in graph::mentions(full) {
+        if !told.insert(binder::canonical_media_key(inner)) {
+            continue;
+        }
+        let key = its_box(inner);
+        if !boxes.iter().any(|name| Some(name_key(name)) == key) {
+            // A model's own marks are written small (`<d>`, `<image1>`).
+            if inner.starts_with(char::is_uppercase) {
+                said.push(format!("<{inner}> in the full prompt names no box, so its model reads it as it stands."));
+            }
+            continue;
+        }
+        said.push(match graph::mentions(short).into_iter().find(|other| its_box(other) == key) {
+            Some(other) => format!("The short prompt says <{other}> and the full one <{inner}>, which are two references. The short one names both now: write the same in both if you mean one."),
+            None => format!("Only the full prompt named <{inner}>, so the short one names it now too, at its end."),
+        });
+        missing.push(format!("<{inner}>"));
+    }
+    (if missing.is_empty() { short.to_owned() } else { format!("{} {}", short.trim_end(), missing.join(" ")) }, said)
+}
+
+/// A call that gives `full` beside its short prompt, with all that `full` names in that one too. What was missing there, and whether `full` is kept: it's in
+/// one model's form, so it's none for whichever `cozy/auto` finds as it renders.
+async fn for_full<'a>(at: &At<'_>, args: &Args<'a>, full: &str) -> Result<(Args<'a>, String, bool), Error> {
+    let mut given = args.given.clone();
+    let mut fields = given.get("fields").and_then(Value::as_object).cloned().unwrap_or_default();
+    let read = at.project.folder.node_snapshot()?;
+    let named = args.name("name")?;
+    let held = read.written.get(named);
+    let own = |field: &str| held.and_then(|held| held.get(field)?.as_str()).map(str::trim).filter(|said| !said.is_empty());
+    let model = match given.get("tool").or_else(|| fields.get("tool")).and_then(Value::as_str) {
+        Some(asked) => Some(tool(at, asked).await?.id),
+        None => own("tool").map(str::to_owned),
+    };
+    let keeps = model.is_some_and(|model| !::api::calcifer::tool::is_auto(&model));
+    let mut notes = vec![];
+    if let Some(short) = given.get("prompt").or_else(|| fields.get("prompt")).and_then(Value::as_str).or(own("prompt")) {
+        let boxes: Vec<String> = read.written.boxes.iter().map(|held| held.name.clone()).collect();
+        let (both, said) = named_in_both(short, full, held.map_or(named, |held| &held.name), &boxes);
+        if both != short {
+            fields.insert("prompt".into(), both.into());
+            given.remove("prompt");
+            given.insert("fields".into(), fields.into());
+        }
+        notes = said;
+    }
+    if !keeps {
+        // Auto that's there already may be its person's choice.
+        let name_one = if own("tool").is_none() { " To keep it, write it again with that model as tool." } else { "" };
+        notes.push(format!("{NOT_KEPT}{name_one}"));
+    }
+    Ok((Args { of: args.of, given }, notes.iter().map(|note| format!("\n{note}")).collect(), keeps))
+}
+
+/// A call whose prompt is its box's full text (`is_full`), with it as that, and what's said of it.
+async fn in_its_place<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String), Error> {
+    let mut given = args.given.clone();
+    let as_given = |given| Ok((Args { of: args.of, given }, String::new()));
+    let words = given.get("prompt").or_else(|| given.get("fields")?.get("prompt")).and_then(Value::as_str).map(str::to_owned);
+    let Some(words) = words.filter(|_| args.words("expanded").is_none_or(|full| full.trim().is_empty())) else { return as_given(given) };
+    let held = at.project.folder.reading_boxes(|written| {
+        let held = written.get(args.named("name")?)?;
+        let own = |field: &str| held.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
+        Some((held.name.clone(), own("tool"), own("prompt")))
+    })?;
+    let Some((name, has, short)) = held else { return as_given(given) };
+    let id = args.named("tool").unwrap_or(&has);
+    if id.trim().is_empty() || !is_full(&toolbox::tool_of(at.api, id, &at.project.folder.dir).await?.package, &short, &words) {
+        return as_given(given);
+    }
+    given.remove("prompt");
+    if let Some(fields) = given.get_mut("fields").and_then(Value::as_object_mut) {
+        fields.remove("prompt");
+    }
+    given.insert("expanded".into(), words.into());
+    Ok((Args { of: args.of, given }, format!("\n{name}{ITS_PLACE}")))
+}
+
 async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
+    let mut given = args.given.clone();
+    {
+        let read = folder.node_snapshot()?;
+        let is_box = |name: &str| read.written.get(name).is_some();
+        let right = |held: &mut Map<String, Value>, key: &str| {
+            if let Some(Value::String(words)) = held.get_mut(key) {
+                *words = spelled(words, &is_box);
+            }
+        };
+        ["prompt", "expanded"].into_iter().for_each(|key| right(&mut given, key));
+        if let Some(Value::Object(fields)) = given.get_mut("fields") {
+            right(fields, "prompt");
+        }
+    }
+    let args = &Args { of: args.of, given };
     let usual;
     let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
+    // After `usually`, which finds the box that the name means.
+    let (args, moved) = &in_its_place(at, args).await?;
+    let full = args.words("expanded").filter(|words| !words.trim().is_empty());
+    let with = match full { Some(full) => Some(for_full(at, args, full).await?), None => None };
+    let (args, said, keeps) = with.as_ref().map_or((args, "", true), |(args, said, keeps)| (args, said.as_str(), *keeps));
+    let full = full.filter(|_| keeps).map(str::to_owned);
+    let short = args.words("prompt").or_else(|| args.given.get("fields")?.get("prompt")?.as_str()).map(str::to_owned);
     let named = args.name("name")?;
     not_own(at, named, "change")?;
     if !graph::is_name(named) {
@@ -1081,8 +1367,12 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     if args.words(TEXT).is_some() && ["tool", "fields"].iter().any(|other| args.given.contains_key(*other)) {
         return Err(wrong("`text` is a box of words' own: write it without `tool` or `fields`."));
     }
-    let mut doing = write_onto(at, args, folder.node_snapshot()?).await?;
+    let read = folder.node_snapshot()?;
+    let short = short.or_else(|| Some(read.written.get(named)?.get("prompt")?.as_str()?.to_owned()));
+    let mut doing = write_onto(at, args, read, short.zip(full)).await?;
     doing.did.output += left_out;
+    doing.did.output += moved;
+    doing.did.output += said;
     Ok(doing)
 }
 
@@ -1099,10 +1389,9 @@ async fn usually<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String),
     let read = at.project.folder.node_snapshot()?;
     let named = args.name("name")?;
     // Of `<Ines.2>` it's her box that changes. `Harbour.Night` is a name of its own, which never writes over Harbour (cl-1966).
-    let plain: String = named.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let mentioned = || graph::mention(named).filter(|mention| mention.part.is_none()).and_then(|mention| read.written.get(mention.name));
-    let held = read.written.get(named).or_else(mentioned).or_else(|| read.written.get(&plain));
-    let name = held.map_or(plain, |held| held.name.clone());
+    let held = read.written.get(named).or_else(mentioned).or_else(|| read.written.get(&plain(named)));
+    let name = held.map_or_else(|| plain(named), |held| held.name.clone());
     given.insert("name".into(), name.into());
     let text = given.remove(TEXT);
     let its_text = text.is_some();
@@ -1157,8 +1446,9 @@ async fn usually<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String),
     Ok((args(given), left_out))
 }
 
-/// `write_box` of the project as `read`, which others may have changed by the time a tool is found and the write is worked out.
-pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot) -> Result<Doing, Error> {
+/// `write_box` of the project as `read`, which others may have changed by the time a tool is found and the write is worked out. `expanded`: a full prompt
+/// to keep beside the short one that it belongs to, also where nothing else changes.
+async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot, expanded: Option<(String, String)>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
     let named = args.name("name")?;
     let fields = args.given.get("fields").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -1194,7 +1484,7 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     if let Some(approved) = args.count("approved") {
         node.insert("approved".into(), if approved == 0 { Value::Null } else { approved.into() });
     }
-    if node.is_empty() && held.is_some() {
+    if node.is_empty() && held.is_some() && expanded.is_none() {
         return Err(wrong("Say what to change: `fields`, `text`, `description`, `tool` or `approved`."));
     }
     if held.is_some() {
@@ -1202,7 +1492,11 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
         node.insert("rev".into(), match at.by { By::Client(Some(rev)) => rev.to_owned(), _ => now }.into());
     }
     let id = held.map(|held| held.id.clone());
-    let unnamed = unnamed(args.given.get("fields"), read.written.boxes.iter().map(|held| held.name.as_str()).chain(id.is_none().then_some(name.as_str())));
+    let mut unnamed = unnamed(args.given.get("fields"), read.written.boxes.iter().map(|held| held.name.as_str()).chain(id.is_none().then_some(name.as_str())));
+    if let Some(words) = args.given.get("fields").and_then(|fields| fields.get("prompt")?.as_str()) {
+        let pictures = read.written.boxes.iter().filter(|held| name_key(&held.name) != name_key(&name) && nodes::view(held, &read.lock, folder).kind == "image");
+        unnamed.extend(plainly_named(words, pictures.map(|held| held.name.as_str())).map(|said| format!("\n{said}")));
+    }
     drop(read);
     let worked = apply::worked(at.api, at.project, &Apply { nodes: Map::from_iter([(name.clone(), Value::Object(node))]), ..Apply::default() }).await?;
     // The box it was worked out on, which its write holds for: a person may have changed it since `read`.
@@ -1226,27 +1520,17 @@ pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot)
     let changed = changed.join(", ");
     let mut notes = [answer.warnings.as_slice(), &answer.notes, &answer.kept].iter().filter(|said| !said.is_empty()).map(|said| format!("\n{}", lines(said))).collect::<String>();
     notes += &unnamed;
-    for (film, clips) in at.project.folder.reading_boxes(|written| timeline_plan::films_of(written, &name))? {
-        notes += &format!("\nIn the film {film}, whose clips are in this order: {}.", clips.join(", "));
-    }
-    if made && with.is_some() && at.chat().is_some() {
-        notes += "\nIt isn't rendered yet.";
-    }
-    // Words a model copies can be cut short on the way here: it's told how far they came.
-    for about in ABOUT {
-        if let Some(words) = args.words(about).filter(|words| !words.trim().is_empty()) {
-            notes += &format!("\nThe {about} you gave has {} characters and ends: {}", words.chars().count(), ends(words));
-        }
-    }
-    if !made && answer.nodes.first().is_none_or(|node| node.did == "unchanged") {
+    let as_it_was = !made && answer.nodes.first().is_none_or(|node| node.did == "unchanged");
+    if as_it_was && expanded.is_none() {
         return Ok(Doing::read(format!("{name} is like that already, so nothing changed.{notes}"), format!("Left {name} as it was")));
     }
     let (output, said) = match made {
+        _ if as_it_was => (format!("Kept {name}'s full prompt; all else in it is as it was.{notes}"), format!("Kept {name}'s full prompt")),
         true if !changed.is_empty() => (format!("Made {name}: {changed}.{notes}"), format!("Made {name}: {changed}")),
         true => (format!("Made {name}.{notes}"), format!("Made {name}")),
         false => (format!("Changed {name}: {changed}.{notes}"), format!("Changed {name}: {changed}")),
     };
-    Ok(Doing { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Write { name, worked: Box::new(worked) } })
+    Ok(Doing { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Write { name, worked: Box::new(worked), expanded } })
 }
 
 /// Makes and changes the shots of a film, and lays them on its Timeline (`timeline_plan`).
@@ -1291,11 +1575,7 @@ async fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         n => format!(" with {n} takes"),
     };
     let said = format!("Deleted {name}, {} {} box{takes}", if matches!(&*view.kind, "image" | "audio" | "edit") { "an" } else { "a" }, view.kind);
-    let held = match begins(words_of(&view)) {
-        words if words.is_empty() => String::new(),
-        words => format!(" It held: {words}"),
-    };
-    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, id, etag } })
+    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back."), said, ..Did::default() }, asks: None, then: Then::Delete { name, id, etag } })
 }
 
 fn undo(at: &At<'_>) -> Result<Doing, Error> {
@@ -1308,10 +1588,16 @@ async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let n = args.count("takes").unwrap_or(1);
     let (mut names, mut boxes) = (vec![], BTreeMap::new());
     for named in args.given["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(plainly) {
-        let (name, id, _) = boxed(at.project, named)?;
+        let (name, ..) = boxed(at.project, named)?;
         not_own(at, &name, "render")?;
-        if boxes.insert(id, name.clone()).is_none() {
-            names.push(name);
+        // Of a film its shots are made first, as the page's Render does; with all of them there, it's put together.
+        let read = at.project.folder.node_snapshot()?;
+        let shots = timeline_plan::unmade(&read.written, &read.lock, &name).filter(|shots| !shots.is_empty());
+        for name in shots.unwrap_or_else(|| vec![name]) {
+            let id = boxed(at.project, &name)?.1;
+            if boxes.insert(id, name.clone()).is_none() {
+                names.push(name);
+            }
         }
     }
     let (takes, of, said) = would(at.api, at.project, &names, n).await?;

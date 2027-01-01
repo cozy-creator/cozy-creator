@@ -1142,6 +1142,8 @@ impl Planning<'_> {
             .iter()
             .filter(|field| field.ty == FieldType::Slot)
             .map(|field| ToolSlot { field: field.field.clone(), accept: field.accept.clone(), multiple: field.multiple })
+            // `<pickup:Quay>`: the box it goes on from (`Doc::picks_up`).
+            .chain(tool.pickup.iter().map(|_| ToolSlot { field: "pickup".into(), accept: Some("video".into()), multiple: false }))
             .collect();
         let words = tool.workflows.iter().chain(api::workflow::finishing()).filter(|_| tool.function.is_empty());
         self.keywords = words.map(|flow| flow.workflow.keyword.clone()).collect();
@@ -1362,7 +1364,7 @@ impl Planning<'_> {
                 }
                 _ => {}
             }
-            if graph::mention(raw).is_some() {
+            if raw != "d" && graph::mention(raw).is_some() {
                 self.mention(path, raw, tags, prompt);
             }
         }

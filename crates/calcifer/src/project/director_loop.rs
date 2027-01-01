@@ -900,6 +900,7 @@ pub(super) fn loop_tool_schemas() -> Vec<Value> {
 pub(super) fn loop_function_names() -> BTreeSet<String> {
     [
         "list_boxes",
+        "grep_search",
         "read_box",
         "look_at",
         timeline_edit::TOOL_NAME,
@@ -3324,7 +3325,7 @@ async fn run_approved_loop(
             }
 
             let did: Did = match call.name.as_str() {
-                "list_boxes" | "read_box" | "look_at" => {
+                "list_boxes" | "grep_search" | "read_box" | "look_at" => {
                     let _access = vault::admit_root(&project.root).await?;
                     project.require_view()?;
                     director_chat::execute_read_only_tool(&api, &project, &call.name, &call.arguments)

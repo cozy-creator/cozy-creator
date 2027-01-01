@@ -1231,6 +1231,23 @@ impl<'g> Ops<'g> {
         )
     }
 
+    /// Attention in which each query head may also look at nothing: `sinks` `[heads]` are learned scores that take their part of the
+    /// weights and bring no value (MAGI-2).
+    ///
+    /// A sink becomes 128 empty keys in front, each with an equal share of it. One would do by the formula, but the kernels in 8 bits
+    /// round the weights of 128 keys together, and a strong sink would take the precision from its neighbours.
+    pub fn attention_with_sinks(&self, q: Value<'g>, (k, v): (Value<'g>, Value<'g>), sinks: Value<'g>, p: &Attn<'g>) -> AuthorResult<Value<'g>> {
+        const PLACES: usize = 128;
+        let rows = self.net.desc(k)?.shape.get(1).copied().unwrap_or(0);
+        let share = -(PLACES as f32).ln();
+        let each = self.add(sinks, self.clamp(sinks, share, share)?)?;
+        let each = self.cast_if_needed(self.reshape(each, &[1, p.heads, 1, 1])?, DType::F32)?;
+        let bias = self.pad(self.expand(each, &[1, p.heads, 1, PLACES])?, &[(0, 0), (0, 0), (0, 0), (0, rows)])?;
+        let empty = [(0, 0), (PLACES, 0), (0, 0), (0, 0)];
+        let kv = (self.pad(k, &empty)?, self.pad(v, &empty)?);
+        self.attention(q, &[kv], &Attn { bias: Some(Bias::Key(bias)), ..*p })
+    }
+
     /// Scaled dot-product attention over live `(q, k_live, v_live)` optionally prepended with a
     /// cached `(k_prefix, v_prefix)` pair from [`crate::author::KvCache`] (`cr-577`).
     ///
@@ -2569,5 +2586,54 @@ mod tests {
             })
             .collect();
         assert_eq!(cast_targets, vec![DType::F32, DType::Bf16, DType::Fp16, DType::Bf16]);
+    }
+
+    #[test]
+    fn attention_with_sinks_in_8_bits_gets_the_kernel_that_takes_them() {
+        use crate::exec::kernels::{ExecTarget, select_kernels_for_graph};
+        let half = |heads: usize| TensorDesc::contiguous(vec![1, 1000, heads, 128], DType::Bf16);
+        let inputs = [("q", half(8)), ("k", half(2)), ("v", half(2)), ("sinks", TensorDesc::contiguous(vec![8], DType::F32))];
+        let graph = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| {
+            ops.attention_with_sinks(x[0], (x[1], x[2]), x[3], &Attn { approx: Approx::Int8Dense, ..Attn::new(8, 2, 128) })
+        })
+        .unwrap();
+        let chosen = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
+        assert!(chosen.iter().any(|k| k.kernel_id == "cuda_backend::int8_attention_key_bias"), "{chosen:?}");
+    }
+
+    /// Against the formula as MAGI-2's own code has it: the softmax's result, times the part of the weights that the sink leaves.
+    #[test]
+    fn a_sink_takes_its_part_of_the_weights_and_brings_nothing() {
+        use crate::exec::kernels::ExecTarget;
+        use crate::exec::planner::compile_plan_ladder;
+        use crate::exec::{LiveExecBackend, execute_plan};
+        const ROWS: usize = 5;
+        const DIM: usize = 4;
+        let sinks = [0.3_f32, 2.5];
+        let desc = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
+        let inputs = [("q", desc(&[1, ROWS, 2, DIM])), ("k", desc(&[1, ROWS, 1, DIM])), ("v", desc(&[1, ROWS, 1, DIM])), ("sinks", desc(&[2]))];
+        let graph = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| ops.attention_with_sinks(x[0], (x[1], x[2]), x[3], &Attn::new(2, 1, DIM))).unwrap();
+        let some = |n: usize, step: usize| -> Vec<f32> { (0..n).map(|i| ((i * step + 3) % 17) as f32 / 8.0 - 1.0).collect() };
+        let (q, k, v) = (some(ROWS * 2 * DIM, 5), some(ROWS * DIM, 7), some(ROWS * DIM, 11));
+
+        let budget = crate::exec::expert_slots::tests::budget();
+        let plan = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap().primary().unwrap().clone();
+        let bytes = |x: &[f32]| -> Vec<u8> { x.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let feed = graph.inputs.iter().copied().zip([bytes(&q), bytes(&k), bytes(&v), bytes(&sinks)]).collect();
+        let out = execute_plan(&graph, &plan, &mut LiveExecBackend::new(crate::Engine::cpu(crate::SmArch::Sm120)), &feed).unwrap();
+        let out: Vec<f32> = out.outputs[&graph.outputs[0]].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+
+        for row in 0..ROWS {
+            for head in 0..2 {
+                let q = &q[(row * 2 + head) * DIM..][..DIM];
+                let weights: Vec<f32> = k.chunks_exact(DIM).map(|k| (q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / (DIM as f32).sqrt()).exp()).collect();
+                let all = weights.iter().sum::<f32>() + sinks[head].exp();
+                for d in 0..DIM {
+                    let want = weights.iter().zip(v.chunks_exact(DIM)).map(|(w, v)| w * v[d]).sum::<f32>() / all;
+                    let got = out[(row * 2 + head) * DIM + d];
+                    assert!((got - want).abs() < 1e-4, "row {row}, head {head}: {got} for {want}");
+                }
+            }
+        }
     }
 }

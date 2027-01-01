@@ -1205,7 +1205,7 @@ pub fn prepare_generate_request(
             MediaSource::from_opt_staged("pickup.take.latents", p.take.latents.as_ref()),
             p.out_frame,
             carry,
-            true,
+            p.take.own,
         )?;
         pickup_frames = Some(pickup_sample_frames(input.duration_s, asked.carry_frames));
         (pickup, continuation) = (Some(asked), carried);
@@ -1241,7 +1241,7 @@ pub fn prepare_generate_request(
                 pickup.carry_frames, input.duration_s
             ));
         }
-        if !pickup.joined {
+        if !pickup.joined && pickup.take_video.is_none() {
             req.warnings.push("the take came without its video, so this is the new part alone".into());
         }
     }
