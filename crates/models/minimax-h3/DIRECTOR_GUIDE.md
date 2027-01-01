@@ -83,7 +83,7 @@ The common case is 1 `Shot` to 1 full-length `Clip` on `track: "V1"`. For **Razo
 
 ### 3.5 Edit Source vs. Loose Ref2VA `<Video>` & Reference Limits
 
-Use time-aligned `edit_sources[]` + `shot.edit_source_id` + `shot.edit_mode` (`vfx_edit`, `character_swap`, `head_swap`, `motion_transfer`, `previs` for a rough 3D clip, `style_transfer`) ONLY for video editing that keeps step with source footage (`5.0 <= duration_s <= 15.0`, `continue_motion: false`). Use a loose `<Video>` chip in `shot.refs[]` when borrowing motion, style, or subject loosely without 1:1 frame lock.
+Use time-aligned `edit_sources[]` + `shot.edit_source_id` + `shot.edit_mode` (`vfx_edit`, `character_swap`, `head_swap`, `motion_transfer`, `style_transfer`) ONLY for video editing that keeps step with source footage (`5.0 <= duration_s <= 15.0`, `continue_motion: false`). Use a loose `<Video>` chip in `shot.refs[]` when borrowing motion, style, or subject loosely without 1:1 frame lock.
 
 MiniMax-H3 enforces strict per-shot Ref2VA caps: at most **9** images, **3** videos (max 1 edit plate), **3** audios, and **12** total references. An audio-only Ref2VA request (audios > 0 with 0 visual refs, 0 keyframes, no edit source, and `continue_motion: false`) is forbidden.
 

@@ -629,7 +629,9 @@ pub enum VideoCompositeMode {
 pub struct EditInput {
     #[cozy(staged_media(video))]
     pub plate: StagedMedia,
-    #[cozy(choice, default, hidden, inferable, extra_json = "{\"label\":\"Edit\"}")]
+    // Who types a wish for a rough clip can't rely on `previs` yet: in one of four films somebody faced the wrong way (cr-804). A Scene, which
+    // writes the whole text itself, can.
+    #[cozy(choice, default, hidden, inferable, extra_json = "{\"label\":\"Edit\",\"unoffered\":[\"previs\"]}")]
     pub edit: H3EditMode,
     #[cozy(default = true, hidden, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
     pub hear_source_audio: bool,

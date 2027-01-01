@@ -81,7 +81,7 @@ fn number(field: &ToolField, value: &Value) -> Option<(Value, Vec<String>)> {
 fn choice(field: &ToolField, value: &Value, reads: Reads) -> Result<(Value, Vec<String>), String> {
     let options = field.options.as_deref().unwrap_or_default();
     let near = |option: &&Value| canonical(option) == canonical(value) || field.presets && value.as_f64().zip(option.as_f64()).is_some_and(|(a, b)| (a - b).abs() < 1e-3);
-    if let Some(option) = options.iter().find(near) {
+    if let Some(option) = options.iter().chain(&field.unoffered).find(near) {
         return Ok((option.clone(), vec![]));
     }
     let shown = |option: &Value| option.as_str().map_or_else(|| option.to_string(), str::to_owned);

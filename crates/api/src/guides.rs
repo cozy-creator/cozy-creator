@@ -400,7 +400,7 @@ const IN_PLAIN_TEXT: &str = "**The finished prompt is plain text and no JSON:** 
 fn without_envelope(guide: &str) -> String {
     let sections = guide.split("\n## ").skip(1).filter(|section| !["Parameter Inference Rules", "Example Output"].iter().any(|own| section.starts_with(own)));
     let whole = sections.map(|section| format!("## {section}")).collect::<Vec<_>>().join("\n");
-    let its_own = ["- **Reference judgement:**", "- **Follow instructions as director commands:**"];
+    let its_own = ["- **Reference judgement:**", "- **Follow instructions as director commands:**", "- **`previs`:**"];
     let kept = whole.lines().filter(|line| !its_own.iter().any(|own| line.starts_with(own))).collect::<Vec<_>>().join("\n");
     [
         ("Write `prompt` as an object with exactly these three keys, in this order:", "Write exactly these three sections, in this order:"),

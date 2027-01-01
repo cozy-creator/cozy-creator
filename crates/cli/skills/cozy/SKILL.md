@@ -18,20 +18,20 @@ Work inside the requested project. Keep the original brief separate from your sh
 
 ## Edit one shot
 
-Start from the latest named YAML. Change only the intended fields and keep its revision. For a new node, this example assumes a rough 3D clip named `blocking.1` and a matching character image named `courier.3`. Substitute real names from this project.
+Start from the latest named YAML. Change only the intended fields and keep its revision. For a new node, this example assumes a video take named `dance.1` and a matching character image named `courier.3`. Substitute real names from this project.
 
 ```sh
 cat > shot.yaml <<'YAML'
 leap:
   minimax-h3/edit:
-    plate: "<blocking.1>"
-    edit: previs
-    prompt: "The orange figure is the courier from <courier.3>, who runs to the right through a shallow sea and leaps over the waves. The camera tracks with the courier."
+    plate: "<dance.1>"
+    edit: motion_transfer
+    prompt: "The courier from <courier.3> takes the place of the dancer in the red dress and makes every movement of the clip at the same time. The stage, the musicians and the camera stay as they are."
 YAML
 cozy diff -f shot.yaml
 ```
 
-`previs` makes a real film of a rough 3D clip: people's ways, moments and the camera come from the clip, people and place from pictures and words. Draw each figure in the main color of that person's clothes, and say whose figure is whose. `motion_transfer` puts somebody into a real clip, whose place stays.
+`motion_transfer` puts somebody into a clip whose place and other people stay, with every movement at its moment.
 
 A diff exit of 0 means unchanged, 1 means proposed changes and 2 means refused. Review the proposed change and warnings before `cozy apply -f shot.yaml`. Apply writes back the merged document. On conflict, reread and reconcile the latest revision. Never force a conflicting edit automatically.
 

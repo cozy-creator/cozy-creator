@@ -90,6 +90,11 @@ impl Keeps {
     }
 }
 
+/// The values of a choice that its author offers to nobody: neither the page nor Qwen4 has them to choose from, and whoever sets one gets it.
+pub(crate) fn unoffered(field: &Field) -> &[Value] {
+    field.extra.get("unoffered").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
 impl InferableParamSpec {
     /// Build an [`InferableParamSpec`] from a declared `cozy.package/1` [`Field`].
     /// Returns `None` for non-scalar / media / prompt / structural field types.
@@ -103,7 +108,7 @@ impl InferableParamSpec {
             Type::Seed => "seed",
             Type::Str => "str",
             Type::Literal(vals) => {
-                choices = vals.iter().filter(|v| !v.is_null()).cloned().collect();
+                choices = vals.iter().filter(|v| !v.is_null() && !unoffered(field).contains(v)).cloned().collect();
                 if choices.is_empty() {
                     return None;
                 }
