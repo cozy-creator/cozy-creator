@@ -2078,7 +2078,8 @@ impl<'a> Binder<'a> {
             said: vec![],
             nothing: vec![],
             missing_keys: BTreeSet::new(),
-            by_number: labels::by_number(spec) && ![Some(text), carried].into_iter().flatten().any(|text| labels::counts(spec, text)),
+            // By the person's own words: a rewrite counts a list that has each file once.
+            by_number: labels::by_number(spec) && !labels::counts(spec, carried.unwrap_or(text)),
         };
         let is_primary = primary_prompt_field(self.call.callable) == Some(at);
         let form = prompt_form_for_package(self.call.package);
@@ -3747,7 +3748,8 @@ mod tests {
             let [first, second] = ["1", "2"].map(|n| label.replace('N', n));
             assert_eq!((text, files), (format!("Place the woman in {second} at the stove of {first}."), vec![hash('f'), hash('a')]), "{model}");
             // One file is sent once, however many boxes have it (Paul, 2027-01-01).
-            for full in ["", "Put <mara> beside <mara_copy> in <Kitchen>."] {
+            // The last is a maker's own rewriter's, which writes the numbers of the list it was given.
+            for full in ["", "Put <mara> beside <mara_copy> in <Kitchen>.", &format!("Put {second} beside {second} in {first}.")] {
                 let (text, files) = sent("Put <mara> beside <mara_copy> in <edit:Kitchen>.", full);
                 assert_eq!((text, files), (format!("Put {second} beside {second} in {first}."), vec![hash('f'), hash('a')]), "{model} {full}");
             }
