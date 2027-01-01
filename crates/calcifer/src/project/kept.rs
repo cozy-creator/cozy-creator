@@ -257,9 +257,10 @@ pub(crate) fn shots_before(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize)
     (!notes.is_empty()).then(|| notes.join("\n\n"))
 }
 
-/// Whether somebody has looked over a take that box `i` comes after.
+/// Whether somebody has looked over a take that box `i` comes after, by a cut. What goes on from a take carries its last frames with it, and keeps the
+/// full text that was planned.
 pub(super) fn seen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> bool {
-    let after = |said: &String| hangs(said).and_then(|_| doc.mentioned(i, said));
+    let after = |said: &String| graph::mention(said).filter(|read| read.comes_after()).and_then(|_| doc.mentioned(i, said));
     doc.effective_mentions_of(i).iter().filter_map(after).any(|(j, number)| take(doc, lock, stand, j, number).is_some_and(|(_, version)| version.notes().is_some()))
 }
 
@@ -267,7 +268,9 @@ pub(super) fn seen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> bool
 pub(super) fn unseen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Vec<Before> {
     let mut all: Vec<Before> = vec![];
     for said in doc.effective_mentions_of(i) {
-        if hangs(&said).is_none() { continue }
+        let Some(read) = hangs(&said).and_then(|_| graph::mention(&said)) else { continue };
+        // What's planned in full for a shot that goes on is sent as it stands.
+        if !read.comes_after() && stand.get(i).is_some_and(|now| now.enhanced) { continue }
         let Some((j, number)) = doc.mentioned(i, &said) else { continue };
         let Some((held, version)) = take(doc, lock, stand, j, number) else { continue };
         let Some(film) = version.files.get("video").filter(|_| version.notes().is_none()) else { continue };
