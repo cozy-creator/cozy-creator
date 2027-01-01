@@ -872,6 +872,9 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         let Some(mention) = binder.mention_of(inner) else {
             return PromptAction::Keep;
         };
+        if binder.saw_nothing(inner, &mention) {
+            return PromptAction::Strip;
+        }
         if !call.inline.is_empty()
             && binder.box_of(&mention).is_none()
             && binder.inline(&mention).is_none()
@@ -1364,6 +1367,11 @@ impl<'a> Binder<'a> {
         self.broke(inner, why, None);
     }
 
+    /// Whether `inner` is `<after:Quay>` and nothing is kept yet of how Quay ended.
+    fn saw_nothing(&self, inner: &str, mention: &graph::Mention) -> bool {
+        graph::mention(inner).is_some_and(|read| read.comes_after()) && self.found(mention).flatten().is_none()
+    }
+
     /// Whether `inner` is a picture kept of a take that's looked for in the new one before this box is made.
     fn comes(&self, inner: &str) -> bool {
         self.call.own.is_some_and(|i| super::kept::comes(self.call.doc, self.call.lock, self.call.stand, i, inner))
@@ -1662,7 +1670,7 @@ impl<'a> Binder<'a> {
             return PromptAction::Strip;
         }
         // Nothing is kept yet of how the shot before ended: it isn't made, or nobody looked. This one is made without.
-        if graph::mention(inner).is_some_and(|read| read.comes_after()) && self.kind_of(&mention).is_none() {
+        if self.saw_nothing(inner, &mention) {
             return PromptAction::Strip;
         }
         // Count the edit before assigning this mention to the required video input.
