@@ -311,7 +311,7 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
         let mut before: BTreeSet<String> = if takes.is_empty() { BTreeSet::new() } else { folder.document()?.map(|document| document.ever_had(&takes)).unwrap_or_default() };
         let shown = |row: &RunFile| row.function.starts_with(api::calcifer::goes::FRAME_FINDER) && (made.contains(&row.sha256) || before.contains(&row.sha256));
         let on_its_way = |row: &RunFile| lock.walk.runs.contains_key(&row.run) || lock.pending.values().any(|pending| pending.run == row.run);
-        let stray: BTreeSet<RowKey> = lock.runs.iter().filter(|row| !on_its_way(row) && (late(row) || shown(row))).map(row_key).collect();
+        let mut stray: BTreeSet<RowKey> = lock.runs.iter().filter(|row| !on_its_way(row) && (late(row) || shown(row))).map(row_key).collect();
         if gone.is_empty() && !stubs && stray.is_empty() {
             return Ok((next_due(&lock, window), BTreeSet::new(), vec![], vec![]));
         }
@@ -335,6 +335,14 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
             let takes = stay.into_iter().flat_map(|(_, held)| held.on_record()).chain(lock.pending.values().map(|pending| &pending.version));
             let named = history::named_beside(folder, &boxes, takes)?;
             freed.retain(|sha256| !before.contains(sha256) || named.as_ref().is_some_and(|named| !named.has(sha256)));
+        }
+        // What a chat was shown of a film that goes, if nothing else has it: also where the search it's from is the last one and still lists it.
+        let of_film: BTreeSet<&String> = lock.assets.values().flat_map(super::folder::Asset::on_record).filter_map(|version| version.turn.as_ref())
+            .flat_map(super::chat::Turn::moments).filter(|(_, film)| freed.contains(*film)).map(|(moment, _)| moment).collect();
+        if !of_film.is_empty() {
+            stray.extend(lock.runs.iter().filter(|row| !on_its_way(row) && row.function.starts_with(api::calcifer::goes::FRAME_FINDER) && of_film.contains(&row.sha256)).map(row_key));
+            let (kept, _) = kept_and_seen(&doc, &lock, &gone, &stray);
+            freed.extend(of_film.into_iter().filter(|moment| !kept.contains(*moment)).cloned());
         }
         let paths: Vec<PathBuf> = freed
             .iter()

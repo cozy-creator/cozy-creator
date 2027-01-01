@@ -50,6 +50,25 @@ async fn a_chat_saw(film: &Film, pictures: &[&std::path::PathBuf]) {
     film.project.folder.update_lock(|lock| lock.asset_mut("chat", "text").list(answer)).unwrap();
 }
 
+/// Answer `n` of the chat looks for `query` in Quay and keeps nothing, and search `run` finds `picture`. Then it's stopped.
+async fn a_chat_finds(film: &Film, n: u8, query: &str, run: u64, picture: &std::path::Path) {
+    let mut version = super::chat_tests::turn(n, n.into(), None, query);
+    version.turn.as_mut().unwrap().functions = std::iter::once("find".to_owned()).collect();
+    film.project.folder.act(|| {
+        let key = super::chat_tests::sent(&film.project, version, false);
+        super::Walk::new(&film.api, &film.project).land(&key, &super::chat_work_tests::calling(&[("find", json!({"name": "Quay", "query": query}))])).map(drop)
+    }).unwrap();
+    super::chat_work::go_on(&film.api, &film.project);
+    film.searched(run, Ok(Some(picture))).await;
+    let did = || film.project.folder.lock().unwrap().asset("chat").unwrap().by_id(&super::chat_tests::id_of(n)).unwrap().turn.as_ref().unwrap().did.values().next().cloned();
+    let shown = async { while did().is_none() { tokio::time::sleep(std::time::Duration::from_millis(20)).await } };
+    tokio::time::timeout(std::time::Duration::from_secs(60), shown).await.expect("the chat isn't told what was found");
+    let file = did().unwrap().file.unwrap();
+    assert_eq!((file.sha256, file.of), (folder::hash(picture).unwrap(), Some(folder::hash(&film.clip).unwrap())));
+    film.asks(Method::POST, "cancel", json!({"names": ["chat"]})).await;
+    film.is_over().await;
+}
+
 fn owed(film: &Film) -> bool { matches!(film.project.folder.copies().unwrap(), Copies::Owed { .. }) }
 
 async fn renders(film: &Film, name: &str) {
@@ -226,6 +245,45 @@ fn what_was_kept_goes_with_its_box() {
         };
         assert_eq!(ends(super::now_ms()), ([true; 3], 0), "Undo can bring it back");
         assert_eq!(ends(super::now_ms() + purge::window_ms() + 1), ([false; 3], 3));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// What the assistant was shown of a film and nobody kept stays with the chat while the film is there, and goes with it, also what the last search
+/// found. What somebody put into a box of its own is that box's.
+#[test]
+fn a_moment_that_a_chat_was_shown_goes_with_its_film() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let folder = &film.project.folder;
+        let (robot, lamp, last) = (other_at(root.path(), "green"), other_at(root.path(), "blue"), other_at(root.path(), "red"));
+        let all = [&robot, &lamp, &last];
+        quay(&film).await;
+        film.asks(Method::POST, "assets", json!({"name": "chat", "exact": true, "kind": "text", "tool": super::chat_tests::TOOL, "fields": {}})).await;
+        for (n, query, picture) in [(1, "the robot", &robot), (2, "the lamp", &lamp), (3, "the crane", &last)] {
+            a_chat_finds(&film, n, query, u64::from(n) + 1, picture).await;
+        }
+        film.asks(Method::POST, "assets", json!({"name": "Robot", "exact": true, "kind": "image"})).await;
+        let own = folder::Version { number: 1, files: [("image".to_owned(), folder::hash(&robot).unwrap())].into(), ..Default::default() };
+        folder.update_lock(|lock| lock.asset_mut("Robot", "image").list(own)).unwrap();
+        let ends = |now: i64| {
+            purge::purge(folder, now).unwrap();
+            let lock = folder.lock().unwrap();
+            let gone = folder.gone(&lock, lock.asset("chat").unwrap().seen()).unwrap();
+            (all.map(|picture| has(&film, picture)), all.map(|picture| gone.contains(&folder::hash(picture).unwrap())))
+        };
+        let over = super::now_ms() + purge::window_ms() + 1;
+        assert_eq!(ends(over), ([true; 3], [false; 3]), "the film is there");
+        film.asks(Method::DELETE, "assets/Quay", json!({})).await;
+        assert_eq!(ends(super::now_ms()), ([true; 3], [false; 3]), "Undo can bring it back");
+        assert_eq!(ends(super::now_ms() + purge::window_ms() + 1), ([true, false, false], [false, true, true]));
+        let said = |n: u8| json!(super::chat::view(folder, &folder.lock().unwrap(), "chat", &super::chat_tests::id_of(n), &[], None).unwrap().messages).to_string();
+        assert!(said(2).contains("The picture was deleted.") && !said(2).contains(&folder::hash(&lamp).unwrap()), "{}", said(2));
+        assert!(said(1).contains(&folder::hash(&robot).unwrap()) && !said(1).contains("was deleted"), "{}", said(1));
+        let marked = folder.document().unwrap().unwrap().purged_files(&[]).unwrap();
+        assert!(marked.contains(&folder::hash(&film.clip).unwrap()) && !marked.contains(&folder::hash(&robot).unwrap()), "{marked:?}");
         film.api.down().await.unwrap();
     });
 }

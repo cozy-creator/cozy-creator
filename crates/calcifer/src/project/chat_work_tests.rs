@@ -193,7 +193,7 @@ async fn opened(root: tempfile::TempDir, http: reqwest::Client) -> Chat {
     Chat { root, api, project, at, http, name: "chat", n: 1 }
 }
 
-fn calling(calls: &[(&str, Value)]) -> super::Run {
+pub(super) fn calling(calls: &[(&str, Value)]) -> super::Run {
     let calls: Vec<Value> = calls.iter().enumerate().map(|(i, (name, arguments))| json!({"id": format!("call_{i}"), "name": name, "arguments": arguments.to_string()})).collect();
     let mut run = ended(RunStatus::Completed, Some(""));
     // The chat's own model, which is asked once more before something of a person's goes.
