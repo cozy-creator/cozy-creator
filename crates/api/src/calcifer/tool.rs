@@ -628,8 +628,6 @@ const NTSC_RATES: [(f64, &str); 3] = [(24000.0 / 1001.0, "23.976"), (30000.0 / 1
 /// What a shape is said as: the page holds them as `calcifer.ts` `STANDARD_RATIOS`, written from this.
 pub const STANDARD_RATIOS: [&str; 13] = ["16:9", "9:16", "1:1", "4:3", "3:4", "4:5", "5:4", "3:2", "2:3", "21:9", "9:21", "2:1", "1:2"];
 const EDIT_SIZES: [&str; 4] = ["720p", "1080p", "1440p", "2160p"];
-/// The Edit's field for the length its person asked for.
-pub const EDIT_LENGTH: &str = "asked_length_s";
 const FIRST_CLIP: &str = "Same as the first clip";
 
 /// A choice of the Edit's: presets, as its cut reads any value it can (`Canvas::of`).
@@ -662,20 +660,6 @@ fn edit_framing() -> ToolField {
         default: Some(Value::from("fill")),
         options: Some(vec![Value::from("fill"), Value::from("fit")]),
         words: Some(BTreeMap::from([("fill", "Fill"), ("fit", "Fit")].map(|(value, said)| (value.to_owned(), said.to_owned())))),
-        hidden: true,
-        ..ToolField::default()
-    }
-}
-
-/// How long the film is meant to be: what its person asked for. Its cut doesn't read it; whoever plans it is told how far off it is.
-fn edit_length() -> ToolField {
-    ToolField {
-        field: EDIT_LENGTH.to_owned(),
-        ty: FieldType::Number,
-        label: "Length asked for".to_owned(),
-        description: Some("How long the film is meant to be, in seconds. Its clips decide how long it is.".to_owned()),
-        min: Some(0.0),
-        unit: Some("s".to_owned()),
         hidden: true,
         ..ToolField::default()
     }
@@ -726,7 +710,6 @@ pub fn edit() -> Tool {
             edit_shape(),
             edit_framing(),
             edit_choice("resolution", "Resolution", EDIT_SIZES.map(Value::from).to_vec(), None),
-            edit_length(),
         ],
     }
 }

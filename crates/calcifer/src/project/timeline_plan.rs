@@ -7,7 +7,7 @@ use api::{
     calcifer::{
         node::{self, Apply},
         project::{Clip, Timeline},
-        tool::{EDIT, EDIT_FPS, EDIT_LENGTH, FieldRole, PLATFORM, Tool, ToolField},
+        tool::{EDIT, EDIT_FPS, FieldRole, PLATFORM, Tool, ToolField},
     },
     error::{Error, Kind},
 };
@@ -89,6 +89,8 @@ struct ClipAsked {
 struct Asked {
     name: String,
     length_s: Option<f64>,
+    /// How long the film is to be, said in this call or in one before it for the same message.
+    meant_s: Option<f64>,
     aspect_ratio: Option<String>,
     shots: Vec<ShotAsked>,
     film: Option<Vec<ClipAsked>>,
@@ -146,6 +148,11 @@ fn items<T: DeserializeOwned>(given: &Map<String, Value>, key: &str, wrongs: &mu
     Some(read.collect())
 }
 
+/// The Timeline that a call named, with the length it gave.
+pub(super) fn asked_length(given: &Value) -> Option<(String, f64)> {
+    Some((name_key(&as_name(given.get("name")?.as_str()?)), given.get("length_s")?.as_f64().filter(|length| *length > 0.0)?))
+}
+
 /// `given`, held to `parameters` but for what's in its lists, or all that's wrong with those.
 fn parse(given: &Map<String, Value>) -> Result<Asked, Vec<Wrong>> {
     let mut wrongs = vec![];
@@ -153,6 +160,7 @@ fn parse(given: &Map<String, Value>) -> Result<Asked, Vec<Wrong>> {
     let asked = Asked {
         name: words("name").unwrap_or_default(),
         length_s: given.get("length_s").and_then(Value::as_f64),
+        meant_s: None,
         aspect_ratio: words("aspect_ratio"),
         shots: items(given, "shots", &mut wrongs).unwrap_or_default(),
         film: items(given, "film", &mut wrongs),
@@ -168,11 +176,6 @@ fn told(wrongs: &[Wrong]) -> Error {
 
 pub(super) fn is_timeline(held: &Boxed) -> bool {
     held.get("tool").and_then(Value::as_str).is_some_and(|tool| node::plain(tool.trim()).trim_start_matches("_/") == EDIT)
-}
-
-/// How long Timeline `held` is meant to be, in seconds.
-fn wanted(held: &Boxed) -> Option<f64> {
-    held.get(EDIT_LENGTH)?.as_f64().filter(|length| *length > 0.0)
 }
 
 fn clips_of(held: &Boxed) -> Vec<Clip> {
@@ -272,9 +275,6 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
     let lasts = film_frames(&clips, |clip| frames_of(clip, fps, &written, &lock, |_| None));
     let chain = chain(own.iter().map(|clip| (shows(clip), written.get(shows(clip)).and_then(|held| held.get("prompt")?.as_str()).unwrap_or_default())), &|name| written.get(name).is_some());
     let mut read = Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), own.iter().map(say).collect())]);
-    if let Some(length) = wanted(held) {
-        read.insert(EDIT_LENGTH.to_owned(), json!(length));
-    }
     if !others.is_empty() {
         read.insert("in_other_rows".to_owned(), others.iter().map(say).collect());
     }
@@ -494,8 +494,6 @@ struct Draft {
     expanded: Vec<(String, String, String)>,
     /// Of the film. None: not all of it can be known yet.
     length_s: Option<f64>,
-    /// How long it's meant to be.
-    want_s: Option<f64>,
 }
 
 /// The box that `name` means, as it's called or as it's said.
@@ -854,9 +852,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     // Once they're made to fit, a second or two in a minute isn't worth another call.
     let near = |want: f64| if fit == 1.0 && asked.length_s.is_some() { NEAR_S } else { NEAR_S.max(want * 0.03) };
     let length = known.map(|frames| frames as f64 / fps);
-    // What its person asked for holds until they ask for another.
-    let want = asked.length_s.or_else(|| wanted(held?));
-    if let (Some(want), Some(length)) = (want, length)
+    if let (Some(want), Some(length)) = (asked.meant_s, length)
         && (length - want).abs() > near(want)
     {
         // Models can't add up: nearly right, the shots of this call are made to fit, each by the same part.
@@ -907,9 +903,6 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     let mut block = Map::from_iter([("timeline".to_owned(), json!(Timeline { tracks: tools::tracks_of(after.into_iter().chain(others).collect()) }))]);
     if let Some(shape) = &asked.aspect_ratio {
         block.insert("aspect_ratio".into(), json!(shape));
-    }
-    if let Some(length) = asked.length_s {
-        block.insert(EDIT_LENGTH.into(), json!(length));
     }
     let tool = held.and_then(|held| held.get("tool")?.as_str()).unwrap_or(EDIT).to_owned();
     let mut node = Map::from_iter([(tool, Value::Object(block))]);
@@ -971,7 +964,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     if fit != 1.0 && asked.length_s.zip(length).is_some_and(|(want, length)| (length - want).abs() <= near(want)) {
         notes.push(format!("The shots didn't add up to {} seconds, so each was made {}, by the same part or as far as its model goes.", asked.length_s.unwrap_or_default(), if fit > 1.0 { "longer" } else { "shorter" }));
     }
-    Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, want_s: want, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
+    Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
 
 /// What a call comes to, nothing of it written yet.
@@ -984,15 +977,17 @@ pub(super) struct Work {
     expanded: Vec<(String, String, String)>,
 }
 
-pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>) -> Result<Work, Error> {
+pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>, lengths: &[(String, f64)]) -> Result<Work, Error> {
     let read = project.folder.node_snapshot()?;
     let mut asked = parse(given).map_err(|wrongs| told(&wrongs))?;
+    let of = name_key(&as_name(&asked.name));
+    asked.meant_s = asked.length_s.or_else(|| lengths.iter().find(|(name, _)| *name == of).map(|(_, length)| *length));
     let new: Vec<String> = asked.shots.iter().map(|shot| name_key(&as_name(&shot.shot))).collect();
     let is_box = |name: &str| read.written.get(name).is_some() || new.contains(&name_key(name));
     for words in asked.shots.iter_mut().flat_map(|shot| [&mut shot.prompt, &mut shot.expanded]).flatten() {
         *words = functions::spelled(words, &is_box);
     }
-    let Draft { name, nodes, made, changed, notes: told_too, chain, expanded, length_s, want_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
+    let Draft { name, nodes, made, changed, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
     drop(read);
     let worked = apply::worked(api, project, &Apply { nodes, ..Apply::default() }).await?;
@@ -1012,11 +1007,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     let did = [("made", &made), ("changed", &changed)].into_iter().filter(|(_, names)| !names.is_empty()).map(|(did, names)| format!("{did} {}", list(names)));
     let did = did.collect::<Vec<_>>().join(", ");
     let said = format!("{} {name}{}{did}", if new { "Made" } else { "Changed" }, if did.is_empty() { "" } else { ": " });
-    let mut output = json!({ "timeline": name, "length_s": length_s, "made": made, "changed": changed, "chain": chain, "notes": notes });
-    if let Some(length) = want_s {
-        output[EDIT_LENGTH] = json!(length);
-    }
-    let output = output.to_string();
+    let output = json!({ "timeline": name, "length_s": length_s, "made": made, "changed": changed, "chain": chain, "notes": notes }).to_string();
     Ok(Work { worked, name, output, said, expanded })
 }
 
