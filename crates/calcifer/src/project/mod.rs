@@ -9205,6 +9205,14 @@ impl Walk {
                 typed: (active_enhanced.as_ref())
                     .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
                     .map(|typed| crate::enhance::typed_words(&typed.payload, &bound.payload))
+                    .map(|mut typed| {
+                        // What it comes after is spelled out for its model, and kept as it stands in the box.
+                        let as_typed = fields.get(format::PROMPT).and_then(Value::as_str).filter(|words| graph::mentions(words).into_iter().filter_map(graph::mention).any(|read| read.comes_after()));
+                        if let (Some(words), Some(held)) = (as_typed, typed.get_mut(format::PROMPT)) {
+                            *held = words.to_owned();
+                        }
+                        typed
+                    })
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
                 inferred_params: inferred_params.clone(),
