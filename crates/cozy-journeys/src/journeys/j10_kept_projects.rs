@@ -168,7 +168,7 @@ pub(super) fn turn(config: &HarnessConfig) -> Result<(), JourneyError> {
     Ok(())
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_millis() as i64)
 }
 
