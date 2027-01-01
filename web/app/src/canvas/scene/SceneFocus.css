@@ -156,14 +156,16 @@
   border: 1.5px solid var(--line2);
   border-radius: 7px;
   background: #ded8cc;
+  overflow: hidden;
   cursor: pointer;
 }
+/* As high as the strip, and its middle in the strip's. */
 .scene-shot img {
-  display: block;
-  width: 100%;
+  position: absolute;
+  left: 50%;
   height: 100%;
-  object-fit: cover;
-  border-radius: 5px;
+  max-width: none;
+  transform: translateX(-50%);
 }
 /* A take that goes on: the camera runs through. */
 .scene-shot[data-goes-on] {
@@ -201,8 +203,8 @@
 }
 .scene-now {
   position: absolute;
-  top: -5px;
-  bottom: -5px;
+  top: 0;
+  bottom: 0;
   width: 2px;
   background: var(--ember);
   pointer-events: none;
