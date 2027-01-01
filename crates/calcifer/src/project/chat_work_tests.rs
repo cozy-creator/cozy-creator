@@ -2675,6 +2675,11 @@ fn a_clients_prompt_at_the_top_is_the_boxs() {
             assert_eq!(chat.field(name, "prompt"), json!(if name == "Hat" { "A hat." } else { "A cap." }), "{said}");
         }
         assert!(chat.field("Hat", "enhanced").to_string().contains("A photograph of a felt hat."));
+        // A text's own words, of a new one and of one that's there.
+        for arguments in [json!({"name": "Note", "kind": "text", "prompt": "Buy bread."}), json!({"name": "Note", "prompt": "Buy milk."})] {
+            let (status, said) = chat.asks(reqwest::Method::POST, "functions/write_box", json!({"arguments": arguments})).await;
+            assert_eq!((status, chat.field("Note", "text")), (200, arguments["prompt"].clone()), "{said}");
+        }
         chat.api.down().await.unwrap();
     });
 }
