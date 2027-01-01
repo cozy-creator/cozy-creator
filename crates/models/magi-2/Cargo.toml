@@ -11,9 +11,19 @@ publish.workspace = true
 name = "magi_2"
 path = "src/lib.rs"
 
+[features]
+default = []
+cuda = ["strassen/cuda", "strassen-model/cuda", "qwen-lm/cuda"]
+
 [dependencies]
+cozy-model-catalog.workspace = true
+qwen-lm = { path = "../qwen-lm" }
 serde.workspace = true
+serde_json.workspace = true
 strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+strassen-model.workspace = true
+tensorfs = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

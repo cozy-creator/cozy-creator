@@ -2,8 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+mod caption;
 mod config;
+mod generate;
 pub mod model;
+mod package;
+pub mod picture;
 pub mod positions;
+pub mod sound;
 
 pub use config::{Experts, TransformerConfig};
+pub use package::package;

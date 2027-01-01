@@ -20,6 +20,11 @@ impl Rows {
         [self.picture.iter().product(), self.sound, self.text]
     }
 
+    /// Pictures of the video.
+    pub fn pictures(&self) -> usize {
+        (self.picture[0] - 1) * crate::picture::FRAMES + 1
+    }
+
     pub fn total(&self) -> usize {
         self.by_kind().iter().sum()
     }
