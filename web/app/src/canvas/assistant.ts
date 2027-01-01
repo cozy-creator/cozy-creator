@@ -42,11 +42,19 @@ export const madeBy = (call: Called): readonly Made[] => (call as { made?: reado
 export function shownFor(calls: readonly Called[]): ReadonlyMap<Called, readonly { box: string; name: string; take?: string }[]> {
   const later = new Set<string>()
   return new Map([...calls].reverse().map((call) => {
+    // What it stopped has its card where that was begun.
+    if (call.name === "cancel_render") return [call, []]
     const made = madeBy(call)
     const cards = made.flatMap(({ box, name, takes }) => (takes?.length ? takes.map((take) => ({ box, name, take })) : later.has(box) ? [] : [{ box, name }]))
     for (const { box } of made) later.add(box)
     return [call, cards]
   }))
+}
+
+/** The takes of a talk that aren't deleted if they aren't there: it stopped them by itself, or its person did. */
+export function stoppedBy(turns: readonly { readonly calls?: readonly Called[]; readonly stopped?: readonly string[] }[]): ReadonlySet<string> {
+  const own = turns.flatMap((turn) => turn.calls ?? []).filter((call) => call.name === "cancel_render")
+  return new Set([...own.flatMap(madeBy).flatMap((made) => made.takes ?? []), ...turns.flatMap((turn) => turn.stopped ?? [])])
 }
 
 const own = (calls: readonly Called[] | undefined) => (calls ?? []).filter((call) => call.own)
@@ -83,8 +91,8 @@ export function whatItDid(calls: readonly Called[]): string[] {
 /** Whether take `take` of `box`, called `name`, is one the assistant started, or is making now: `row` is its own. */
 export function madeByAssistant(row: Asset | undefined, box: string, name: string, take: string): boolean {
   const calls = (row?.prefixes ?? []).flatMap((answer) => own(answer.calls).map((call) => ({ call, answer: answer.id })))
-  return calls.some(({ call, answer }) => madeBy(call).some((made) => made.box === box && made.takes?.includes(take)) ||
-    (!call.did && call.name === "render" && boxesOf(call).includes(name) && row!.work?.some((work) => work.answer === answer)))
+  return calls.some(({ call, answer }) => (call.name !== "cancel_render" && madeBy(call).some((made) => made.box === box && made.takes?.includes(take))) ||
+    (!call.did && call.name === "render" && boxesOf(call).includes(name) && row!.work?.some((work) => !work.asks && work.answer === answer)))
 }
 
 export const isAssistant = (asset: Asset | null | undefined): boolean => Boolean(asset && "assistant" in asset && asset.assistant)

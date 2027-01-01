@@ -1135,6 +1135,11 @@ pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> 
 }
 
 impl WalkFile {
+    /// Whether a take of box `name` is being made, or waits.
+    pub(super) fn makes(&self, name: &str) -> bool {
+        self.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.asset == name) || self.pending.values().any(|pending| pending.asset == name)
+    }
+
     /// The walk `text` holds. One that can't all be read is read piece by piece, and what's left is kept (`unread`): all of `text`, if no
     /// piece can be.
     pub(super) fn read(text: String) -> Self {
@@ -1221,7 +1226,7 @@ fn pieces_said(unread: &[Value]) -> String {
     };
     let queued = of("/walk/asks", |ask| ask["takes"].as_array().into_iter().flatten().map(|take| &take["asset"]).collect());
     let going = of("/pending/", |pending| vec![&pending["asset"]]);
-    let asked = of("/walk/works/", |work| vec![&work["name"]]);
+    let asked = [of("/walk/works/", |work| vec![&work["name"]]), of("/walk/open", |open| vec![&open["name"]])].into_iter().filter(|names| !names.is_empty()).collect::<Vec<_>>().join(", ");
     let said = [("No longer queued", queued), ("Already rendering, and still finishes", going), ("A chat stopped, and any question it asked is gone", asked)];
     let said: String = said.iter().filter(|(_, names)| !names.is_empty()).map(|(what, names)| format!(" {what}: {names}.")).collect();
     if said.is_empty() { said } else { said + " Those are the names they had then." }

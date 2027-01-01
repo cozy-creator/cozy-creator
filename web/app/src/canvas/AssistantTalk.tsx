@@ -8,11 +8,10 @@ import { called } from "../panels/machines/words"
 import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
-import { type AssistantNow, assistantQuery, boxesOf, lookingAt, shownFor, whatItDid, writingNow } from "./assistant"
+import { type AssistantNow, assistantQuery, boxesOf, lookingAt, shownFor, stoppedBy, whatItDid, writingNow } from "./assistant"
 import { useBoard } from "./board/context"
 import { LET_GO, type LetGo } from "./carry"
 import { branch, endOf, lineOf, moving, type Turn, turnsOf, wentOn } from "./chat"
-import { Asks } from "./ChatWork"
 import { useCanvasStore, useElement } from "./context"
 import { lookedAt } from "./lookedAt"
 import { isGone, MadeCard } from "./MadeCard"
@@ -71,7 +70,7 @@ function AtWork({ talk, said }: { talk: Talk; said: Turn[] }) {
     : live && machine && phase === NOT_RESPONDING ? `${called(machine)} isn't responding…`
     : gettingReady ? `${phase}${who?.title && ["Loading", "Downloading"].includes(phase) ? ` ${who.title}` : ""}…${share === undefined ? "" : ` ${percentOf(share)}%`}`
     : (live && writingNow(talk.call)) ?? lookingAt(now) ?? (live ? "Thinking…" : undefined)
-  const waits = live ? !talk.words || Boolean(writingNow(talk.call)) : work ? !work.asks : false
+  const waits = live ? !talk.words || Boolean(writingNow(talk.call)) : work ? !work.renders : false
   return waits && words ? <p className="chat-note assistant-at-work" role="status">{words}</p> : null
 }
 
@@ -98,7 +97,7 @@ function UndoMessage({ question }: { question: string }) {
 }
 
 /** A message and all that came of it: words, and a card for each thing that was made. */
-function Said({ turns, talk, name, busy, onGoOn }: { turns: Turn[]; talk: Talk; name: string; busy: boolean; onGoOn(answer: string): void }) {
+function Said({ turns, talk, name, busy, gone, onGoOn }: { turns: Turn[]; talk: Talk; name: string; busy: boolean; gone: ReadonlySet<string>; onGoOn(answer: string): void }) {
   const store = useCanvasStore()
   useSignal(store.names)
   const [first] = turns
@@ -108,7 +107,7 @@ function Said({ turns, talk, name, busy, onGoOn }: { turns: Turn[]; talk: Talk; 
   const shown = shownFor(calls)
   const did = whatItDid(calls)
   // A render that's under way hasn't said yet what it makes: its boxes show it.
-  const rendering = goesOn && work && !work.asks ? calls.filter((call) => !call.did && call.name === "render").flatMap(boxesOf) : []
+  const rendering = goesOn && work ? calls.filter((call) => !call.did && call.name === "render").flatMap(boxesOf) : []
   const told = new Set([...shown.values()].flat().map((card) => card.box))
   const under = rendering.flatMap((box) => {
     const id = store.get(box)?.asset?.id
@@ -130,18 +129,16 @@ function Said({ turns, talk, name, busy, onGoOn }: { turns: Turn[]; talk: Talk; 
       <div className="chat-answer">
         {turns.map((turn) => {
           const words = turn === live ? talk.words : turn.answer
-          const asks = work?.answer === turn.id ? work.asks : undefined
           return (
             <Fragment key={turn.id}>
               {words && <Markdown text={words} />}
-              {turn.calls?.flatMap((call) => shown.get(call) ?? []).map((card) => <MadeCard key={`${card.box} ${card.take}`} {...card} ended={ended} />)}
-              {asks && <Asks key={`${turn.id} ${asks.call}`} name={name} answer={turn.id} asks={asks} saying={saying === turn.id} changed={view.ui.asksAgain === asks.call} />}
+              {turn.calls?.flatMap((call) => shown.get(call) ?? []).map((card) => <MadeCard key={`${card.box} ${card.take}`} {...card} ended={ended || (card.take !== undefined && gone.has(card.take))} />)}
               <OpenAsks name={name} view={view} turn={turn} saying={saying} />
               {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
               {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.{again(turn)}</p>}
               {turn.failure && <Failed name={name} failure={turn.failure}>{again(turn)}</Failed>}
               {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
-              {turn.ended && turn === turns.at(-1) && !stopped && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
+              {turn.ended && turn === turns.at(-1) && !stopped && turn.calls?.some((call) => call.own) && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
             </Fragment>
           )
         })}
@@ -160,9 +157,8 @@ function Foot({ now, talk, field, onSend }: { now: AssistantNow | undefined; tal
   const { text } = useSignal(store.toAssistant)
   const board = useBoard()
   const { name, live, work, saying } = talk
-  const waits = Boolean(work?.asks) && saying !== work?.answer
   const busy = Boolean(live || work || saying)
-  const stops = busy && !waits && !(live && talk.written)
+  const stops = busy && !(live && talk.written)
   // With no machine up, it waits till one is.
   const ready = Boolean(text.trim()) && (!now?.cannot || now.cannot.code === "no_machine")
   const { containerProps, onDraft } = usePastedRanges({
@@ -194,7 +190,7 @@ function Foot({ now, talk, field, onSend }: { now: AssistantNow | undefined; tal
             onSave={() => {}}
             onSubmit={send}
           />
-          {(!stops || ready) && <button type="button" className="assistant-send" aria-label="Send" title={busy && !waits ? "Send once this is done (Enter)" : "Send (Enter)"} disabled={!ready} onClick={send}><Icon name="up" /></button>}
+          {(!stops || ready) && <button type="button" className="assistant-send" aria-label="Send" title={busy && !work?.renders ? "Send once this is done (Enter)" : "Send (Enter)"} disabled={!ready} onClick={send}><Icon name="up" /></button>}
           {stops && (
             <button type="button" className="assistant-send" aria-label="Stop" title="Stop" disabled={live ? talk.stopping : talk.ending === (work?.answer ?? saying)} onClick={() => (live ? store.stopAsking(name, live) : talk.endWork(work?.answer ?? saying!))}>
               <Icon name="stop" />
@@ -238,6 +234,7 @@ export function AssistantTalk({ project }: { project: string }) {
   const line = useMemo(() => lineOf(view, turns, said), [view, turns, said])
   // Each message with all that the assistant did for it by itself.
   const messages = useMemo(() => said.reduce<Turn[][]>((all, turn) => (all.length && wentOn(turn) ? all.at(-1)!.push(turn) : all.push([turn]), all), []), [said])
+  const gone = useMemo(() => stoppedBy(said), [said])
   const talk = useTalk(name, view, said)
   const { live, work, sum, saying } = talk
   const telling = useSignal(store.telling)
@@ -294,7 +291,7 @@ export function AssistantTalk({ project }: { project: string }) {
       }}
     >
       <div className="chat-said" ref={list} role="log" aria-label="Conversation with the assistant" tabIndex={0} onScroll={onScroll}>
-        {messages.map((turns) => <Said key={turns[0]!.id} turns={turns} talk={talk} name={name} busy={busy} onGoOn={goOn} />)}
+        {messages.map((turns) => <Said key={turns[0]!.id} turns={turns} talk={talk} name={name} busy={busy} gone={gone} onGoOn={goOn} />)}
         {line.length > 0 && (
           <ul className="chat-line" aria-label="Messages in line">
             {line.map((message) => (

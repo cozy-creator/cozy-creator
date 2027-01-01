@@ -3694,6 +3694,7 @@ fn row(reading: &Reading, i: usize) -> (Row, Vec<binder::Broken>) {
                     short_of_ram: version.turn.as_ref().and_then(|turn| turn.room).is_some_and(|room| room.short_of_ram),
                     calls: version.turn.as_ref().map(chat::Turn::called).unwrap_or_default(),
                     ended: version.turn.as_ref().map(|turn| turn.ended.clone()).unwrap_or_default(),
+                    stopped: version.turn.iter().flat_map(|turn| &turn.stopped).flat_map(|made| &made.takes).cloned().collect(),
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),
                     execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                     run: version.run,
@@ -4334,9 +4335,8 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
             ask.sent.insert(name_key(to));
         }
     }
-    for work in lock.walk.works.values_mut().chain(lock.walk.open.iter_mut().map(|open| &mut open.work)) {
-        work.renamed(from, to);
-    }
+    lock.walk.works.values_mut().for_each(|work| work.renamed(from, to));
+    lock.walk.open.iter_mut().for_each(|open| open.renamed(from, to));
     lock.walk.sums.values_mut().filter(|sum| name_key(&sum.name) == key).for_each(|sum| to.clone_into(&mut sum.name));
     lock.walk.messages.iter_mut().for_each(|message| message.renamed(from, to));
     lock.walk.runs.values_mut().flatten().filter(|coming| name_key(&coming.name) == key).for_each(|coming| to.clone_into(&mut coming.name));
@@ -4925,7 +4925,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         how.with.map(|with| with(&ask)).transpose()?;
         // A chat asked on from an answer does no more of what that one called for.
         for next in ask.takes.iter().filter_map(|take| take.chat.as_ref()) {
-            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, chat_work::WROTE.0, chat_work::WROTE.1)).transpose()?;
+            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, "the person wrote instead", "")).transpose()?;
         }
         project.folder.keep_snapshot(&digest, &snapshot)?;
         let canceled: Vec<&Take> = {
@@ -6867,7 +6867,7 @@ impl Walk {
                 lock.finishes(id);
             })
         })?;
-        // A chat may wait for what it made, and a message for the chat.
+        // What never went is over by now too.
         chat_work::go_on(&self.host.api(), &self.project);
         chat_line::go_on(&self.host.api(), &self.project);
         let mut ended = self.ended.lock().expect("ended lock");
@@ -8490,6 +8490,8 @@ impl Walk {
                 }
             }
         }
+        // A chat may be told of what just landed or failed.
+        chat_work::go_on(&self.host.api(), &self.project);
         Ok(())
     }
 
@@ -9229,17 +9231,19 @@ impl Walk {
                         (_, after) => after,
                     };
                     let returned = asked.map_or(&[][..], |asked| &asked.returned);
-                    let (mut turn, view) = chat::turn(self.folder(), &now, &name, prompt, &input, after, returned)?;
+                    let landed = after.map(|after| chat_work::landed(&self.project, &now, &name, after, asked.is_some_and(|asked| asked.asks))).transpose()?.unwrap_or_default();
+                    let (mut turn, view) = chat::turn(self.folder(), &now, &name, prompt, &input, after, returned, !landed.takes.is_empty())?;
+                    let came = landed.told(turn.asks());
+                    (turn.landed, turn.stopped) = (landed.takes, landed.stopped);
                     turn.again = asked.is_some_and(|asked| asked.again);
                     turn.at = asked.and_then(|asked| asked.at.clone());
                     turn.pasted = pasted.to_vec();
                     turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks(), doc.assets[i].id == assistant::ID);
-                    if turn.asks() {
-                        let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
-                        if !looks.is_empty() {
-                            turn.told = looks;
-                            input.insert(prompt.to_owned(), turn.question());
-                        }
+                    let looks = turn.at.as_ref().map(|at| assistant::looking(self.folder(), at)).transpose()?.unwrap_or_default();
+                    let told = [looks, came].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+                    if !told.is_empty() {
+                        turn.told = told;
+                        input.insert(prompt.to_owned(), turn.question());
                     }
                     // A range cut for this question is a file of the project's from here, as later turns send it again.
                     for file in turn.files().filter(|file| !now.files.contains_key(*file)) {
@@ -10580,6 +10584,7 @@ impl Walk {
                 }
                 Ok(()) => self.taken(),
             }
+            chat_work::go_on(&self.host.api(), &self.project);
         }
         Ok(())
     }
@@ -11016,6 +11021,9 @@ impl Walk {
                 Some(_) if calls => drop(lock.walk.works.insert(id.clone(), chat_work::Work::of(&pending, run))),
                 _ => {}
             }
+            if !calls && !stopped && !run.cancel_requested && chat_work::rests(lock, &name, listed) {
+                lock.walk.works.insert(id.clone(), chat_work::Work::resting(&pending, run));
+            }
             if let Some(sum) = chat_fit::Sum::due(lock, &pending, listed, run) {
                 lock.walk.sums.insert(id.clone(), sum);
             }
@@ -11055,7 +11063,8 @@ impl Walk {
         if let Some(sha256) = selected {
             self.select_read(&pending.ask, pending.job_of(key), &name, number, &sha256)?;
         }
-        if calls {
+        if let Some(turn) = &pending.version.turn {
+            turn.landed.iter().try_for_each(|take| self.folder().untrack_job(take))?;
             chat_work::go_on(&self.host.api(), &self.project);
         }
         chat_fit::go_on(&self.host.api(), &self.project);

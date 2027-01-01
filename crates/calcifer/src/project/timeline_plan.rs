@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Project,
     apply::{self, Worked},
-    folder::{Folder, Lock, NodeSnapshot},
+    folder::{Folder, Lock, NodeSnapshot, WalkFile},
     format, functions,
     graph::{self, name_key},
     history, nodes, tools, vlm_routes,
@@ -244,7 +244,7 @@ pub(super) fn films_of(written: &Written, name: &str) -> Vec<(String, Vec<String
 
 /// The film on Timeline `name` as a chat reads it, and below that the words of each of its shots. None: the box is no Timeline.
 pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, Value>, String)>, Error> {
-    let NodeSnapshot { written, lock, .. } = folder.node_snapshot()?;
+    let NodeSnapshot { written, lock, walk, .. } = folder.node_snapshot()?;
     let Some(held) = written.get(name).filter(|held| is_timeline(held)) else { return Ok(None) };
     let (fps, clips) = (fps_of(held), clips_of(held));
     let at = |frames: u64| (frames as f64 / fps * 100.0).round() / 100.0;
@@ -262,7 +262,7 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
         if let Some(Value::String(said)) = fields.remove("prompt") {
             words.push(format!("{}:\n{said}", held.name));
         }
-        json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "state": stands(held, &lock), "fields": fields })
+        json!({ "shot": held.name, "kind": kind_of(held, &lock, folder), "state": stands(held, &lock, &walk), "fields": fields })
     }).collect();
     let lasts = film_frames(&clips, |clip| frames_of(clip, fps, &written, &lock, |_| None));
     let chain = chain(own.iter().map(|clip| (shows(clip), written.get(shows(clip)).and_then(|held| held.get("prompt")?.as_str()).unwrap_or_default())), &|name| written.get(name).is_some());
@@ -394,8 +394,11 @@ pub(super) fn shots_with(written: &Written, name: &str, text: &str) -> Vec<Strin
     found
 }
 
-/// How far a shot is: not made, failed, or the take that plays, with whether its words have changed since that was made, or what it follows was made anew.
-fn stands(held: &Boxed, lock: &Lock) -> String {
+/// How far a shot is: being made, not made, failed, or the take that plays, with whether its words have changed since that was made, or what it follows was made anew.
+fn stands(held: &Boxed, lock: &Lock, walk: &WalkFile) -> String {
+    if walk.makes(&held.name) {
+        return "being made".into();
+    }
     let Some(asset) = lock.asset(&held.name) else { return "not made".into() };
     let last = asset.versions.iter().max_by_key(|version| version.number);
     if let Some(why) = last.and_then(|version| version.failure.as_ref()) {
@@ -410,13 +413,26 @@ fn stands(held: &Boxed, lock: &Lock) -> String {
     format!("take {}{}{anew}", take.number, if older { ", older than its words" } else { "" })
 }
 
-/// The shots of Timeline `name` that have no take yet, in the order they play. None: it's no Timeline.
-pub(super) fn unmade(written: &Written, lock: &Lock, name: &str) -> Option<Vec<String>> {
+/// The boxes Timeline `name` shows, in the order they play. None of a box that's no Timeline.
+pub(super) fn shots(written: &Written, name: &str) -> Vec<String> {
+    let clips = written.get(name).filter(|held| is_timeline(held)).map(clips_of).unwrap_or_default();
+    clips.iter().filter_map(|clip| Some(written.get(shows(clip))?.name.clone())).collect()
+}
+
+/// The shots of Timeline `name` a take of which is on its way.
+pub(super) fn being_made(written: &Written, walk: &WalkFile, name: &str) -> Vec<String> {
+    let mut making: Vec<String> = vec![];
+    shots(written, name).into_iter().filter(|shot| walk.makes(shot)).for_each(|shot| if !making.contains(&shot) { making.push(shot) });
+    making
+}
+
+/// The shots of Timeline `name` that have no take yet and none on its way, in the order they play. None: it's no Timeline.
+pub(super) fn unmade(written: &Written, lock: &Lock, walk: &WalkFile, name: &str) -> Option<Vec<String>> {
     let film = written.get(name).filter(|held| is_timeline(held))?;
     let mut shots: Vec<String> = vec![];
     for held in clips_of(film).iter().filter_map(|clip| written.get(shows(clip))) {
         let brought = held.get("tool").and_then(Value::as_str).is_none_or(|tool| tool.trim().is_empty());
-        if !brought && !shots.contains(&held.name) && lock.asset(&held.name).and_then(|asset| asset.latest_succeeded()).is_none() {
+        if !brought && !shots.contains(&held.name) && lock.asset(&held.name).and_then(|asset| asset.latest_succeeded()).is_none() && !walk.makes(&held.name) {
             shots.push(held.name.clone());
         }
     }
