@@ -36,7 +36,7 @@ fn main() {
                 "streams" => vec![("x", streams.clone()), ("gate", TensorDesc::contiguous(vec![rows, 4], DType::F32)), ("mix", TensorDesc::contiguous(vec![rows, 4, 4], DType::F32))],
                 _ => vec![("q", split.clone()), ("k", split.clone()), ("v", split.clone()), ("sinks", TensorDesc::contiguous(vec![HEADS], DType::F32))],
             };
-            let time = |times: usize| -> Result<f64, String> {
+            let time = |times: usize| -> std::result::Result<f64, String> {
                 let graph = Ops::record_multi(&inputs, weights.as_ref(), |b, v| {
                     let mut x = v[0];
                     for _ in 0..times {
