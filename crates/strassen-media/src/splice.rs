@@ -113,6 +113,22 @@ pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> 
     Ok(Spliced { video, seams, encoded_again })
 }
 
+/// Writes the frames `of` a video as one of its own, small and without sound: for a model that's to look at that part alone.
+pub fn cut_to_look_at(source: &Path, of: std::ops::Range<usize>, side: u32, output: &Path) -> Result<()> {
+    reject_if_symlink(output)?;
+    let mut args = ffmpeg_input_args(source, false, true)?;
+    let picture = format!(
+        "select='gte(n\\,{})*lt(n\\,{})',setpts=PTS-STARTPTS,scale={side}:{side}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+        of.start,
+        of.end.min(u32::MAX as usize)
+    );
+    args.extend(["-an", "-vf", &picture].map(Into::into));
+    args.extend(ffmpeg_passthrough_args().map(Into::into));
+    args.extend(["-c:v", "libx264", "-preset", WRITTEN[0].0, "-crf", "18", "-pix_fmt", "yuv420p"].map(Into::into));
+    args.push(ffmpeg_file_arg(output)?);
+    ffmpeg(args)
+}
+
 /// The `libx264` preset and CRF that Cozy's videos are written with (`Mp4StreamWriterConfig::for_keeping`), and those a model's were until cr-696.
 pub(crate) const WRITTEN: [(&str, u8); 2] = [("veryfast", 14), ("ultrafast", 18)];
 
