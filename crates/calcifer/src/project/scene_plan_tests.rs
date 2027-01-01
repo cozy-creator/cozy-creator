@@ -69,6 +69,8 @@ fn a_scene_is_a_box_like_any_other() {
         let made = write(json!({"kind": "scene", "scene": kiosk()})).await;
         assert!(made.errors.is_empty() && made.conflicts.is_empty(), "{made:?}");
         assert_eq!(held(), Some(kiosk()));
+        let doc = crate::project::format::Doc::load(&project.folder).unwrap();
+        assert!(doc.warnings.is_empty(), "it isn't said to be empty: {:?}", doc.warnings.iter().map(|warning| &warning.message).collect::<Vec<_>>());
         let read = project.folder.node_snapshot().unwrap();
         let view = crate::project::nodes::view(read.written.get("Morning").unwrap(), &read.lock, &project.folder);
         assert_eq!((view.kind.as_str(), view.scene.as_ref(), view.fields.is_empty()), ("scene", Some(&kiosk()), true));
