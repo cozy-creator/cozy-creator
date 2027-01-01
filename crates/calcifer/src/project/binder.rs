@@ -295,6 +295,13 @@ pub(crate) fn judged(call: &Call) -> (Vec<Unused>, Vec<Broken>) {
     (unused, broken)
 }
 
+/// Why a render of `call` is refused, but for a box in its words that has nothing yet: that may be made first.
+pub(crate) fn hindered(call: &Call) -> Option<Error> {
+    let mut binder = Binder::new(call, false);
+    let why = bound(&mut binder).err()?;
+    (why.code != BROKEN || binder.broken.iter().any(|one| one.empty.is_none())).then_some(why)
+}
+
 /// `broken` of box `name`, as a render is refused. None: nothing is.
 pub(crate) fn refusal(name: &str, broken: &[Broken]) -> Option<Error> {
     (!broken.is_empty()).then(|| Error::new(Kind::Validation, BROKEN, format!("{name}: {}", Broken::said(broken))))
@@ -1345,6 +1352,14 @@ impl<'a> Binder<'a> {
         Some(format!("{} is {}, and {} takes only {only}{here}", graph::strip_role(inner).1, a(kind), self.call.title))
     }
 
+    /// Whether a field of its own holds `mention`'s box, as an upscale's holds the clip it works on: in words that take no file it's a name then.
+    fn in_a_field(&self, mention: &graph::Mention) -> bool {
+        let Some(j) = self.box_of(mention) else { return false };
+        let fields = self.call.callable.request.fields.iter().filter(|field| self.declared_slot(&graph::slot_field_key(&field.name)).is_some());
+        let held = fields.filter_map(|field| self.call.fields.get(&field.name)?.as_str());
+        held.flat_map(mentions).filter_map(graph::mention).any(|held| self.box_of(&held) == Some(j))
+    }
+
     /// `inner`, written at `at`, can't be used, for `why`: struck through there, and what a render is refused for.
     fn refused(&mut self, at: &str, inner: &str, why: String) {
         let helps = format!("{why}. {}, or choose another model.", self.out(at));
@@ -1560,7 +1575,7 @@ impl<'a> Binder<'a> {
             }
             if let Some(why) = self.unusable(inner, &[TEXT], &kind) {
                 // What a chat is told beside its question names boxes by their names.
-                if self.call.callable.field(super::chat::MESSAGES).is_some() { self.left_out(at, inner, why) } else { self.refused(at, inner, why) }
+                if self.call.callable.field(super::chat::MESSAGES).is_some() { self.left_out(at, inner, why) } else if !self.in_a_field(&mention) { self.refused(at, inner, why) }
                 return PromptAction::Words(mention.name.to_owned());
             }
             let words = self.named(&mention).flatten().filter(|named| named.kind == TEXT).and_then(|named| self.words_of(&named));
@@ -1836,7 +1851,7 @@ impl<'a> Binder<'a> {
             return PromptAction::Keep;
         }
         if let Some(why) = self.unusable(inner, takes, &kind) {
-            self.refused(at, inner, why);
+            if !self.in_a_field(&mention) { self.refused(at, inner, why) }
             return PromptAction::Words(mention.name.to_owned());
         }
         if mention.is_edit() {

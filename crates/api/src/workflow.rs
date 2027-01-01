@@ -346,6 +346,18 @@ impl Workflows {
         Ok(kept.or_else(|| Some(Runs { function: self.ordinary.get(kind)?.clone(), by: By::Ordinary, flow: None })))
     }
 
+    /// The one video in `words`, which mention it plainly, and the field it goes into: what `function`, made only to change a clip, changes where
+    /// nothing else says so. None: it's made for more than that, or `words` mention another, or this one in another way too.
+    pub fn changes<'a>(&self, function: &str, kind: &str, words: &[Mentioned<'a>]) -> Option<(&str, &'a str)> {
+        let flow = self.flows.iter().find(|flow| {
+            flow.function == function && flow.makes == kind && flow.gets != Gets::Mentioned && (flow.workflow.bare || flow.workflow.on_take) && flow.takes("video")
+        })?;
+        let videos = || words.iter().filter(|word| word.kind == "video");
+        let on = videos().next()?.name;
+        let plain = videos().all(|word| word.prefix.is_none() && word.name.eq_ignore_ascii_case(on));
+        (plain && self.ordinary.get(kind).is_none_or(|ordinary| ordinary != function)).then_some((&flow.workflow.field, on))
+    }
+
     fn has_file(&self, prefix: &str) -> bool {
         spelled(prefix) == FACE || self.files.iter().any(|name| spelled(name) == spelled(prefix))
     }

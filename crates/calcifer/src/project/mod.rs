@@ -3168,6 +3168,28 @@ fn judged_of(reading: &Reading, i: usize) -> (Vec<Unused>, Vec<binder::Broken>) 
     (unused, if video_timeline::uses_timeline_executor(plan, None) { vec![] } else { broken })
 }
 
+/// Why a render of box `name` is refused as it's written now (`binder::hindered`), for what has just written it. None too where its package isn't
+/// known yet.
+fn hindered(api: &Arc<Api>, folder: &Folder, name: &str) -> Option<String> {
+    let asking = Asking::of(api, folder)?;
+    let i = asking.doc.find(name)?;
+    let asset = &asking.doc.assets[i];
+    let why = match asset.refusal() {
+        Some(why) => why,
+        None if !asking.doc.makes(i) || asking.doc.tool(i).is_some() || video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), None) => return None,
+        None => {
+            let target = asking.doc.target(i);
+            let api::target::Published { package, function, .. } = api::target::Published::parse(&target).ok()?;
+            let package = match api::builtins::find(&package) {
+                Some(builtin) => Arc::new(Package::of_card(builtin.package.to_owned(), function, &api::hub::cards::Card::from_builtin(builtin), false)),
+                None => heard_of(api, &target, &folder.dir)?,
+            };
+            asking.with_call(&asset.name, &package, package.named.as_deref()?, |call| binder::hindered(&call))??
+        }
+    };
+    Some([Some(why.message.as_str()), why.remedy.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" "))
+}
+
 /// The models asset `i`'s tool chose for it by its own rules (cl-1281): each slot of its function whose needs rule holds for the request a
 /// render of it would send (`binder::foreseen`, as a guess reads it), by what the box holds there, else the slot's default. One that a setting
 /// still left to the rewriter decides isn't chosen yet. None until its package is heard of.

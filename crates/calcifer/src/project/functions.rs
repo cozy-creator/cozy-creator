@@ -545,6 +545,9 @@ impl Doing {
                     let (id, etag) = folder.reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?.unwrap_or_default();
                     did.made = vec![Made { box_id: id.clone(), name: name.clone(), takes: vec![] }];
                     did.saw = Some(Saw { name: name.clone(), id, etag, rev: None });
+                    if let Some(why) = super::hindered(api, folder, name) {
+                        did.output += &format!("\nIt can't be rendered as it is. {why}");
+                    }
                 }
                 Then::Plan(work) => {
                     work.write(project)?;
