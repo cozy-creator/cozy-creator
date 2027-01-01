@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 
 use cozy_model_catalog::models::magi_2_preview::GenerateInput;
-use strassen::exec::graph::OperandQuantMask;
 use strassen::prelude::*;
 use strassen_media::audio::{KAISER_DEFAULT_BETA, ResampleWindow, resample_waveform};
 use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriterConfig, VideoColorRange};
@@ -89,7 +88,7 @@ async fn denoised<'r>(req: &mut Request<'r>, clip: Rows, words: &[Tensor<'r>; 2]
     let made = req
         .sample(x, &sampler, &inputs, |ops, x, step, i| {
             let o = ops.slot(TRANSFORMER)?;
-            let heads = Attn::new(c.heads(), c.kv_heads, c.head_dim);
+            let heads = Attn { approx: Approx::Int8Dense, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
             let picture = o.reshape(o.slice(x, 1, 0, of_picture)?, [1, pictures, c.channels[0]])?;
             let sound = o.reshape(o.slice(x, 1, of_picture, of_sound)?, [1, sounds, c.channels[1]])?;
             let branch = |n: usize| -> Result<Branch<'_>> {
@@ -97,8 +96,7 @@ async fn denoised<'r>(req: &mut Request<'r>, clip: Rows, words: &[Tensor<'r>; 2]
                 Ok(Branch { given: [picture, sound, text], turns: [i[2 + 2 * n], i[3 + 2 * n]], rows: rows[n] })
             };
             let noise = o.reshape(step.table("told")?, [1])?;
-            let int8 = PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8);
-            let made = transformer(&o, &c, &[branch(0)?, branch(1)?], noise, |b, q, kv, sinks| b.with_precision(int8).attention_with_sinks(q, kv, sinks, &heads))?;
+            let made = transformer(&o, &c, &[branch(0)?, branch(1)?], noise, |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads))?;
             let guided = |kind: usize, all: usize| {
                 let [with, without] = [made[0][kind], made[1][kind]];
                 let led = o.add(o.scale(with, GUIDANCE[kind])?, o.scale(without, 1.0 - GUIDANCE[kind])?)?;
