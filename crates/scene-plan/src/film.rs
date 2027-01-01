@@ -1,5 +1,5 @@
 //! What carries over from shot to shot: whoever and whatever is somewhere stays there until a shot says otherwise.
-use scene::{Look, Pose, Rests, Rgb, Room, Scene, Shape, Stance};
+use scene::{Look, Pose, Rests, Rgb, Room, Side, Scene, Shape, Stance};
 
 use crate::tell::Shot;
 use crate::solve::{Act, Body, Done, Go, PersonIn, Put, Solved, Source, Spot, Step, Thing, ThingIn, Told, found, is_seat, near, seat_of, set, solve};
@@ -177,7 +177,7 @@ impl State {
                 Pose::Lies => "lies",
             };
             let holds = if holds.is_empty() { String::new() } else { format!(", holds {}", holds.join(" and ")) };
-            format!("{name} {pose} {} in {place}, faces {}{holds}.", self.by_what(&person.body, place), asked.filter(|asked| person.body.look.as_deref() == Some(*asked)).map_or_else(|| self.toward(name, person, place), str::to_owned))
+            format!("{name} {pose} {} in {place}, faces {}{holds}.", self.by_what(&person.body, place), asked.filter(|asked| person.body.pose != Pose::Lies && person.body.look.as_deref() == Some(*asked)).map_or_else(|| self.toward(name, person, place), str::to_owned))
         }).collect::<Vec<_>>().join(" ")
     }
 
@@ -190,6 +190,38 @@ impl State {
         self.things.iter().filter(move |(name, kept)| kept.place.as_deref() == Some(place) && kept.thing.held.is_none() && !is_seat(name)).map(|(name, kept)| (name.as_str(), &kept.thing))
     }
 
+    /// Where a thing is now, by what's true and not by what was asked for: who has it, what it's in or on, or on the floor beside what.
+    pub(crate) fn where_is(&self, name: &str) -> String {
+        let Some(Kept { place, thing }) = found(&self.things, name) else { return format!("There's no {name}.") };
+        if let Some(held) = &thing.held {
+            if found(&self.people, held).is_some() {
+                return format!("{held} holds {name}.");
+            }
+            let has = found(&self.things, held).and_then(|kept| kept.thing.held.as_deref()).filter(|who| found(&self.people, who).is_some());
+            return format!("{name} is in {held}{}.", has.map_or_else(String::new, |who| format!(", which {who} holds")));
+        }
+        let place = place.as_deref().unwrap_or_default();
+        let under = self.standing(place).filter(|(held, other)| *held != name && (thing.z - other.z - other.size[2]).abs() < 0.05 && distance(thing.at, other) < 0.02).map(|held| held.0).last();
+        match (under, thing.wall) {
+            (Some(under), _) => format!("{name} is on {under} in {place}."),
+            (None, Some(wall)) => format!("{name} is at the {} wall in {place}.", match wall {
+                Side::Back => "back",
+                Side::Front => "front",
+                Side::Left => "left",
+                Side::Right => "right",
+            }),
+            (None, None) => format!("{name} is on the floor{} in {place}.", self.beside(thing.at, place, Some(name))),
+        }
+    }
+
+    /// Whom or what a spot on the floor is beside: the nearest, within a metre.
+    fn beside(&self, at: Spot, place: &str, but: Option<&str>) -> String {
+        let people = self.people.iter().filter(|(_, person)| person.place.as_deref() == Some(place)).map(|(name, person)| (name.as_str(), near(at, person.body.spot) - 0.2));
+        let things = self.standing(place).filter(|(_, thing)| thing.z < 0.6 && thing.size[2] > 0.25).map(|(name, thing)| (name, distance(at, thing)));
+        let nearest = things.chain(people).filter(|(name, far)| Some(*name) != but && *far < 1.).reduce(|a, b| if b.1 < a.1 - 0.02 { b } else { a });
+        nearest.map_or_else(String::new, |(name, _)| format!(" beside {name}"))
+    }
+
     fn by_what(&self, body: &Body, place: &str) -> String {
         let mut best: Option<(&str, f64, &Thing)> = None;
         for (name, thing) in self.standing(place) {
@@ -199,8 +231,10 @@ impl State {
             }
         }
         match best {
-            None => "in the open".to_owned(),
             Some((name, far, thing)) if far < 0.02 && body.z >= thing.size[2] * 0.4 => format!("on {name}"),
+            // Who is told to lie on the bed and lies beside it, is to be seen in the answer.
+            _ if body.pose != Pose::Stands && body.z < 0.1 => format!("on the floor{}", best.map_or_else(String::new, |(name, ..)| format!(" beside {name}"))),
+            None => "in the open".to_owned(),
             Some((name, ..)) => format!("at {name}"),
         }
     }

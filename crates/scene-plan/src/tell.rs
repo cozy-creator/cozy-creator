@@ -596,7 +596,8 @@ impl Teller {
                 self.kinds.push((name.clone(), kind.clone()));
             }
             let of = to.of.as_ref().map_or_else(String::new, |of| format!(" {of}"));
-            return Ok(format!("{name} is {}{of} in {place}.", to.at));
+            // Furniture is where it was put. What's small may have come to lie on something, or beside it.
+            return Ok(if kinds::carried(kind) { self.state.where_is(&name) } else { format!("{name} is {}{of} in {place}.", to.at) });
         }
         let Call::PutPerson { name, pose, facing: asked, .. } = call else { unreachable!("only what's put") };
         let (mut facing, aside) = self.facing(asked.as_ref());
@@ -724,7 +725,12 @@ impl Teller {
             Call::Go { facing, .. } | Call::Change { facing, .. } => facing.as_ref(),
             _ => None,
         };
-        Ok(format!("{}{aside}", self.said(&name, facing)))
+        let thing = match call {
+            Call::Take { thing, .. } | Call::Lay { thing, .. } => pick(&self.now().things, thing),
+            _ => None,
+        };
+        let lies = thing.map_or_else(String::new, |thing| format!("{} ", self.now().where_is(thing)));
+        Ok(format!("{lies}{}{aside}", self.said(&name, facing)))
     }
 
     fn called(&self, name: &str) -> String {

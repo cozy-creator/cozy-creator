@@ -32,6 +32,16 @@ fn gazeless(says: &str) -> String {
     format!("{before}{}", &after[after.find([',', '.']).unwrap_or(after.len())..])
 }
 
+/// Ours as the pattern would say it: it doesn't say where a thing is after it's taken, laid or put, and "at the basket" of who sits on the floor.
+fn plainer(ours: String, theirs: &str, one: &Value) -> String {
+    let ours = ours.replace(" on the floor beside ", " at ");
+    match one["name"].as_str().unwrap() {
+        "take" | "lay" if ours.ends_with(theirs) => theirs.to_owned(),
+        "put_thing" if !ours.starts_with("Not done") && ours.contains(one["args"]["name"].as_str().unwrap()) => theirs.to_owned(),
+        _ => ours,
+    }
+}
+
 /// A call as an edit of what's kept.
 fn kept(plan: &mut Plan, one: &Value) -> String {
     match plan.call(one["name"].as_str().unwrap(), one["args"].as_object().unwrap()) {
@@ -92,6 +102,7 @@ fn eighteen_stories_are_told_as_the_pattern_tells_them() {
         for (n, one) in story["calls"].as_array().unwrap().iter().enumerate() {
             let theirs = told(one["says"].as_str().unwrap());
             let ours = told(&kept(&mut plan, one));
+            let ours = plainer(ours, &theirs, one);
             // Put somewhere, too, they face whom they were told to, where the pattern names whoever else stands that way.
             let (ours, theirs) = match one["args"]["facing"].as_str() {
                 Some(facing) if one["name"] == "put_person" && ours.contains(&format!(", faces {facing}.")) => (gazeless(&ours), gazeless(&theirs)),
@@ -120,6 +131,7 @@ fn what_cannot_be_done_is_said_and_what_is_loosely_said_goes_through() {
         let mut plan = Plan::default();
         let last = one["calls"].as_array().unwrap().iter().map(|call| kept(&mut plan, call)).last().unwrap();
         let (ours, theirs) = (told(&last), told(one["last_says"].as_str().unwrap()));
+        let ours = plainer(ours, &theirs, one["calls"].as_array().unwrap().last().unwrap());
         // The same said otherwise, and what Calcifer says, which has the list.
         let theirs = match one["why"].as_str().unwrap() {
             "a thing put while the shot waits" => "door is at the left wall in Room, from the first picture on.".to_owned(),
@@ -193,7 +205,7 @@ fn what_qwen4_calls_leads_on() {
     assert_eq!(said, "Liv stands at pedestal in Gallery, faces vase. Liv is there from the first picture on. It's so from the beginning of shot a, which goes on.");
     let said = says("put_person", json!({"name": "Hugo", "place": "Gallery", "where": "behind", "of": "pedestal", "pose": "stands", "facing": "Liv"}));
     assert_eq!(said, "Hugo stands at pedestal in Gallery, faces Liv. It's so from the beginning of shot a, which goes on.");
-    assert_eq!(says("take", json!({"who": "Liv", "thing": "vase", "story": "Liv picks it up"})), "Liv stands at pedestal in Gallery, faces pedestal, holds vase.");
+    assert_eq!(says("take", json!({"who": "Liv", "thing": "vase", "story": "Liv picks it up"})), "Liv holds vase. Liv stands at pedestal in Gallery, faces pedestal, holds vase.");
     assert_eq!(says("take", json!({"who": "Liv", "thing": "vase", "story": "Liv has it"})), "Not done: Liv holds vase already.");
     assert!(says("close_shot", json!({})).starts_with("Nothing is open: a shot ends by itself as the next one begins."));
     assert!(says("shot", json!({"name": "b", "place": "Gallery", "seconds": 8, "begins": "goes on", "shows": ["Liv"], "size": "medium", "view": "any"})).starts_with("Shot b begins, the film is 16"));
@@ -229,4 +241,32 @@ fn an_opened_shot_that_is_gone_is_closed() {
         assert!(!said.starts_with("Not done"), "{name}: {said}");
         assert!(name == "who_is_where" || plan.open.is_none(), "{name}");
     }
+}
+
+/// Where something or somebody came to be is said from the worked-out places, not from the words of the call: Qwen4 put a bag "in front of Brandt",
+/// was told nothing of it, and never knew that it stood on the desk; and "lies at bed" was the floor.
+#[test]
+fn an_answer_says_where_it_is_now() {
+    let mut plan = Plan::default();
+    let mut says = |name: &str, args: Value| kept(&mut plan, &json!({"name": name, "args": args}));
+    says("new_place", json!({"name": "office", "kind": "room", "light": "night"}));
+    says("put_thing", json!({"name": "desk", "kind": "desk", "place": "office", "where": "in the middle"}));
+    says("put_thing", json!({"name": "bed", "kind": "bed", "place": "office", "where": "at the left wall"}));
+    assert_eq!(says("put_thing", json!({"name": "box", "kind": "small_box", "place": "office", "where": "on", "of": "desk"})), "box is on desk in office.");
+    assert_eq!(says("put_thing", json!({"name": "bag", "kind": "bag", "place": "office", "where": "held by", "of": "Samira"})), "Samira holds bag.");
+    assert_eq!(says("put_thing", json!({"name": "crate", "kind": "parcel", "place": "office", "where": "right of", "of": "bed"})), "crate is on the floor beside bed in office.");
+    says("put_person", json!({"name": "Samira", "place": "office", "where": "in front of", "of": "desk", "pose": "stands", "facing": "desk"}));
+    says("put_person", json!({"name": "Brandt", "place": "office", "where": "right of", "of": "Samira", "pose": "stands", "facing": "Samira"}));
+    says("shot", json!({"name": "a", "place": "office", "seconds": 15, "begins": "cut", "shows": ["Samira"], "size": "wide", "view": "any"}));
+    assert!(says("take", json!({"who": "Samira", "thing": "box", "story": "s"})).starts_with("Samira holds box. Samira stands"));
+    assert!(says("lay", json!({"who": "Samira", "thing": "box", "where": "in", "of": "bag", "story": "s"})).starts_with("box is in bag, which Samira holds. Samira stands"));
+    says("shot", json!({"name": "b", "place": "office", "seconds": 15, "begins": "cut", "shows": ["Samira"], "size": "wide", "view": "any"}));
+    let said = says("lay", json!({"who": "Samira", "thing": "bag", "where": "in front of", "of": "Brandt", "story": "s"}));
+    println!("{said}");
+    assert!(said.starts_with("bag is on the floor beside Brandt in office. Samira stands") || said.starts_with("bag is on desk in office. Samira stands"), "{said}");
+    let (_, held) = plan.scene().unwrap();
+    let after = &held.last().unwrap().worked.after.things.iter().find(|held| held.0 == "bag").unwrap().1.thing;
+    assert_eq!(said.contains("on the floor"), after.z < 0.05, "{said}, at {}", after.z);
+    let mut says = |name: &str, args: Value| kept(&mut plan, &json!({"name": name, "args": args}));
+    assert!(says("go", json!({"who": "Brandt", "where": "at", "of": "bed", "pose": "lies", "story": "s"})).starts_with("Brandt lies on bed in office"));
 }

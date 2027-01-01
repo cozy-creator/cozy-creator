@@ -160,10 +160,10 @@ async fn a_scene_is_told_through_the_functions() {
         ("new_place", json!({"name": "Kiosk", "kind": "small_room", "light": "grey morning"}), "Kiosk is there, empty."),
         ("put_thing", json!({"name": "counter", "kind": "counter", "place": "Kiosk", "where": "in the middle"}), "counter is in the middle in Kiosk."),
         ("put_person", json!({"name": "Orla", "place": "Kiosk", "where": "behind", "of": "counter", "pose": "stands", "facing": "us", "colour": "#c8b090"}), "Orla stands at counter in Kiosk, faces counter. Orla is there from the first picture on."),
-        ("put_thing", json!({"name": "umbrella", "kind": "umbrella", "place": "Kiosk", "where": "held by", "of": "Bastian"}), "umbrella is held by Bastian in Kiosk."),
+        ("put_thing", json!({"name": "umbrella", "kind": "umbrella", "place": "Kiosk", "where": "held by", "of": "Bastian"}), "Bastian holds umbrella."),
         ("shot", json!({"name": "He comes", "place": "Kiosk", "seconds": 10, "begins": "cut", "shows": ["Orla", "Bastian"], "size": "wide", "view": "any"}), "Shot He comes begins, the film is 10 of 14 seconds long. Bastian isn't in Kiosk now. The picture shows Orla's head, counter."),
         ("go", json!({"who": "Bastian", "where": "in front of", "of": "counter", "facing": "Orla", "story": "Bastian comes in"}), "Bastian stands at counter in Kiosk, faces Orla, holds umbrella."),
-        ("lay", json!({"who": "Bastian", "thing": "umbrella", "where": "on", "of": "counter", "story": "He lays the umbrella down"}), "Bastian stands at counter in Kiosk, faces Orla."),
+        ("lay", json!({"who": "Bastian", "thing": "umbrella", "where": "on", "of": "counter", "story": "He lays the umbrella down"}), "umbrella is on counter in Kiosk. Bastian stands at counter in Kiosk, faces Orla."),
     ];
     for (name, arguments, said) in calls {
         assert_eq!(call(name, arguments).await.as_deref(), Ok(said), "{name}");
