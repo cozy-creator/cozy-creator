@@ -99,11 +99,25 @@ impl<'g> Part<'g, '_> {
             let said = if flagship { said } else { b.scale_by(said, b.weight_tensor(&format!("mhc_alpha_{what}_{}", self.name), &[1], DType::F32)?)? };
             b.add(said, start)
         };
+        let mix = b.reshape(line("res", 2 * STREAMS, &[STREAMS, STREAMS])?, [rows, STREAMS, STREAMS])?;
         Ok(Read {
             x: b.gated_stream_sum(streams, line("pre", 0, &[STREAMS])?, 1.0)?,
             gate: line("post", STREAMS, &[STREAMS])?,
-            mix: b.reshape(line("res", 2 * STREAMS, &[STREAMS, STREAMS])?, [rows, STREAMS, STREAMS])?,
+            mix: if flagship { self.each_row_to_one(mix)? } else { mix },
         })
+    }
+
+    /// Logits whose rows sum to 1 each. Twenty rounds don't balance a matrix fully, so it matters where they begin: the Preview's with the
+    /// matrix as it is, the Flagship's here.
+    fn each_row_to_one(&self, mix: Value<'g>) -> Result<Value<'g>> {
+        let b = self.b;
+        let mut sums = (0..STREAMS).map(|i| b.slice(mix, 2, i, 1)).collect::<Result<Vec<_>>>()?;
+        // ln(e^x + e^y) = x + ln(1 + e^(y - x))
+        while let [x, y, ..] = sums[..] {
+            sums.drain(..2);
+            sums.push(b.add(x, b.softplus(b.subtract(y, x)?)?)?);
+        }
+        b.subtract(mix, b.expand(sums[0], b.shape(mix)?.as_slice())?)
     }
 
     fn write(&self, streams: Value<'g>, read: &Read<'g>, made: Value<'g>) -> Result<Value<'g>> {
