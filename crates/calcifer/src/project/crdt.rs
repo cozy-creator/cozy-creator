@@ -988,6 +988,10 @@ impl Document {
 
     /// Those of them that are `asked` for. A project is read with each change, so this looks through it where it stands and copies nothing.
     pub(super) fn purged_among(&self, asked: impl Fn(&String) -> bool) -> Result<BTreeSet<String>, Error> {
+        // A moment that a chat was shown goes with the film it's from, so that's looked for too.
+        let moments = self.moments_shown(&asked);
+        let only = asked;
+        let asked = |file: &String| only(file) || moments.iter().any(|(_, film)| film == file);
         let (mut purged, mut media, mut used) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
         // What chats saw: those that are gone, and the others.
         let (mut saw, mut seen) = (BTreeSet::new(), Vec::new());
@@ -1031,7 +1035,18 @@ impl Document {
         if !media.is_empty() {
             purged.extend(self.unnamed_by_edits(media)?);
         }
+        let with_it: BTreeSet<String> = moments.iter().filter(|(_, film)| purged.contains(film)).map(|(moment, _)| moment.clone()).collect();
+        let named = named_in_values(&used, &with_it);
+        purged.extend(with_it.into_iter().filter(|moment| !named.contains(super::folder::prefix_of(moment))));
+        purged.retain(|file| only(file));
         Ok(purged)
+    }
+
+    /// The moments that chats were shown, of those `asked` for, each with its film (`Looked::of`).
+    fn moments_shown(&self, asked: &impl Fn(&String) -> bool) -> BTreeSet<(String, String)> {
+        let text = |file: &Value, field: &str| file[field].as_str().map(str::to_owned);
+        let chats = record_entries(&self.projection, "assets").filter_map(|(_, row)| object(row, "versions")).flat_map(Map::values).filter_map(|version| version["turn"]["did"].as_object());
+        chats.flat_map(Map::values).filter_map(|did| Some((text(&did["file"], "sha256")?, text(&did["file"], "of")?))).filter(|(moment, _)| asked(moment)).collect()
     }
 
     /// The files that `takes`, by their ids, have now or had before: a picture kept with one stays its file when another takes its place.
