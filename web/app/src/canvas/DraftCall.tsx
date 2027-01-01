@@ -57,7 +57,7 @@ function RewrittenCall({ name, view, words, model }: { name: string; view: NodeR
   const writing = presentation.phase === "enhancing" || presentation.phase === "queued"
   const state: CallState | undefined = writing
     ? { is: "writing", says: presentation.phase === "queued" ? "Waits for Qwen4" : "Qwen4 is writing it" }
-    : !off && !aside && !rewrite && stale ? { is: "old", says: "Your words have changed since" } : undefined
+    : !off && !aside && !rewrite && stale ? { is: "old", says: "Written anew at the render" } : undefined
   const prompt = off ? words : rewrite || stale
   const of = (ids: readonly string[], item: FocusReferenceItem) => ids.find((id) => nameKey(id) === nameKey(item.targetName) || nameKey(id).startsWith(`${nameKey(item.targetName)}.`))
   return (

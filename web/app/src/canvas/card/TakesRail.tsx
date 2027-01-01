@@ -16,7 +16,7 @@ import { onlyHere } from "../pageFiles"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
-import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
+import { activeTakeOf, makingShape, shownOf, takeScope, toolName, valuesOf, viewedFailedVersion, watched } from "../shown"
 import type { NodeRecord } from "../state"
 import { projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
@@ -215,8 +215,10 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
           if (item.kind === "draft") {
             const { draft } = item
             const isSelected = Boolean(onWords) && !watch && activeDraftId === draft.id
-            const summary = draftPromptSummary(draft, asset, tools)
-            const toolLabel = draftToolLabel(draft.tool ?? asset.tool ?? null, tools)
+            // The open one is what the box says: its own copy is from when it was last written here.
+            const says = activeDraftId === draft.id ? { ...draft, tool: asset.tool ?? null, fields: valuesOf(view) } : draft
+            const summary = draftPromptSummary(says, asset, tools)
+            const toolLabel = draftToolLabel(says.tool ?? asset.tool ?? null, tools)
             const canDiscard = drafts.length > 1 || hasNonDraftTakes
             const versionTag = `v${draft.number}`
             return (

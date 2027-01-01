@@ -2,7 +2,7 @@ import { expect, type Page, test } from "@playwright/test"
 import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_MODEL, VIDEO_TOOL } from "./harness"
 import { buildVideoShotYaml } from "./video-verify"
 
-const OUTDATED = "Your words have changed since"
+const OUTDATED = "Written anew at the render"
 const OTHER_IMAGE_MODEL = "qwen-image-2"
 const WAITS = "This mentions a box that isn't made yet. Your prompt is rewritten once it is."
 
@@ -155,6 +155,7 @@ test("the full text says who wrote it, and when it's out of date", async ({ page
     const status = await page.evaluate(async ([to, body]) => (await fetch(to, { method: "POST", headers: { "content-type": "application/json" }, body })).status, [url().replace(/assets\/[^/]+$/, "functions/write_box"), JSON.stringify({ arguments: given })])
     expect(status).toBe(200)
     await expect(prompt).toHaveText(given.fields.prompt)
+    await expect(page.locator("[data-take-draft].on")).toContainText("A wooden boat")
     await expect(words).toContainText("A wooden boat drifts past the quay at dusk.")
     await expect(title).toHaveText("for MiniMax H3, written by the assistant")
     // It holds, so it stays as the page asks ahead for a rewrite, and no line says that it's old.

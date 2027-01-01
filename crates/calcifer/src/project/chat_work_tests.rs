@@ -1586,6 +1586,13 @@ fn a_box_says_who_wrote_its_full_text_and_whether_it_holds() {
         let (target, payload) = tokio::time::timeout(Duration::from_secs(60), first_run(&chat.api, &chat.project)).await.unwrap();
         assert!(target.contains(IMAGE), "nothing rewrites it: {target}");
         assert_eq!(payload["prompt"]["text"].as_str().or(payload["prompt"].as_str()), Some(full), "{payload}");
+        // A render that names who rewrites it gets that, also where the rewriter is the assistant's own model.
+        super::render(&chat.api, &chat.project.id, serde_json::from_value(json!({"names": ["Boat"], "on": ["rental"], "join": false, "rewriter": "qwen4"})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while first_run(&chat.api, &chat.project).await.0.contains(IMAGE) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("nothing rewrites it");
         let read = chat.asks(reqwest::Method::GET, "assets/shot_1", json!({})).await.1;
         assert_eq!(read.get("asset").unwrap_or(&read).get("full"), None, "none is written");
         chat.api.down().await.unwrap();
@@ -2685,7 +2692,7 @@ fn an_edit_reaches_the_full_text_and_leaves_the_short_one() {
         // One that a person's own words have left behind is written anew: no edit makes it hold again.
         chat.edits("Table", json!({"fields": {"prompt": "<shot_1> at a table, in a hat."}})).await;
         let did = chat.does("Of elm", &[edit("Table", "a pine table", "an elm table"), ("read_box", json!({"name": "Table"}))]).await;
-        assert!(did[0].failed && did[0].output.contains("from before its words changed") && !did[1].output.contains("pine"), "{did:?}");
+        assert!(did[0].failed && did[0].output.contains("isn't sent as things stand") && !did[1].output.contains("pine"), "{did:?}");
         assert_eq!(now(&chat, "Table"), (json!("<shot_1> at a table, in a hat."), None));
         let did = chat.does("In full", &[("write_box", json!({"name": "Table", "expanded": "<shot_1> in a hat at an elm table."}))]).await;
         assert!(!did[0].failed, "{did:?}");
