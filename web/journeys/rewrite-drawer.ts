@@ -2,7 +2,7 @@ import { expect, type Page, test } from "@playwright/test"
 import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_MODEL, VIDEO_TOOL } from "./harness"
 import { buildVideoShotYaml } from "./video-verify"
 
-const OUTDATED = "Written anew at the render"
+const OUTDATED = "Not sent: written anew at the render"
 const OTHER_IMAGE_MODEL = "qwen-image-2"
 const WAITS = "This mentions a box that isn't made yet. Your prompt is rewritten once it is."
 
