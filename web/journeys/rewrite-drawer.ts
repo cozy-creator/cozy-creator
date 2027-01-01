@@ -128,7 +128,20 @@ test("the full text says who wrote it, and when it's out of date", async ({ page
   const scratch = createScratchProject("who_wrote_it")
   try {
     runCozy(["apply", "-f", "-"], scratch.projectDir, buildVideoShotYaml("shot", VIDEO_MODEL, "", 12345).yaml)
-    const { asked, patch, url, prompt, words, refresh, state, title } = await open(page, scratch)
+    const { asked, patch, url, drawer, prompt, words, refresh, state, title } = await open(page, scratch)
+    /** Nothing in its head lies over anything else there. */
+    const apart = async () => {
+      const over = await drawer.locator(".fc-head").evaluate((head) => {
+        const parts = [...head.querySelectorAll(".fc-toggle > b, .fc-toggle > .muted, .fc-state, :scope > button:not(.fc-toggle)")]
+        const boxes = parts.map((part) => {
+          const words = document.createRange()
+          words.selectNodeContents(part)
+          return { says: part.textContent || part.ariaLabel, at: words.getBoundingClientRect() }
+        })
+        return boxes.flatMap((a, i) => boxes.slice(i + 1).filter((b) => a.at.left < b.at.right && b.at.left < a.at.right && a.at.top < b.at.bottom && b.at.top < a.at.bottom).map((b) => `${a.says} / ${b.says}`))
+      })
+      expect(over).toEqual([])
+    }
     await prompt.click()
     await page.keyboard.type("A red lighthouse at noon.")
     await expect(words).toHaveText(/^Rewrite \d+\./)
@@ -148,16 +161,20 @@ test("the full text says who wrote it, and when it's out of date", async ({ page
     await expect.poll(() => asked.length).toBeGreaterThan(before)
     await expect(words).toContainText("A wooden boat drifts past the quay at dusk.")
     await expect(state).toHaveCount(0)
+    await apart()
     await shots.snap(page, "by_the_assistant")
 
     await patch({ aspect_ratio: "9:16" })
     await expect(state).toHaveText(OUTDATED)
-    await expect(title).toHaveText("for MiniMax H3, written by the assistant")
+    await expect(title).toHaveText("for MiniMax H3")
+    await apart()
     await shots.snap(page, "out_of_date")
     await refresh.click()
     await expect(words).toHaveText(/^Rewrite \d+\./)
     await expect(title).toHaveText("for MiniMax H3, written by Qwen4")
     await expect(state).toHaveCount(0)
+    await apart()
+    await shots.snap(page, "in_a_narrow_panel")
     health.assertClean("at the end")
   } finally {
     await page.close()

@@ -64,7 +64,7 @@ function RewrittenCall({ name, view, words, model }: { name: string; view: NodeR
     <Call
       name={name}
       view={view}
-      title={`for ${model}${off ? ", as you wrote it" : by ? `, written by ${by}` : ""}`}
+      title={`for ${model}${off ? ", as you wrote it" : by && !state ? `, written by ${by}` : ""}`}
       state={state}
       prompt={prompt || undefined}
       sections={sectionsOf(prompt)}
