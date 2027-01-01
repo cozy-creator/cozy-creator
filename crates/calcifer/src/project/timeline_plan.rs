@@ -780,12 +780,12 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
 impl Work {
     /// Written, in its caller's act: all of it, or none.
     pub(super) fn write(&self, project: &Arc<Project>) -> Result<(), Error> {
-        self.worked.write(project)
+        self.worked.write(project)?;
+        self.expanded.iter().try_for_each(|(name, short, full)| vlm_routes::keep_expansion(&project.folder, name, short, full).map(drop))
     }
 
     /// What follows its write, once that has committed.
     pub(super) async fn done(self, api: &Arc<Api>, project: &Arc<Project>) -> Result<(), Error> {
-        self.worked.done(api, project).await?;
-        self.expanded.iter().try_for_each(|(name, short, full)| vlm_routes::keep_expansion(&project.folder, name, short, full).map(drop))
+        self.worked.done(api, project).await.map(drop)
     }
 }

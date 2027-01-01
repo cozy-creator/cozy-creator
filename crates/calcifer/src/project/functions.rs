@@ -469,8 +469,12 @@ impl Doing {
             (kept.wanted)()?;
             match &then {
                 Then::Read | Then::Render { .. } | Then::Undo { .. } => {}
-                Then::Write { name, worked, .. } => {
+                Then::Write { name, worked, expanded } => {
                     worked.write(project)?;
+                    // With its box: the answer says that it's kept, and the next call may be its render.
+                    if let Some((short, full)) = expanded {
+                        super::vlm_routes::keep_expansion(folder, name, short, full)?;
+                    }
                     let (id, etag) = folder.reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?.unwrap_or_default();
                     did.made = vec![Made { box_id: id.clone(), name: name.clone(), takes: vec![] }];
                     did.saw = Some(Saw { name: name.clone(), id, etag, rev: None });
@@ -492,10 +496,7 @@ impl Doing {
             (kept.came)(Came::Did(did.clone()))
         })?;
         let followed = match then {
-            Then::Write { name, worked, expanded } => match worked.done(api, project).await {
-                Ok(_) => expanded.map_or(Ok(()), |(short, full)| super::vlm_routes::keep_expansion(folder, &name, &short, &full).map(drop)),
-                Err(error) => Err(error),
-            },
+            Then::Write { worked, .. } => worked.done(api, project).await.map(drop),
             Then::Plan(work) => work.done(api, project).await,
             _ => Ok(()),
         };
