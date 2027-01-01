@@ -194,12 +194,13 @@ fn pictures_outside(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>, J
 
 /// A project full of pictures is encrypted while Cozy still draws their thumbnails: it goes through, they're drawn inside its store, and none
 /// lies outside. A thumbnail that lies there goes as the project is opened, and nothing else does.
-fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
-    const PICTURES: usize = 120;
+async fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
+    const PICTURES: usize = 60;
     let mut scratch = ScratchProject::allocate("j1_pictures", runner.env().clone(), config.keep_on_failure)?;
     let (at, pass) = (scratch.path.to_string_lossy().into_owned(), scratch.write_support_file("pass.txt", &random_hex(16))?.to_string_lossy().into_owned());
-    runner.run_json("new, unencrypted", &["new", &at, "--unencrypted", "--no-open", "--json"], &scratch.support_dir)?;
-    let drawn = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=4000x3000", "-frames:v", &PICTURES.to_string()]).arg(scratch.support_dir.join("p%03d.png")).status()?;
+    let made = runner.run_json("new, unencrypted", &["new", &at, "--unencrypted", "--no-open", "--json"], &scratch.support_dir)?;
+    let id = made["id"].as_str().unwrap_or_default();
+    let drawn = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=8000x6000", "-compression_level", "1", "-frames:v", &PICTURES.to_string()]).arg(scratch.support_dir.join("p%03d.png")).status()?;
     if !drawn.success() { return Err(JourneyError::Assertion("ffmpeg made no pictures".into())); }
     let boxes: String = (1..=PICTURES).map(|n| format!("p{n}:\n  kind: image\n  takes:\n    - file: {}\n", scratch.support_dir.join(format!("p{n:03}.png")).display())).collect();
     runner.run_ok_stdin("bring in many pictures", &["apply", "-f", "-", "--json"], &scratch.path, &boxes)?;
@@ -208,10 +209,19 @@ fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner) -> Re
     let changed = runner.run_json("encrypt it", &["vault", "encrypt", "--passphrase-file", &pass, "--json"], &scratch.path)?;
     let status = runner.run_json("where it's open", &["vault", "status", "--json"], &scratch.path)?;
     let view = std::path::PathBuf::from(status["view"].as_str().ok_or_else(|| JourneyError::Assertion(format!("no view: {status}, {changed}")))?);
-    super::j8_rental_disk::until("all thumbnails, in the store", || {
-        // Asked for as a page does: what a change of storage broke off is drawn then.
-        Ok(std::fs::read_dir(view.join(".thumbs")).into_iter().flatten().flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).count() >= PICTURES)
-    })?;
+    // Asked for as a page does: what a change of storage cut short is drawn then.
+    let ((url, token), http) = (calcifer(runner)?, http_client()?);
+    let pictures = std::fs::read_dir(view.join("files"))?.flatten().filter_map(|file| file.path().file_stem().map(|hex| hex.to_string_lossy().into_owned())).collect::<Vec<_>>();
+    if pictures.len() != PICTURES { return Err(JourneyError::Assertion(format!("{} of {PICTURES} pictures are in the encrypted project", pictures.len()))); }
+    for hex in &pictures {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let answer = http.get(format!("{url}/v1/projects/{id}/thumbs/{hex}")).bearer_auth(&token).send().await.map_err(|e| JourneyError::Assertion(e.to_string()))?;
+            if answer.status() == 200 { break; }
+            if answer.status() != 202 || std::time::Instant::now() > until { return Err(JourneyError::Assertion(format!("a thumbnail didn't come: {}", answer.status()))); }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
     let found = pictures_outside(&scratch.path)?;
     if !found.is_empty() { return Err(JourneyError::Assertion(format!("{} pictures lie outside the project's store: {:?}", found.len(), &found[..found.len().min(3)]))); }
 
@@ -226,7 +236,7 @@ fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner) -> Re
 }
 
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
-    encrypted_among_thumbnails(config, runner)?;
+    encrypted_among_thumbnails(config, runner).await?;
     let mut scratch = ScratchProject::allocate("j1_vault", runner.env().clone(), config.keep_on_failure)?;
     let proj_str = scratch.path.to_string_lossy().into_owned();
     let pass1_text = format!("cozy-j1-pass1-{}", random_hex(8));
