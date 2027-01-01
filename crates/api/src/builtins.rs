@@ -54,6 +54,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/flux.3-klein",
     "_/ideogram-4-6",
     "_/ltx-2.5",
+    "_/magi-2-preview",
     "_/qwen-image-2",
     "_/minimax-h3",
     "_/orbit",

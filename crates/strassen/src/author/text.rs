@@ -136,6 +136,8 @@ pub struct TextEncode<'a> {
     pub pad_to: Option<u32>,
     pub max_tokens: Option<u32>,
     pub overflow: Overflow,
+    /// Characters that are read one by one, whatever the tokenizer would join them to.
+    pub alone: &'static [(char, char)],
 }
 
 impl<'a> TextEncode<'a> {
@@ -158,6 +160,7 @@ impl<'a> TextEncode<'a> {
             pad_to: None,
             max_tokens: None,
             overflow: Overflow::Truncate,
+            alone: &[],
         }
     }
 
@@ -177,6 +180,7 @@ impl<'a> TextEncode<'a> {
             pad_to: None,
             max_tokens: None,
             overflow: Overflow::Truncate,
+            alone: &[],
         }
     }
 
@@ -226,6 +230,27 @@ impl<'a> TextEncode<'a> {
         self
     }
 
+    /// Every character of these ranges is split off by itself before the tokenizer's own rule, as an extra `Split(…, "isolated")` in
+    /// front of a Hugging Face pre-tokenizer does.
+    pub fn with_chars_alone(mut self, ranges: &'static [(char, char)]) -> Self {
+        self.alone = ranges;
+        self
+    }
+
+    /// `text` in the pieces that the tokenizer reads apart.
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = &'a str> {
+        let alone = self.alone;
+        let is_alone = move |c: char| alone.iter().any(|(from, to)| (*from..=*to).contains(&c));
+        let mut rest = self.text;
+        std::iter::from_fn(move || {
+            let first = rest.chars().next()?;
+            let end = if is_alone(first) { first.len_utf8() } else { rest.find(is_alone).unwrap_or(rest.len()) };
+            let (piece, after) = rest.split_at(end);
+            rest = after;
+            Some(piece)
+        })
+    }
+
     /// Exact ordered content digests of all attached reference media items.
     /// Swapping `media[0]` and `media[1]` changes both `reference_digests()` and
     /// `conditioning_digest(...)` (`cr-444` Spec #2).
@@ -245,6 +270,9 @@ impl<'a> TextEncode<'a> {
         h.update(backend_id.as_bytes());
         h.update(&(self.text.len() as u64).to_le_bytes());
         h.update(self.text.as_bytes());
+        for (from, to) in self.alone {
+            h.update(&[u32::from(*from).to_le_bytes(), u32::from(*to).to_le_bytes()].concat());
+        }
         h.update(&(self.media.len() as u64).to_le_bytes());
         for (idx, item) in self.media.iter().enumerate() {
             h.update(&(idx as u64).to_le_bytes());

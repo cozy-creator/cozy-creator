@@ -32,6 +32,7 @@ pub(crate) mod experts;
 pub mod gguf;
 mod held;
 mod keep;
+mod magi_2;
 pub(crate) mod lora;
 pub(crate) mod order;
 pub mod remote;
@@ -931,9 +932,10 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     set.read_ahead(|_, t| small(t) && read(t))?;
     let as_is = req.converter == Some(AS_IS);
     // Transformers' stacked experts as three banks a layer (`experts`), before any table reads the keys.
-    let mut split = false;
+    let (mut split, mut magi_2) = (false, false);
     if !as_is {
         carriers::fold(&mut set)?;
+        magi_2 = magi_2::split(&mut set);
         let experts = experts::split(&mut set)?;
         if let Some(warning) = experts.warning() {
             progress(&warning, 0, 0);
@@ -955,6 +957,7 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         false => recognized.formats(tables),
     };
     formats.extend(split.then(|| experts::FORMAT.to_owned()));
+    formats.extend(magi_2.then(|| magi_2::FORMAT.to_owned()));
     // The source's own Diffusers or Transformers layout is canonical by definition.
     let canonical = set.plain.iter().any(|p| {
         let (folder, name) = p.path.rsplit_once('/').unwrap_or(("", &p.path));

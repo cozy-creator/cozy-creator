@@ -68,6 +68,7 @@ export type ModelTarget =
   | "ideogram-4-6/image"
   | "ideogram-4-6/quantize"
   | "ltx-2.5/generate"
+  | "magi-2-preview/generate"
   | "minimax-h3/edit"
   | "minimax-h3/fl2va_segment"
   | "minimax-h3/generate"
@@ -136,6 +137,9 @@ export const MODEL_TARGETS = {
   },
   ltx_2_5: {
     generate: "ltx-2.5/generate",
+  },
+  magi_2_preview: {
+    generate: "magi-2-preview/generate",
   },
   minimax_h3: {
     edit: "minimax-h3/edit",
@@ -375,6 +379,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     function: "generate",
     title: "LTX 2.5",
     summary: "LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds.",
+    runtime: "strassen",
+    output: "video",
+    internal: false,
+    aliases: [],
+  },
+  "magi-2-preview/generate": {
+    target: "magi-2-preview/generate",
+    package: "magi-2-preview",
+    function: "generate",
+    title: "MAGI-2 Preview",
+    summary: "MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -965,6 +980,14 @@ export interface Ltx25GenerateRequest {
   seed?: number | null;
   /** Read through an adapter that was trained for it, and that says how much smaller the clip has to be. */
   guide?: ModelMediaInput | null;
+}
+
+/** Request payload for `magi-2-preview/generate`: MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow. */
+export interface Magi2PreviewGenerateRequest {
+  prompt?: ModelPromptInput;
+  duration_s?: number;
+  aspect_ratio?: string | null;
+  seed?: number | null;
 }
 
 /** Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture. */
@@ -1561,6 +1584,7 @@ export interface ModelRequestMap {
   "ideogram-4-6/image": Ideogram46ImageRequest;
   "ideogram-4-6/quantize": Ideogram46QuantizeRequest;
   "ltx-2.5/generate": Ltx25GenerateRequest;
+  "magi-2-preview/generate": Magi2PreviewGenerateRequest;
   "minimax-h3/edit": MinimaxH3EditRequest;
   "minimax-h3/fl2va_segment": MinimaxH3Fl2vaSegmentRequest;
   "minimax-h3/generate": MinimaxH3GenerateRequest;
@@ -1667,6 +1691,9 @@ export interface CozyModels {
   readonly ltx_2_5: {
     readonly generate: <TJson = JsonValue>(input?: Ltx25GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly magi_2_preview: {
+    readonly generate: <TJson = JsonValue>(input?: Magi2PreviewGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly minimax_h3: {
     readonly edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly fl2va_segment: <TJson = JsonValue>(input: MinimaxH3Fl2vaSegmentRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1760,6 +1787,9 @@ export function createModels(client: CozyClient): CozyModels {
     },
     ltx_2_5: {
       generate: <TJson = JsonValue>(input?: Ltx25GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("ltx-2.5/generate", { ...options, input: toRawInput(input) }),
+    },
+    magi_2_preview: {
+      generate: <TJson = JsonValue>(input?: Magi2PreviewGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("magi-2-preview/generate", { ...options, input: toRawInput(input) }),
     },
     minimax_h3: {
       edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/edit", { ...options, input: toRawInput(input) }),

@@ -71,6 +71,7 @@ ModelTarget: TypeAlias = Literal[
     "ideogram-4-6/image",
     "ideogram-4-6/quantize",
     "ltx-2.5/generate",
+    "magi-2-preview/generate",
     "minimax-h3/edit",
     "minimax-h3/fl2va_segment",
     "minimax-h3/generate",
@@ -128,6 +129,7 @@ IDEOGRAM_4_6_GENERATE: Final[Literal["ideogram-4-6/generate"]] = "ideogram-4-6/g
 IDEOGRAM_4_6_IMAGE: Final[Literal["ideogram-4-6/image"]] = "ideogram-4-6/image"
 IDEOGRAM_4_6_QUANTIZE: Final[Literal["ideogram-4-6/quantize"]] = "ideogram-4-6/quantize"
 LTX_2_5_GENERATE: Final[Literal["ltx-2.5/generate"]] = "ltx-2.5/generate"
+MAGI_2_PREVIEW_GENERATE: Final[Literal["magi-2-preview/generate"]] = "magi-2-preview/generate"
 MINIMAX_H3_EDIT: Final[Literal["minimax-h3/edit"]] = "minimax-h3/edit"
 MINIMAX_H3_FL2VA_SEGMENT: Final[Literal["minimax-h3/fl2va_segment"]] = "minimax-h3/fl2va_segment"
 MINIMAX_H3_GENERATE: Final[Literal["minimax-h3/generate"]] = "minimax-h3/generate"
@@ -185,6 +187,7 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     IDEOGRAM_4_6_IMAGE,
     IDEOGRAM_4_6_QUANTIZE,
     LTX_2_5_GENERATE,
+    MAGI_2_PREVIEW_GENERATE,
     MINIMAX_H3_EDIT,
     MINIMAX_H3_FL2VA_SEGMENT,
     MINIMAX_H3_GENERATE,
@@ -398,6 +401,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "function": "generate",
         "title": "LTX 2.5",
         "summary": "LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds.",
+        "runtime": "strassen",
+        "output": "video",
+        "internal": False,
+        "aliases": (),
+    },
+    MAGI_2_PREVIEW_GENERATE: {
+        "target": MAGI_2_PREVIEW_GENERATE,
+        "package": "magi-2-preview",
+        "function": "generate",
+        "title": "MAGI-2 Preview",
+        "summary": "MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -1062,6 +1076,15 @@ class Ltx25GenerateRequest(TypedDict, total=False):
     resolution: Literal["540p", "720p", "1080p"]
     seed: int | None
     guide: MediaInput | None
+
+
+class Magi2PreviewGenerateRequest(TypedDict, total=False):
+    """Request payload for `magi-2-preview/generate`: MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow."""
+
+    prompt: PromptInput
+    duration_s: float
+    aspect_ratio: str | None
+    seed: int | None
 
 
 class MinimaxH3EditRequest(TypedDict, total=False):
@@ -2415,6 +2438,46 @@ class Ltx25Models:
         """Invoke `ltx-2.5/generate`."""
         return self._client.run(
             LTX_2_5_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Magi2PreviewModels:
+    """Typed endpoint helpers for `_/magi-2-preview`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Magi2PreviewGenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `magi-2-preview/generate`."""
+        return self._client.run(
+            MAGI_2_PREVIEW_GENERATE,
             request,
             project=project,
             on=on,
@@ -3810,6 +3873,7 @@ class CozyModels:
         self.flux_3_klein: Final[Flux3KleinModels] = Flux3KleinModels(client)
         self.ideogram_4_6: Final[Ideogram46Models] = Ideogram46Models(client)
         self.ltx_2_5: Final[Ltx25Models] = Ltx25Models(client)
+        self.magi_2_preview: Final[Magi2PreviewModels] = Magi2PreviewModels(client)
         self.minimax_h3: Final[MinimaxH3Models] = MinimaxH3Models(client)
         self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
         self.orbit: Final[OrbitModels] = OrbitModels(client)
@@ -3878,6 +3942,7 @@ __all__: list[str] = [
     "LTX_2_5_GENERATE",
     "Ltx25GenerateRequest",
     "Ltx25Models",
+    "MAGI_2_PREVIEW_GENERATE",
     "MINIMAX_H3_EDIT",
     "MINIMAX_H3_FL2VA_SEGMENT",
     "MINIMAX_H3_GENERATE",
@@ -3889,6 +3954,8 @@ __all__: list[str] = [
     "MINIMAX_H3_RETAKE",
     "MINIMAX_H3_UPSCALE",
     "MODEL_SPECS",
+    "Magi2PreviewGenerateRequest",
+    "Magi2PreviewModels",
     "MediaInput",
     "MinimaxH3EditRequest",
     "MinimaxH3Fl2vaSegmentRequest",
