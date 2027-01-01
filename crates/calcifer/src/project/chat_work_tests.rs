@@ -2661,7 +2661,7 @@ fn a_stopped_question_leaves_the_renders_before_it() {
     });
 }
 
-/// A film's shots are made without asking, rendered by its Timeline's name: all that have no take yet and none on its way. What its person has said yes
+/// A film and its shots are made without asking, rendered by its Timeline's name: all that have no take yet and none on its way. What its person has said yes
 /// to takes of doesn't ask again, also after a message in between; another box does. The Timeline says how far each shot is.
 #[test]
 fn a_film_is_made_without_asking() {
@@ -2708,6 +2708,7 @@ fn a_film_is_made_without_asking() {
             super::assistant::unasked(&chat.api, &chat.project, "assistant", &id_of(answer), &wants).unwrap()
         };
         assert!(unasked(&chat, 1, "Two", 1) && unasked(&chat, 1, "shot_1", 1) && !unasked(&chat, 1, "shot_2", 1));
+        assert!(unasked(&chat, 1, "Storm", 1), "the film is put together, however much was made before");
         chat.project.folder.update_lock(|lock| lock.asset_mut("assistant", "text").list(super::chat_tests::turn(9, 9, Some(1), "Make it darker"))).unwrap();
         assert!(unasked(&chat, 9, "shot_1", 5) && !unasked(&chat, 9, "shot_2", 5), "a message in between is no end of it");
 

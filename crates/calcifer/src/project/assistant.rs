@@ -147,14 +147,14 @@ pub(super) fn looking(folder: &Folder, at: &LookedAt) -> Result<String, Error> {
 }
 
 /// Whether chat `name` may do the render that `wants` describes, for the message that answer `answer` belongs to, without asking: it's the assistant's, a
-/// machine is ready, and with those it has started for it they aren't many, or its person has said yes to takes of all these boxes already. The shots of
-/// a film don't count: whoever wants the film wants them.
+/// machine is ready, and with those it has started for it they aren't many, or its person has said yes to takes of all these boxes already. A film and its
+/// shots don't count: whoever wants the film wants them, and wants it put together.
 pub(super) fn unasked(api: &Arc<Api>, project: &Project, name: &str, answer: &str, wants: &Wants) -> Result<bool, Error> {
     if !is(&project.folder, name)? {
         return Ok(false);
     }
     let written = project.folder.written()?;
-    let counts = |name: &str| super::timeline_plan::films_of(&written, name).is_empty();
+    let counts = |name: &str| super::timeline_plan::films_of(&written, name).is_empty() && !written.get(name).is_some_and(super::timeline_plan::is_timeline);
     let more: usize = wants.takes.iter().filter(|(name, _)| counts(name)).map(|(_, n)| *n as usize).sum();
     let few = project.folder.reading_lock(|lock| {
         let Some(line) = lock.asset(name).and_then(|held| Some(chat::line(held, held.by_id(answer)?).0)) else { return false };
