@@ -46,6 +46,7 @@ fn proofs() -> Vec<Proof> {
                         _ => Pose::Stands,
                     },
                     look: None,
+                    front: None,
                 }),
             })
             .collect(),
@@ -141,7 +142,7 @@ fn it_draws_what_the_javascript_pattern_draws() {
 }
 
 fn stands(at: [f64; 2], turn: f64) -> Stance {
-    Stance { room: 0, at, z: 0., turn, pose: Pose::Stands, look: None }
+    Stance { room: 0, at, z: 0., turn, pose: Pose::Stands, look: None, front: None }
 }
 
 fn person(steps: Vec<Step>) -> Person {

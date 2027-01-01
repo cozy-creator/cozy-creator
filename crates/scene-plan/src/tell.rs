@@ -196,12 +196,59 @@ impl Teller {
         pick(&self.state.people, name).is_some() || pick(&self.state.things, name).is_some()
     }
 
+    /// Somebody, or a thing that's in `place`.
+    fn is_near(&self, name: &str, place: &str) -> bool {
+        pick(&self.state.people, name).is_some() || pick(&self.state.things, name).is_some_and(|thing| self.state.place_of(thing) == Some(place))
+    }
+
+    /// "In front of" without whom or what means whom they face.
+    fn by_whom(&self, to: &Where, facing: Option<&String>) -> Where {
+        let of = facing.filter(|facing| to.of.is_none() && self.is_there(facing) && ["at", "in front of", "behind", "left of", "right of"].contains(&to.at.as_str()));
+        Where { at: to.at.clone(), of: to.of.clone().or_else(|| of.cloned()) }
+    }
+
+    /// Who is put behind a counter or a desk that stands at the wall gets a way there: it moves into the room with what's on it, and what stands free
+    /// before it makes room, as long as nobody has seen the place.
+    fn off_the_wall(&mut self, of: Option<&String>, place: &str) {
+        let Some(name) = of.and_then(|of| pick(&self.state.things, of)).map(str::to_owned) else { return };
+        let Some(Kept { place: Some(there), thing: board }) = found(&self.state.things, &name).cloned() else { return };
+        let Some(wall) = board.wall.filter(|_| there == place && board.size[2] <= 1.25 && kinds::board(self.kind(&name))) else { return };
+        if self.shots.iter().chain(&self.current).any(|shot| shot.place == place) {
+            return;
+        }
+        let (i, way) = match wall {
+            Side::Back => (1, -1.),
+            Side::Front => (1, 1.),
+            Side::Left => (0, 1.),
+            Side::Right => (0, -1.),
+        };
+        let reach = board.size[0].max(board.size[1]) / 2.;
+        let on = |thing: &Thing| thing.held.is_none() && (thing.z - board.size[2]).abs() < 0.1 && (0..2).all(|i| (thing.at[i] - board.at[i]).abs() < reach);
+        let here = |kept: &Kept| kept.place.as_deref() == Some(place) && kept.thing.held.is_none();
+        let now = board.at[i] + way * 0.8;
+        let least = |thing: &Thing| 0.6 - (way * (thing.at[i] - now) - thing.halves()[i] - board.halves()[i]);
+        let free = |held: &str, kept: &Kept| held != name && here(kept) && kept.thing.wall.is_none() && !on(&kept.thing);
+        let need = self.state.things.iter().filter(|(held, kept)| free(held, kept) && kept.thing.z < 0.1 && kept.thing.size[2] > 0.3).map(|(_, kept)| least(&kept.thing)).fold(0., f64::max).min(0.8);
+        for (held, kept) in &mut self.state.things {
+            if *held == name {
+                (kept.thing.at[i], kept.thing.wall) = (now, None);
+            } else if here(kept) && on(&kept.thing) {
+                kept.thing.at[i] += way * 0.8;
+            } else if free(held, kept) {
+                kept.thing.at[i] += way * need;
+            }
+        }
+        for (_, person) in self.state.people.iter_mut().filter(|(_, person)| person.place.as_deref() == Some(place)) {
+            person.body.spot[i] += way * need;
+        }
+    }
+
     /// Somebody new is nowhere at first.
     fn person(&mut self, name: &str) -> String {
         if let Some(known) = pick(&self.state.people, name) {
             return known.to_owned();
         }
-        let body = Body { spot: [0.; 2], z: 0., pose: Pose::Stands, turn: 0., look: None, gone: true, seat: false };
+        let body = Body { spot: [0.; 2], z: 0., pose: Pose::Stands, turn: 0., look: None, front: None, gone: true, seat: false };
         self.state.people.push((name.to_owned(), Person { place: None, body }));
         name.to_owned()
     }
@@ -357,6 +404,16 @@ impl Teller {
     /// Where somebody sits who's told to, out of `to`, which `meant` says: on the seat that's named, on the one that the person who's named sits on, or on
     /// a free one that stands there.
     fn seated(&self, name: &str, pose: Option<Pose>, to: To, meant: &Where, place: &str, state: &State) -> Told<To> {
+        if pose == Some(Pose::Lies) {
+            // On the bed, sofa or bench that's named, or on the only bed there.
+            let here = |bed: fn(&str) -> bool| state.standing(place).map(|held| held.0).filter(move |thing| bed(self.kind(thing))).collect::<Vec<_>>();
+            let named = meant.of.as_deref().and_then(|of| pick(&state.things, of)).filter(|of| here(kinds::bed).contains(of));
+            let only = match here(|kind| kind == "bed")[..] {
+                [bed] if meant.at != "on" => Some(bed),
+                _ => None,
+            };
+            return Ok(named.or(only).map_or(to, |bed| To::On { of: bed.to_owned(), end: None }));
+        }
         if pose != Some(Pose::Sits) {
             return Ok(to);
         }
@@ -403,7 +460,7 @@ impl Teller {
                 self.state.work(place, room, 1., &[start], &[]).ok().and_then(|worked| Some(found(&worked.after.people, name)?.body.spot))
             }
         };
-        let near = spot.and_then(|spot| free.iter().map(|(seat, thing)| (*seat, distance(spot, thing))).reduce(|a, b| if b.1 < a.1 { b } else { a }));
+        let near = spot.and_then(|spot| free.iter().filter(|(seat, _)| !table || kinds::by_table(self.kind(seat))).map(|(seat, thing)| (*seat, distance(spot, thing))).reduce(|a, b| if b.1 < a.1 { b } else { a }));
         if let Some((seat, _)) = near.filter(|held| held.1 < if table { 1. } else { 1.3 }) {
             return on(seat);
         }
@@ -558,6 +615,10 @@ impl Teller {
                 facing = None;
             }
         }
+        let to = &self.by_whom(to, asked.as_ref());
+        if to.at == "behind" {
+            self.off_the_wall(to.of.as_ref(), &place);
+        }
         let to = self.seated(&name, *pose, self.to(to, &place)?, to, &place, &self.state)?;
         let go = Go { to: Some(to), pose: *pose, faces: facing.map(|to| self.gaze(&to)), from: None };
         self.still(&place, Start::Person(name.clone(), go))?;
@@ -636,7 +697,7 @@ impl Teller {
             Call::Take { thing, .. } => vec![self.takes(&name, &now, &here, thing)?],
             Call::Lay { thing, to, .. } => vec![self.lays(&name, &now, &here, thing, to)?],
             Call::Leave { by, .. } => {
-                let door = by.clone().or_else(|| self.door(&here));
+                let door = by.clone().filter(|by| self.is_near(by, &here)).or_else(|| self.door(&here));
                 let out = match &door {
                     Some(door) => Go { to: Some(To::Beside { of: self.called(door), side: None }), faces: Some(self.gaze(door)), ..Go::default() },
                     None => {
@@ -688,7 +749,7 @@ impl Teller {
     #[expect(clippy::too_many_arguments, reason = "what one call says")]
     fn goes(&mut self, name: &str, is_in: bool, here: &str, to: &Where, from: Option<&str>, pose: Option<Pose>, facing: Option<&String>, aside: &mut String) -> Told<Act> {
         let mut from = from.filter(|_| !is_in).map(str::to_owned);
-        if let Some(by) = from.take_if(|by| !self.is_there(by)) {
+        if let Some(by) = from.take_if(|by| !self.is_near(by, here)) {
             *aside += &format!(" There's no {} here, so {name} comes in from the side.", bare(&by));
         }
         let (facing, said) = self.facing(facing);
@@ -696,6 +757,7 @@ impl Teller {
         if !is_in && from.is_none() && aside.is_empty() {
             from = self.door(here);
         }
+        let to = &self.by_whom(to, facing.as_ref());
         let to = self.seated(name, pose, self.to(to, here)?, to, here, self.now())?;
         let go = Go { to: Some(to), pose, faces: facing.map(|to| self.gaze(&to)), from: from.map(|by| self.called(&by)) };
         Ok(Act::Person(name.to_owned(), go))
@@ -791,6 +853,16 @@ impl Teller {
         let of = to.of.as_deref().unwrap_or_default();
         if let Some(on) = pick(&self.now().things, of) && let Some(kept) = found(&self.now().things, on).filter(|kept| kept.place.as_deref() == Some(here)) {
             Self::reach(name, distance(now.body.spot, &kept.thing), on)?;
+        }
+        // At somebody who sits by a table, it's laid on that.
+        let sits = |who: &str| found(&self.now().people, who).map(|person| &person.body).filter(|body| body.pose == Pose::Sits).map(|body| body.spot);
+        let other = pick(&self.now().people, of).filter(|other| *other != name && ["at", "in front of"].contains(&to.at.as_str()));
+        if let Some((other, spot)) = other.and_then(|other| Some((other, sits(other)?))) {
+            let boards = self.now().things.iter().filter(|(_, kept)| kept.place.as_deref() == Some(here) && kept.thing.size[2] > 0.55 && kept.thing.size[2] < 0.95);
+            let near = boards.map(|(board, kept)| (board, distance(spot, &kept.thing))).filter(|held| held.1 < 0.8).reduce(|a, b| if b.1 < a.1 { b } else { a });
+            if let Some((board, _)) = near {
+                return Ok(Act::Thing(thing, Put::On { of: board.clone(), near: Some(other.to_owned()) }));
+            }
         }
         let low = of.to_lowercase();
         let put = match to.at == "at" && !low.contains("tree") && !low.contains("wall") {

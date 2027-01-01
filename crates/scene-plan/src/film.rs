@@ -139,12 +139,12 @@ impl State {
         for (i, name) in cast.names.iter().enumerate() {
             let Some(held) = after.people.iter_mut().find(|(held, _)| held == name) else { continue };
             match ends.people[i] {
-                Some(Stance { at, z, turn, pose, look, .. }) => {
+                Some(Stance { at, z, turn, pose, look, front, .. }) => {
                     let look = look.map(|look| match look {
                         Look::Person(who) => cast.names[who].clone(),
                         Look::Thing(what) => cast.kinds[what].clone(),
                     });
-                    held.1 = Person { place: Some(place.to_owned()), body: Body { spot: at, z, pose, turn, look, gone: false, seat: false } };
+                    held.1 = Person { place: Some(place.to_owned()), body: Body { spot: at, z, pose, turn, look, front, gone: false, seat: false } };
                 }
                 None if held.1.place.as_deref() == Some(place) => held.1.place = None,
                 None => {}
@@ -210,15 +210,21 @@ impl State {
         let (s, c) = body.turn.to_radians().sin_cos();
         let people = self.people.iter().filter(|(held, other)| held != name && other.place.as_deref() == Some(place)).map(|(held, other)| (held.as_str(), other.body.spot, 0.03));
         let things = self.standing(place).map(|(held, thing)| (held, thing.at, if thing.size[0] < 0.6 { 0.001 } else { 0. }));
+        // Turned as far as a bench allows, they mean who's further on that side.
+        let side = |turn: f64| (turn + 180.).rem_euclid(360.) - 180.;
+        let bent = body.front.filter(|_| body.pose == Pose::Sits).map(|front| (front, side(body.turn - front))).filter(|(_, by)| by.abs() > 34.);
         let mut best: Option<(&str, f64)> = None;
         for (held, at, more) in people.chain(things) {
             let (d, far) = ([at[0] - body.spot[0], at[1] - body.spot[1]], near(at, body.spot));
             if far < 0.1 {
                 continue;
             }
+            if bent.is_some_and(|(front, by)| !(34. ..=115.).contains(&(side(d[0].atan2(-d[1]).to_degrees() - front) * by.signum()))) {
+                continue;
+            }
             let straight = (d[0] * s - d[1] * c) / far;
             let worth = straight - far * 0.004 + more;
-            if straight > 0.9 && best.is_none_or(|(_, most)| worth > most) {
+            if straight > if bent.is_some() { 0.15 } else { 0.9 } && best.is_none_or(|(_, most)| worth > most) {
                 best = Some((held, worth));
             }
         }
@@ -360,7 +366,7 @@ impl Cast {
             let person = self.names.iter().position(|held| held == look).map(Look::Person);
             person.or_else(|| self.kinds.iter().position(|held| held == look).map(Look::Thing))
         });
-        Stance { room, at: body.spot, z: body.z, turn: body.turn, pose: body.pose, look }
+        Stance { room, at: body.spot, z: body.z, turn: body.turn, pose: body.pose, look, front: body.front }
     }
 
     fn rests(&self, room: usize, thing: &Thing) -> Rests {

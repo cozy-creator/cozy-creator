@@ -203,7 +203,7 @@ fn what_qwen4_calls_leads_on() {
 #[test]
 fn an_opened_shot_that_is_gone_is_closed() {
     let mut plan = Plan::default();
-    let mut says = |plan: &mut Plan, name: &str, args: Value| kept(plan, &json!({"name": name, "args": args}));
+    let says = |plan: &mut Plan, name: &str, args: Value| kept(plan, &json!({"name": name, "args": args}));
     says(&mut plan, "new_place", json!({"name": "Pier", "kind": "outdoors", "light": "noon"}));
     says(&mut plan, "put_person", json!({"name": "Wim", "place": "Pier", "where": "in the middle", "pose": "stands"}));
     for (shot, facing) in [("a", "left"), ("b", "right")] {

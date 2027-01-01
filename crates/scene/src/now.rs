@@ -6,6 +6,8 @@ use crate::{Camera, Checked, Look, Person, Pose, Rests, Scene, Shot, Stance};
 const ON_THE_SPOT: f64 = 0.05;
 /// A step this near to its end has ended, in seconds: one that begins there may do so a rounding earlier.
 const ROUNDING: f64 = 0.001;
+/// How far somebody on a wide seat turns from its front, in degrees.
+const TURNS: f64 = 35.;
 /// How fast the legs swing, in radians a second.
 const STRIDE: f64 = 5.;
 
@@ -68,6 +70,12 @@ impl Scene {
             let (was, done) = body.before;
             body.stance.turn = was + nearest(was, turned(at, to)) * done;
         }
+        // On a bench or a sofa one turns only so far: the legs stay before it.
+        for stance in people.iter_mut().flatten().map(|body| &mut body.stance).filter(|stance| stance.pose == Pose::Sits) {
+            if let Some(front) = stance.front {
+                stance.turn = front + nearest(front, stance.turn).clamp(-TURNS, TURNS);
+            }
+        }
         let mut grips = vec![None; people.len()];
         let things: Vec<Option<Laid>> = (self.things.iter().enumerate())
             .map(|(i, thing)| match rests(i)? {
@@ -127,11 +135,11 @@ impl Person {
                 } else if let Some((at, turn)) = along(&way, ease(k)) {
                     // A seat's height isn't the ground's.
                     let ground = [was, to].iter().filter(|s| s.pose == Pose::Stands).map(|s| s.z).reduce(f64::min).unwrap_or(0.);
-                    let on_foot = Stance { at, turn, z: ground, pose: Pose::Stands, room: to.room, look: to.look };
+                    let on_foot = Stance { at, turn, z: ground, pose: Pose::Stands, room: to.room, look: to.look, front: to.front };
                     Body { stance: on_foot, stride: Some((t - step.t) * STRIDE), before: (turn, 1.) }
                 } else {
                     let half = if k < 0.5 { was } else { to };
-                    Body { stance: Stance { at: was.at, turn: was.turn + nearest(was.turn, to.turn) * ease(k), look: to.look, ..half }, stride: None, before: (was.turn, ease(k)) }
+                    Body { stance: Stance { at: was.at, turn: was.turn + nearest(was.turn, to.turn) * ease(k), look: to.look, front: to.front, ..half }, stride: None, before: (was.turn, ease(k)) }
                 }
             });
         }

@@ -97,7 +97,7 @@ fn source(given: &Value) -> Source {
     };
     let person = |v: &Value| match v.get("fixed") {
         Some(is) => {
-            let body = Body { spot: two(&is["spot"]), z: number(&is["z"]), pose: pose(&is["pose"]).unwrap(), turn: number(&is["turn"]), look: text(&is["look"]), gone: is["gone"] == true, seat: false };
+            let body = Body { spot: two(&is["spot"]), z: number(&is["z"]), pose: pose(&is["pose"]).unwrap(), turn: number(&is["turn"]), look: text(&is["look"]), front: is["front"].as_f64(), gone: is["gone"] == true, seat: false };
             PersonIn::Is(body, Go { to: None, ..go(v) })
         }
         None => PersonIn::Put(go(v)),
@@ -134,6 +134,7 @@ fn it_works_out_what_the_pattern_does() {
                 }
                 let body = |what: &str, body: &Body, v: &Value, turn: &str, same: &mut dyn FnMut(String, &[f64], &[f64])| {
                     same(format!("{what} {:?} {}", body.pose, v["pose"]), &[body.spot[0], body.spot[1], body.z, f64::from(u8::from(Some(body.pose) == pose(&v["pose"])))], &[number(&v["at"][0]), number(&v["at"][1]), number(&v["z"]), 1.]);
+                    same(format!("{what} to the front {:?} {}", body.front, v["front"]), &[body.front.unwrap_or(-1.)], &[v["front"].as_f64().unwrap_or(-1.)]);
                     same(format!("{what} turned {} {}", body.turn, v[turn]), &[turned(body.turn, number(&v[turn]))], &[0.]);
                 };
                 for (name, held) in ours.people.iter().filter(|(_, body)| !body.gone) {

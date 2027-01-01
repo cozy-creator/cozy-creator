@@ -76,6 +76,8 @@ pub struct Stance {
     pub pose: Pose,
     /// Whom or what they look at from then on, wherever that goes, in place of `turn`. Not as they walk or lie.
     pub look: Option<Look>,
+    /// Who sits on a wide seat turns no further than 35 degrees from this, its front, whomever they look at.
+    pub front: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

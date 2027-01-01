@@ -109,6 +109,8 @@ pub struct Body {
     pub turn: f64,
     /// Whom or what their eyes follow.
     pub look: Option<String>,
+    /// On a wide seat: where its front is, in degrees. They turn only so far from it.
+    pub front: Option<f64>,
     pub gone: bool,
     /// They need a seat where none stands.
     pub seat: bool,
@@ -350,26 +352,37 @@ impl Solver<'_> {
             }
             Put::At(at) => thing.at = *at,
         }
+        // On the floor beside somebody on a bench is before the bench, and not in it.
+        if let Put::Beside { of, .. } = to && self.is_person(of) && size[0] < 0.8 && thing.z < 0.05 && let Some(front) = self.person(of)?.front {
+            let (s, c) = front.to_radians().sin_cos();
+            let (way, i) = ([s, -c], usize::from(s.abs() <= 0.5));
+            let under = self.standing_by(name).into_iter().find(|there| {
+                let half = there.halves();
+                there.held.is_none() && there.z < 0.1 && there.size[2] > 0.3 && there.size[2] <= 0.55 && (0..2).all(|i| (thing.at[i] - there.at[i]).abs() < half[i] + size[i] / 2.)
+            });
+            if let Some(there) = under {
+                thing.at[i] = there.at[i] + way[i].signum() * (there.halves()[i] + thing.halves()[i] + 0.05);
+            }
+        }
         // What's laid down by a table lies on it, not on the floor below its edge.
         let by_place = matches!(to, Put::Beside { .. } | Put::At(_));
         if by_place && size[2] < 0.6 && size[0] < 0.8 && thing.z < 0.05 {
-            let table = |under: &Thing| under.held.is_none() && under.z < 0.1 && under.size[2] > 0.4 && under.size[2] < 1.25 && size[0] < under.size[0] && under.covers(thing.at, 0.12);
-            let names: Vec<String> = self.source.things.iter().map(|(held, _)| held.clone()).filter(|held| held != name && !self.busy.contains(held)).collect();
-            for held in names {
-                let there = match (found(&self.things, &held), found(&self.source.things, &held)) {
-                    (Some(there), _) => there.clone(),
-                    (None, Some(ThingIn::Is(there))) => there.clone(),
-                    _ => continue,
-                };
-                if table(&there) {
-                    let half = there.halves();
-                    thing.z = there.size[2];
-                    thing.at = std::array::from_fn(|i| thing.at[i].min(there.at[i] + half[i] - 0.15).max(there.at[i] - half[i] + 0.15));
-                    break;
-                }
+            let table = |under: &Thing| under.held.is_none() && under.z < 0.1 && under.size[2] > 0.55 && under.size[2] < 1.25 && size[0] < under.size[0] && under.covers(thing.at, 0.12);
+            if let Some(there) = self.standing_by(name).into_iter().find(table) {
+                let half = there.halves();
+                thing.z = there.size[2];
+                thing.at = std::array::from_fn(|i| thing.at[i].min(there.at[i] + half[i] - 0.15).max(there.at[i] - half[i] + 0.15));
             }
         }
         Ok(thing)
+    }
+
+    /// The things but `name` whose place is known already.
+    fn standing_by(&self, name: &str) -> Vec<Thing> {
+        self.source.things.iter().filter(|(held, _)| held != name && !self.busy.contains(held)).filter_map(|(held, given)| match (found(&self.things, held), given) {
+            (Some(there), _) | (None, ThingIn::Is(there)) => Some(there.clone()),
+            _ => None,
+        }).collect()
     }
 
     /// A free place on something, from its middle: not in what stands there already, nor in somebody's lap.
@@ -485,6 +498,7 @@ struct Placed {
     z: f64,
     pose: Pose,
     seat: bool,
+    front: Option<f64>,
 }
 
 impl Solver<'_> {
@@ -492,7 +506,7 @@ impl Solver<'_> {
         if let Some(body) = found(&self.people, name) {
             return Ok(body.clone());
         }
-        let rough = Body { spot: [0.; 2], z: 0., pose: Pose::Stands, turn: 0., look: None, gone: false, seat: false };
+        let rough = Body { spot: [0.; 2], z: 0., pose: Pose::Stands, turn: 0., look: None, front: None, gone: false, seat: false };
         if self.busy.iter().any(|held| held == name) {
             return Ok(rough);
         }
@@ -501,17 +515,17 @@ impl Solver<'_> {
         let body = match given {
             PersonIn::Is(body, go) => {
                 let pose = go.pose.unwrap_or(body.pose);
-                let z = if go.pose == Some(Pose::Stands) { 0. } else { body.z };
+                let (z, front) = if go.pose == Some(Pose::Stands) { (0., None) } else { (body.z, body.front) };
                 let look = if go.faces.is_some() { self.look_of(name, &go) } else { body.look.clone() };
-                self.faced(name, &go, Body { pose, z, look, ..body }, go.faces.is_some())
+                self.faced(name, &go, Body { pose, z, look, front, ..body }, go.faces.is_some())
             }
             PersonIn::Put(go) => {
                 let gone = go.to == Some(To::Outside);
                 let mates: Vec<String> = self.source.people.iter().map(|(held, _)| held.clone()).collect();
                 let look = self.look_of(name, &go);
                 self.placed(name, &go, &mates).and_then(|placed| {
-                    let Placed { spot, z, pose, seat } = placed;
-                    self.faced(name, &go, Body { spot, z, pose, turn: 0., look, gone, seat }, true)
+                    let Placed { spot, z, pose, seat, front } = placed;
+                    self.faced(name, &go, Body { spot, z, pose, turn: 0., look, front, gone, seat }, true)
                 })
             }
         };
@@ -566,6 +580,43 @@ impl Solver<'_> {
         (if high.is_some_and(|high| high > 0.95) { 0.7 } else { 0.45 }, true)
     }
 
+    /// Where the front of a wide seat is for who sits down on it at `at`: away from its wall, as somebody there sits already, or towards whom they face
+    /// or a table.
+    fn front_of(&mut self, name: &str, under: &Thing, go: &Go, at: Spot) -> Told<f64> {
+        let sideways = under.turn.to_radians().sin().abs() > 0.7;
+        let (i, two) = if sideways { (0, [90., 270.]) } else { (1, [0., 180.]) };
+        if let Some(wall) = under.wall {
+            return Ok(match wall {
+                Side::Back => 0.,
+                Side::Front => 180.,
+                Side::Left => 90.,
+                Side::Right => 270.,
+            });
+        }
+        if let Some(turn) = go.faces.as_ref().and_then(Gaze::turn).filter(|turn| two.contains(turn)) {
+            return Ok(turn);
+        }
+        let half = under.halves();
+        let on = |body: &Body| !body.gone && body.pose == Pose::Sits && (0..2).all(|i| (body.spot[i] - under.at[i]).abs() <= half[i]);
+        if let Some(front) = self.people.iter().filter(|(held, body)| held != name && on(body)).find_map(|(_, body)| body.front) {
+            return Ok(front);
+        }
+        let to = match &go.faces {
+            Some(Gaze::At(names)) if names.first().is_some_and(|held| self.known(held, name).is_ok()) => self.middle_of(&names[..1])?,
+            _ => None,
+        };
+        let table = |thing: &Thing| thing.held.is_none() && thing.z < 0.1 && thing.size[2] > 0.55 && thing.size[2] < 1.2 && near(thing.at, under.at) < 1.6;
+        let to = to.filter(|to| (to[i] - at[i]).abs() > 0.35).or_else(|| self.things.iter().map(|held| &held.1).find(|thing| table(thing)).map(|thing| thing.at));
+        let Some(to) = to else { return Ok(two[0]) };
+        // Up the plan is away: 180.
+        Ok(match (sideways, to[i] > at[i]) {
+            (true, true) => 90.,
+            (true, false) => 270.,
+            (false, true) => 180.,
+            (false, false) => 0.,
+        })
+    }
+
     fn placed(&mut self, name: &str, go: &Go, mates: &[String]) -> Told<Placed> {
         let mut to = go.to.clone().unwrap_or(To::At([0.; 2]));
         let mut pose = go.pose.unwrap_or(Pose::Stands);
@@ -596,7 +647,10 @@ impl Solver<'_> {
                 let x = places.into_iter().find(empty).unwrap_or(0.);
                 let stool = under.size[0] <= 0.55 && under.size[1] <= 0.55 && high <= 0.8;
                 let z = if pose == Pose::Sits && high > 0.6 && !stool { under.z + 0.45 } else { under.top() };
-                return Ok(Placed { spot: there(x), z, pose, seat: false });
+                // A bed is as wide as it's long: it has no front.
+                let [w, d, _] = under.size;
+                let front = if sits && w.max(d) >= WIDE && !(w > WIDE && d > WIDE) { Some(self.front_of(name, &under, go, there(x))?) } else { None };
+                return Ok(Placed { spot: there(x), z, pose, seat: false, front });
             }
         }
         if let To::At(at) = to {
@@ -612,7 +666,7 @@ impl Solver<'_> {
             match hit {
                 None => {
                     let (z, seat) = self.low(pose, None);
-                    return Ok(Placed { spot: self.free(at, name, vec![]), z, pose, seat });
+                    return Ok(Placed { spot: self.free(at, name, vec![]), z, pose, seat, front: None });
                 }
                 Some((held, thing)) if pose == Pose::Sits && thing.size[2] <= 1.1 && thing.size[0] < 1. => {
                     return self.placed(name, &Go { to: Some(To::On { of: held, end: None }), ..go.clone() }, mates);
@@ -621,13 +675,13 @@ impl Solver<'_> {
             }
         }
         let To::Beside { of, side } = to else {
-            return Ok(Placed { spot: [0.; 2], z: 0., pose: Pose::Stands, seat: false });
+            return Ok(Placed { spot: [0.; 2], z: 0., pose: Pose::Stands, seat: false, front: None });
         };
         self.known(&of, name)?;
         if self.is_person(&of) {
             let at = self.beside(&of, side.unwrap_or(Dir::Front), 0.5, |_| 0.2)?;
             let (z, seat) = self.low(pose, None);
-            return Ok(Placed { spot: self.free(at, name, vec![]), z, pose, seat });
+            return Ok(Placed { spot: self.free(at, name, vec![]), z, pose, seat, front: None });
         }
         let thing = self.thing(&of)?;
         let on = self.side_of(&of, side, go.faces.as_ref())?;
@@ -660,7 +714,7 @@ impl Solver<'_> {
         };
         let (z, seat) = self.low(pose, Some(&thing));
         let at = [at[0] + across[0] * along, at[1] + across[1] * along];
-        Ok(Placed { spot: self.free(at, name, sides), z, pose, seat })
+        Ok(Placed { spot: self.free(at, name, sides), z, pose, seat, front: None })
     }
 
     fn moved(&mut self, name: &str, to: &Put) -> Told<Thing> {
@@ -683,12 +737,12 @@ impl Solver<'_> {
         let mut next = was.clone();
         next.gone = false;
         if go.to.is_some() {
-            let Placed { spot, z, pose, seat } = self.placed(name, go, &[name.to_owned()])?;
-            next = Body { spot, z, pose, seat, ..next };
+            let Placed { spot, z, pose, seat, front } = self.placed(name, go, &[name.to_owned()])?;
+            next = Body { spot, z, pose, seat, front, ..next };
         } else if let Some(pose) = go.pose {
             next.pose = if pose == Pose::Sits { Pose::Sits } else { Pose::Stands };
             if next.pose == Pose::Stands && was.pose == Pose::Sits {
-                next.z = 0.;
+                (next.z, next.front) = (0., None);
             }
             let by_table = |(_, thing): &(String, Thing)| thing.size[2] > 0.4 && thing.size[2] < 1.2 && near(thing.at, next.spot) < 1.4;
             if next.pose == Pose::Sits && was.pose != Pose::Sits && next.z < 0.1 && (self.source.room.is_some() || self.things.iter().any(by_table)) {
