@@ -26,7 +26,7 @@ fn store(folder: &std::path::Path) -> std::sync::Arc<CheckpointWeightStore> {
     let store = CheckpointWeightStore::new();
     for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "safetensors")) {
         for (name, (dtype, shape, bytes)) in read(&file) {
-            let encoding = match dtype.as_str() { "F32" => WeightEncoding::F32, "BF16" => WeightEncoding::Bf16, "F16" => WeightEncoding::Fp16, other => panic!("{name}: {other}") };
+            let encoding = match dtype.as_str() { "F32" => WeightEncoding::F32, "BF16" => WeightEncoding::Bf16, "F16" => WeightEncoding::F16, other => panic!("{name}: {other}") };
             store.insert_bytes("model", name, shape, encoding, bytes).unwrap();
         }
     }
