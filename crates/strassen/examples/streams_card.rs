@@ -61,7 +61,7 @@ fn run(engine: &Arc<Engine>, store: &Arc<CheckpointWeightStore>, g: &OpGraph, x:
     let budget = HardwareBudget { usable_vram_bytes: 28 << 30, vram_cap_bytes: Some(28 << 30), steps: 8 };
     let config = LiveBackendConfig { enable_cuda_graphs: engine.is_cuda(), ..LiveBackendConfig::default() };
     let mut be = LiveExecBackend::with_config(Arc::clone(engine), config);
-    be.bind_weight_source(Arc::clone(store));
+    be.bind_weight_source(store.clone());
     let plan = compile_plan_for(g, &be, &budget).unwrap().primary().unwrap().clone();
     println!("KERNEL {:?}", plan.arena.kernel_choices.iter().map(|k| k.kernel_id).collect::<Vec<_>>());
     let (mut outs, mut took) = (Vec::new(), Vec::new());

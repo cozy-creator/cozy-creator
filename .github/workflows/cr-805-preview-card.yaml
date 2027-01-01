@@ -15,6 +15,7 @@ jobs:
       - run: |
           cargo test -p strassen --lib sinks -- --test-threads 2
           cargo test -p strassen --lib a_sink -- --test-threads 2
+          cargo check -p magi-2 --examples
           cargo test -p magi-2 -p cozy-model-catalog
           CARD_DRY=1 cargo run -p strassen --example streams_card parity
           CARD_DRY=1 cargo run -p strassen --example streams_card speed

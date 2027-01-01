@@ -80,14 +80,14 @@ fn main() {
     }
     let named: Vec<(&str, TensorDesc)> = inputs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
     let feed = |graph: &strassen::exec::graph::OpGraph| -> BTreeMap<_, _> { graph.inputs.iter().copied().zip(feed.iter().cloned()).collect() };
-    let graph = |store: &CheckpointWeightStore, precision: PrecisionReq| {
+    let graph = |store: &CheckpointWeightStore, approx: Approx| {
         Ops::record_multi(&named, store, |ops, v| {
             let branches: Vec<Branch<'_>> = clips.iter().enumerate().map(|(i, rows)| {
                 let v = &v[1 + 5 * i..];
                 Branch { given: [v[0], v[1], v[2]], turns: [v[3], v[4]], rows: *rows }
             }).collect();
-            let heads = Attn::new(c.heads(), c.kv_heads, c.head_dim);
-            let made = transformer(ops, &c, &branches, v[0], |b, q, kv, sinks| b.with_precision(precision).attention_with_sinks(q, kv, sinks, &heads))?;
+            let heads = Attn { approx, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
+            let made = transformer(ops, &c, &branches, v[0], |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads))?;
             Ok(made.into_iter().flatten().collect())
         }).unwrap()
     };
@@ -104,7 +104,7 @@ fn main() {
     };
     if std::env::var_os("CARD").is_none() {
         let store = store(false);
-        let graph = graph(&store, PrecisionReq::exact_dense());
+        let graph = graph(&store, Approx::Exact);
         println!("{} operations", graph.nodes.len());
         let plan = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap().primary().unwrap().clone();
         let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
@@ -116,8 +116,8 @@ fn main() {
     }
     let engine = Engine::cuda(strassen::engine::EngineConfig::default()).expect("a card with its kernels");
     let store = store(true);
-    for (way, precision) in [("card, attention in 16 bits", PrecisionReq::exact_dense()), ("card, attention in 8 bits", PrecisionReq::exact_dense().with_operand_quant(strassen::exec::graph::OperandQuantMask::INT8))] {
-        let graph = graph(&store, precision);
+    for (way, approx) in [("card, attention in 16 bits", Approx::Exact), ("card, attention in 8 bits", Approx::Int8Dense)] {
+        let graph = graph(&store, approx);
         let mut be = LiveExecBackend::with_config(std::sync::Arc::clone(&engine), strassen::exec::LiveBackendConfig { enable_cuda_graphs: true, ..Default::default() });
         be.bind_weight_source(store.clone());
         let plan = match strassen::author::pipeline::compile_plan_for(&graph, &be, &budget).and_then(|ladder| ladder.primary().cloned()) {
