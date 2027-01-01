@@ -76,7 +76,7 @@ fn main() {
             let given = read(path);
             let shape = &given["video_latent"].0;
             let rows = Rows { picture: [shape[1], shape[2], shape[3]], sound: given["audio_latent"].0[0], text: text["prompt_embeds"].0[0] };
-            let [cos, sin] = rows.flagship_turns(of("FPS").unwrap_or(12.5) as f32, c.head_dim).unwrap();
+            let [cos, sin] = rows.flagship_turns(of("FPS").unwrap_or(12.5) as f32, c.width / c.heads()).unwrap();
             let inputs = [
                 ("picture's noise", f32s(&[1]), given["time"].1[..4].to_vec()),
                 ("sound's noise", f32s(&[1]), given["time"].1[4..8].to_vec()),
