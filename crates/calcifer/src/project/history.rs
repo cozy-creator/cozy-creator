@@ -798,8 +798,8 @@ impl Its {
 }
 
 /// The history without `ended`, so that neither Undo nor Redo nor the list brings it back: a box with each time it was made, deleted or brought back and
-/// all that was done in it, a take with each time it came and went. An entry of nothing else goes. In the act that ends it; `committed` once that has.
-pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<Vec<Entry>, Error> {
+/// all that was done in it, a take with each time it came and went. An entry of nothing else goes. In the act that ends it, and listed so as that commits.
+pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<(), Error> {
     let its = match ended {
         Gone::Box { back, .. } => Its::of_all(&back.id, &back.name, &folder.lock()?),
         Gone::Take { name, id, number, .. } => Its { of_box: None, of_take: Some(take_key(name, id, *number)), of_takes: BTreeSet::new(), inside: None },
@@ -831,7 +831,8 @@ pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<Vec<Entry>, Error
         true
     });
     folder.write_ops(rows, gone)?;
-    Ok(entries)
+    folder.in_history(move |folder| committed(folder, Some(entries)));
+    Ok(())
 }
 
 /// The entries after the one `uid` names.
@@ -1803,18 +1804,17 @@ pub(super) fn has_active_undone_tag(folder: &Folder, edit_tag: &str) -> bool {
 }
 
 /// Prepares a single undoable history entry for a system-initiated edit (such as a one-shot
-/// project-open migration) inside an active `Folder::act` transaction. Call [`committed`] with
-/// the returned entry list once the transaction commits.
+/// project-open migration) inside an active `Folder::act` transaction, which lists it as it commits.
 pub(super) fn prepare_system_entry(
     folder: &Folder,
     words: String,
     edit_tag: &str,
     before: &Written,
     after: &Written,
-) -> Result<Option<Vec<Entry>>, Error> {
+) -> Result<(), Error> {
     let changes = diffed(before, after);
     if changes.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
     let book = book(folder);
     let mut entries = Vec::clone(&book.entries());
@@ -1835,7 +1835,8 @@ pub(super) fn prepare_system_entry(
     entries.push(entry);
     let gone = trim_kept(&mut entries);
     folder.write_ops(vec![row], gone)?;
-    Ok(Some(entries))
+    folder.in_history(move |folder| committed(folder, Some(entries)));
+    Ok(())
 }
 
 /// Every stream that holds the project is told what Undo and Redo would take now.
@@ -1941,8 +1942,6 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
         let History { undo, redo, .. } = now.told(scope);
         HistoryStepped { entries: vec![], already: true, lost: vec![], undo, redo }
     };
-    let now = Now::of(&project.folder, book.entries()).map_err(Refusal)?;
-    let Some(chosen) = chosen(&now, asked, way).map_err(Refusal)? else { return Ok((already(&now), vec![])) };
     let named = asked.entry.is_some() || asked.edit.is_some();
     // `walking` before any transaction, as every writer takes them: a rename put back follows a walk going. The gate, then `walking`,
     // then the writer: its read first, so its writes are granted beside it and never queue holding `walking`.
@@ -1951,10 +1950,9 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
     let follows = *walking;
     // One transaction: all of it put back, and marked so, or none of it.
     let stepped = project.folder.act(|| {
-        // As it is now: a merge since may have renamed its box.
+        // Chosen here, where nobody else writes: an edit shows in the project just before it's in the history.
         let now = Now::of(&project.folder, book.entries())?;
-        let entry = now.entries.iter().find(|held| held.uid == chosen.uid).unwrap_or(&chosen);
-        let mut entry = entry.clone();
+        let Some(mut entry) = chosen(&now, asked, way)? else { return Ok((vec![], vec![], already(&now))) };
         now.as_documented(&mut entry, way)?;
         let entry = &entry;
         if way == Way::Back
@@ -1974,7 +1972,7 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
             return Err(conflict(entry, passed.first().map_or("it changed since", String::as_str), way, !left.changes.is_empty()));
         }
         if left.changes.is_empty() {
-            return Ok((None, vec![], vec![], HistoryStepped { lost: passed, ..already(&now) }));
+            return Ok((vec![], vec![], HistoryStepped { lost: passed, ..already(&now) }));
         }
         // A step that only changed or emptied a text that stands against another's: that one is still told of.
         for change in &left.changes {
@@ -2038,13 +2036,13 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
         // Its answer is kept with it, in its transaction (cl-885).
         super::keyed::answering(StatusCode::OK, &answer);
         with(&answer)?;
-        Ok((Some((stands, marked)), moved_names, films, answer))
+        project.folder.in_history(move |folder| {
+            self::book(folder).change(|entries| put_in(entries, stands.as_ref(), &marked));
+            tell(folder);
+        });
+        Ok((moved_names, films, answer))
     });
-    let (marked, moved_names, films, answer) = stepped.map_err(Refusal)?;
-    if let Some((stands, marked)) = marked {
-        book.change(|entries| put_in(entries, stands.as_ref(), &marked));
-        tell(&project.folder);
-    }
+    let (moved_names, films, answer) = stepped.map_err(Refusal)?;
     drop(walking);
     for name in &moved_names {
         project.walker.lock().expect("walker lock").moved(name);

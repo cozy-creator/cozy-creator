@@ -514,21 +514,19 @@ async fn undo_is_not_permanent_after_subsequent_edit_or_new_legacy_box() {
 
     // Record a subsequent standing edit (superseding Redo, as any user edit after Undo does).
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    let entries = project.folder.act(|| {
+    project.folder.act(|| {
         let before = project.folder.written()?;
         let mut after = before.clone();
         after.boxes[0].set("text", json!("Warm 35mm film grain"));
-        let entries = history::prepare_system_entry(
+        history::prepare_system_entry(
             &project.folder,
             "Set text on style".to_owned(),
             "user-edit",
             &before,
             &after,
         )?;
-        project.folder.replace_written(after)?;
-        Ok(entries)
+        project.folder.replace_written(after)
     }).unwrap();
-    history::committed(&project.folder, entries);
 
     // Redo is now cleared, so on_open must NOT leave the project permanently stuck unmigrated.
     assert!(history::redo(State(api.clone()), Path(id.clone()), HeaderMap::new(), Ok(Bytes::new())).await.is_err());

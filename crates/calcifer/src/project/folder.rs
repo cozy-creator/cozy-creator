@@ -2256,6 +2256,8 @@ struct Acting {
     extra: RefCell<Extra>,
     made: RefCell<Vec<Made>>,
     after: RefCell<Vec<Box<dyn FnOnce(u64)>>>,
+    /// What it does to the history that's held (`in_history`).
+    history: RefCell<Vec<Box<dyn FnOnce(&Folder)>>>,
     /// Writes to its run journal, committed with it (`join_act`).
     joined: RefCell<Vec<db::Joined>>,
 }
@@ -2812,6 +2814,7 @@ impl Folder {
             extra: RefCell::default(),
             made: RefCell::default(),
             after: RefCell::default(),
+            history: RefCell::default(),
             joined: RefCell::default(),
         });
         let done = {
@@ -2894,6 +2897,7 @@ impl Folder {
         // Update the in-memory history cache while `writing` is still held so concurrent acts
         // never reorder `book.entries`, then release `writing` before group-commit `fdatasync`.
         super::history::committed(self, entry);
+        act.history.into_inner().into_iter().for_each(|change| change(self));
         let saved = match commit {
             Some(commit) => self.flush_turn(turn, commit),
             None => {
@@ -2944,6 +2948,14 @@ impl Folder {
         match acting(self.id()) {
             Some(act) => act.after.borrow_mut().push(Box::new(told)),
             None => told(self.seq()),
+        }
+    }
+
+    /// Done once the act this is in commits and before the next one has its turn: that one copies the history that's held, and puts its copy back.
+    pub(super) fn in_history(&self, change: impl FnOnce(&Folder) + 'static) {
+        match acting(self.id()) {
+            Some(act) => act.history.borrow_mut().push(Box::new(change)),
+            None => change(self),
         }
     }
 

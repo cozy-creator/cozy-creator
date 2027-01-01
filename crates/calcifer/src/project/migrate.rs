@@ -64,19 +64,19 @@ fn prompt_fields_on_open(folder: &Folder) -> Result<Vec<String>, Error> {
     {
         return Ok(vec![]);
     }
-    let committed = folder.act(|| {
+    folder.act(|| {
         if history::has_active_undone_tag(folder, MIGRATION_EDIT_TAG) {
-            return Ok(None);
+            return Ok(vec![]);
         }
         let before = folder.written()?;
         let mut outcome = migrate_written(&before);
         if outcome.migrated_names.is_empty() {
-            return Ok(None);
+            return Ok(vec![]);
         }
         outcome.after.in_stored_order();
         let names: Vec<&str> = outcome.migrated_names.iter().map(String::as_str).collect();
         let words = format!("Migrated legacy prompt fields on {}", history::listing(&names));
-        let entries = history::prepare_system_entry(
+        history::prepare_system_entry(
             folder,
             words,
             MIGRATION_EDIT_TAG,
@@ -84,13 +84,8 @@ fn prompt_fields_on_open(folder: &Folder) -> Result<Vec<String>, Error> {
             &outcome.after,
         )?;
         folder.replace_written(outcome.after)?;
-        Ok(Some((entries, outcome.warnings)))
-    })?;
-    let Some((entries, warnings)) = committed else {
-        return Ok(vec![]);
-    };
-    history::committed(folder, entries);
-    Ok(warnings)
+        Ok(outcome.warnings)
+    })
 }
 
 pub(super) fn has_legacy_fields(written: &Written) -> bool {
