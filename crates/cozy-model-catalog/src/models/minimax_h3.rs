@@ -558,7 +558,7 @@ pub enum H3EditMode {
     HeadSwap,
     #[cozy(
         label = "Motion transfer",
-        description = "The character in the reference takes a person's place in the guide video and performs their motion"
+        description = "Makes the movement of a person in the guide video with the character in the reference: a dance, a gesture, also for a creature or a toy"
     )]
     MotionTransfer,
     #[cozy(
@@ -1039,8 +1039,8 @@ const EDIT_WORKFLOWS: &[WorkflowSpec] = &[
         beside: &["image", "character"],
         sets: &[("edit", "\"motion_transfer\"")],
         called: "the guide video",
-        text: "{beside} makes the movements of the person in {on}.\n{words}",
-        ..WorkflowSpec::new("Motion", "plate", &["video"], "Somebody else, from a picture or a character, makes this clip's movements")
+        text: "{beside} replaces the person in {on} and makes their movements.\n{words}",
+        ..WorkflowSpec::new("Motion", "plate", &["video"], "Somebody else, from a picture or a character, makes this clip's movements: a dance, a gesture, also as a creature or a toy")
     },
     WorkflowSpec {
         sets: &[("edit", "\"style_transfer\"")],

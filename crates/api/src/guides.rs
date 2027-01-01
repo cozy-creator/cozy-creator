@@ -394,7 +394,7 @@ pub fn find(lineage: &str) -> Option<&'static LineageGuide> {
     all().iter().find(|guide| guide.lineage == canonical)
 }
 
-const IN_PLAIN_TEXT: &str = "**The finished prompt is plain text and no JSON:** each section's name as a heading with a colon, then its text (`overall_soundscape: Wind in the trees.`), a blank line between sections. In `subject_definitions` and `retention_analysis` each person or thing has a line of its own. `references` and `params` aren't part of it.\n\n";
+const IN_PLAIN_TEXT: &str = "**The finished prompt is plain text and no JSON:** each section's name as a heading with a colon, then its text (`overall_soundscape: Wind in the trees.`), a blank line between sections. In `subject_definitions` and `retention_analysis` each person or thing has a line of its own. `references` and `params` aren't part of it. Before you write a prompt for `<Motion:…>`, look at the clip itself (`look_at`): its text tells every movement of whom it replaces.\n\n";
 
 /// H3's guide without what only its rewriter is asked: the request it gets, the object it answers with, which pictures it picks and what it sets.
 fn without_envelope(guide: &str) -> String {

@@ -26,7 +26,7 @@ leap:
   minimax-h3/edit:
     plate: "<blocking.1>"
     edit: previs
-    prompt: "The courier from <courier.3> follows the guide across a shallow sea, tracking right as the courier leaps over the waves."
+    prompt: "The orange figure is the courier from <courier.3>, who runs to the right through a shallow sea and leaps over the waves. The camera tracks with the courier."
 YAML
 cozy diff -f shot.yaml
 ```

@@ -130,7 +130,7 @@ impl PlateMode {
             }
             Self::VfxEdit => "General prompt-directed VFX editing with an aligned source video",
             Self::MotionTransfer => {
-                "The character in the reference takes a person's place in the guide video and performs their motion"
+                "Makes the movement of a person in the guide video with the character in the reference: a dance, a gesture, also for a creature or a toy"
             }
             Self::Previs => "A rough 3D clip becomes a real film",
         }
