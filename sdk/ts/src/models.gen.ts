@@ -1138,7 +1138,7 @@ export interface PromptEnhancerEnhanceRequest {
   ref_limits?: Record<string, JsonValue> | null;
   /** Optional attached reference images staged for VLM inspection (in slot/asset order; omitted when digests are supplied only via `available_assets[].asset` / `media[].asset`). */
   images?: ModelMediaInput[];
-  /** The clip that an edit works on, of which Qwen4 is asked what its person does where the model has to be told (`motion_transfer`). */
+  /** The clip that an edit works on, of which Qwen4 is asked what happens in it where the model has to be told (`motion_transfer`, `previs`). */
   clip?: ModelMediaInput | null;
   /** Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide). */
   guide?: string | null;

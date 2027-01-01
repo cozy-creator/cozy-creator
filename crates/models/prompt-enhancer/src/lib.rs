@@ -1370,12 +1370,13 @@ pub mod ops {
             }
             let settings = bundle.inferable_params.clone();
             let mut bundle = with_settings(bundle, &params);
-            // The model follows the clip where its words name each movement (cr-804), and the person who asks for it rarely does.
-            if bundle.edit_mode.as_deref() == Some("motion_transfer")
+            // The model follows the clip where its words say who does what in it (cr-804), and the person who asks for it rarely does.
+            if let Some(edit) = bundle.edit_mode.as_deref()
                 && let Some(plate) = bundle.available_assets.iter_mut().find(|asset| asset.role == AssetRole::Edit && asset.kind.eq_ignore_ascii_case("video"))
                 && let Some(clip) = input.clip.as_ref().map(strassen_model::staged_media_digest).filter(|clip| !clip.is_empty())
+                && let Some(question) = watch::asked(edit, &clip, &bundle.human_prompt, bundle.duration_s)
             {
-                let env = ChildCallEnvelope::new(Value::Object(watch::asked(&clip, &bundle.human_prompt, bundle.duration_s)))
+                let env = ChildCallEnvelope::new(Value::Object(question))
                     .with_models(build_child_model_override("model", &checkpoint, &input.loras));
                 let does = match answer_of(req, QWEN4_ASK_OP, env).await {
                     Ok(answer) => whole(&answer).map(|does| api::think::strip_think_blocks(does).replace(['<', '>'], "").split_whitespace().collect::<Vec<_>>().join(" ")).map_err(|unused| unused.why),
@@ -3073,10 +3074,10 @@ N/A";
         }
     }
 
-    /// H3 left out a kneeling that its words didn't name (cr-804): Qwen4 is shown the clip first, and the plan is told what happens in it. No
-    /// other edit is.
+    /// H3 left out a kneeling that its words didn't name, and let two people of a rough clip change places (cr-804): for both kinds that follow
+    /// a clip Qwen4 is shown it first, and the plan is told what happens in it. For no other edit.
     #[test]
-    fn for_motion_transfer_the_plan_is_told_what_happens_in_the_clip() {
+    fn where_a_clip_is_followed_the_plan_is_told_what_happens_in_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let digest = format!("sha256:{}", hex::encode(Sha256::digest("a film")));
         let clip = dir.path().join("clip.mp4");
@@ -3091,13 +3092,16 @@ N/A";
             let plan = json!({"texts": [json!({"references": ["hero"], "params": {}, "prompt": text}).to_string()], "finish_reason": "stop"});
             let mut answers = json!({"texts": ["The performer kneels.\n\nThey get up."], "finish_reason": "stop"});
             answers["again"] = plan.clone();
-            let (made, calls) = run_enhance_with_mock(request, staged, dir.path().to_path_buf(), if edit == "motion_transfer" { answers } else { plan });
+            let (made, calls) = run_enhance_with_mock(request, staged, dir.path().to_path_buf(), if edit == "character_swap" { plan } else { answers });
             assert!(made.is_ok(), "{made:?}");
             calls.into_iter().map(|call| call.payload["payload"].clone()).collect::<Vec<_>>()
         };
-        let calls = ask("motion_transfer");
-        assert_eq!((calls.len(), &calls[0]["videos"], &calls[0]["video_end"]), (2, &json!([digest]), &json!(15.0)));
-        assert!(calls[1]["prompt"].as_str().unwrap().contains("context_only: true) — what happens in it, in order: The performer kneels. They get up."), "{}", calls[1]["prompt"]);
+        for (edit, asked) in [("motion_transfer", "the performer"), ("previs", "named by its color")] {
+            let calls = ask(edit);
+            assert_eq!((calls.len(), &calls[0]["videos"], &calls[0]["video_end"]), (2, &json!([digest]), &json!(15.0)), "{edit}");
+            assert!(calls[0]["prompt"].as_str().unwrap().contains(asked), "{edit}: {}", calls[0]["prompt"]);
+            assert!(calls[1]["prompt"].as_str().unwrap().contains("context_only: true) — what happens in it, in order: The performer kneels. They get up."), "{}", calls[1]["prompt"]);
+        }
         let calls = ask("character_swap");
         assert!(calls.len() == 1 && !calls[0]["prompt"].as_str().unwrap().contains("what happens in it"));
     }

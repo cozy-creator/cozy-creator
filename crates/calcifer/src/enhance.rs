@@ -1816,7 +1816,7 @@ pub(crate) fn build_bundle_enhancer_input(
         input.insert("images".into(), Value::Array(image_digests));
     }
     // Only where the rewriter may have to say what happens in it.
-    let motion = bundle.edit_mode.as_deref().map_or_else(|| inferable_params.iter().any(|param| param.name == "edit"), |edit| edit == "motion_transfer");
+    let motion = bundle.edit_mode.as_deref().map_or_else(|| inferable_params.iter().any(|param| param.name == "edit"), |edit| ["motion_transfer", "previs"].contains(&edit));
     if motion && let Some(clip) = bundle.available_assets.iter().find(|a| a.role == AssetRole::Edit && a.kind == "video" && a.asset.starts_with("sha256:")) {
         // A trimmed one isn't cut yet: behind its digest stand the frames (`compile_project_bundle`), for `rewritten` to cut.
         input.insert("clip".into(), json!(clip.asset));

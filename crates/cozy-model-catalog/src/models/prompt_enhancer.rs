@@ -54,7 +54,7 @@ pub struct EnhanceInput {
     /// Optional attached reference images staged for VLM inspection (in slot/asset order; omitted when digests are supplied only via `available_assets[].asset` / `media[].asset`).
     #[cozy(staged_media(image), default, max_items = 16)]
     pub images: Vec<StagedMedia>,
-    /// The clip that an edit works on, of which Qwen4 is asked what its person does where the model has to be told (`motion_transfer`).
+    /// The clip that an edit works on, of which Qwen4 is asked what happens in it where the model has to be told (`motion_transfer`, `previs`).
     #[cozy(staged_media(video))]
     pub clip: Option<StagedMedia>,
     /// Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide).
