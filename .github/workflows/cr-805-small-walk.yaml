@@ -1,5 +1,5 @@
 name: cr-805-small-walk
-# Lives on this check branch only: the script of a trial, line by line, on a machine without a card.
+# Lives on this check branch only: the script of the real run, with the small model, line by line, on a machine without a card; with a failure made on purpose.
 on:
   push:
     branches: [check/cr-805-small-walk]
@@ -14,7 +14,14 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh run download 53069675648 -D walk-small/a; gh run download 53073122797 -n tfs -D walk-small/new; gh run download 53064130648 -n kernels-new -D walk-small/k; find walk-small -type f | xargs ls -la
-          cp $(find walk-small/a -name cozy-linux-x86_64 -type f | head -1) walk-small/new/cozy; cp $(find walk-small/k -name '*.so') walk-small/new/
-          sudo mkdir -p /usr/local/lib/cozy/strassen /home/guest; sudo touch /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so
-          sudo bash walk-small/there.sh 1500; sudo find /home/guest/out -type f | head -50; for f in $(sudo find /home/guest/out -name '*.err'); do echo "== $f"; sudo tail -c 600 $f; done; sudo tail -c 3000 /home/guest/out/five.json
+          cd walk-real; D=$PWD; mkdir -p new w/{transformer,text_encoder,vae,audio_vae} t films
+          gh run download 53078156673 -D a; gh run download 53077122924 -n tfs -D new; gh run download 53064130648 -n kernels-new -D k; cp $(find a -name cozy-linux-x86_64) new/cozy; cp $(find k -name '*.so') new/; printf '#!/bin/bash\necho "REAL made up, attention in 8 bits: cond_video ${1:+}3.10 %%"\n' > new/real; printf '#!/bin/bash\necho "PARTS none"\n' > new/step_parts; chmod +x new/*
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
+          uv venv -q --python 3.12 v && uv pip install -q --python v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python v/bin/python numpy safetensors pydantic pydantic-settings einops tqdm diffusers transformers scipy pillow unfoldNd ftfy regex
+          git clone -q https://github.com/SandAI-org/MAGI-2-preview up && git -C up checkout -q f68a0f9; (cd small/toy; MAGI2_PREVIEW_UPSTREAM=$D/up ../../v/bin/python toy.py $D/t --text 1024 --layers 6 --experts 32 --only-weights && mv $D/t/model.safetensors $D/w/transformer/) 2>&1 | tail -1
+          H=https://huggingface.co; get() { curl -fsSL --retry 5 -o "$2" "$1"; }; get $H/sand-ai/MAGI-2-preview/resolve/main/stable-audio-open-1.0/model.safetensors w/audio_vae/model.safetensors; for f in config.json model.safetensors; do get $H/sand-ai/MAGI-2-TurboVAED/resolve/main/$f w/vae/$f; done
+          for f in $(curl -s $H/api/models/Qwen/Qwen3.5-0.8B/tree/main | grep -oE '"path":"[^"]+\.(json|safetensors|txt|jinja)"' | cut -d'"' -f4); do get $H/Qwen/Qwen3.5-0.8B/resolve/main/$f w/text_encoder/$f; done
+          sudo mkdir -p /usr/local/lib/cozy/strassen; sudo touch /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so
+          # the failure on purpose: the second step wants more room than there is, until a correction comes
+          ( until grep -q 'WAITING: int8 needs 99999' /tmp/run.txt 2> /dev/null; do sleep 2; done; echo 'say "the correction came"; need=1; ON=1' | sudo tee $D/more.sh > /dev/null; until grep -q '^[0-9:]* WAITING$' /tmp/run.txt; do sleep 2; done; sudo touch $D/enough ) &
+          sudo READY=1 ROOM1=1 ROOM2=99999 ROOM3=1 bash there.sh 1500 > /tmp/run.txt 2>&1; cut -c1-420 /tmp/run.txt
