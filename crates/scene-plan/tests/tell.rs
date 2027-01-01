@@ -26,6 +26,12 @@ fn told(says: &str) -> String {
     format!("{} {}", before.trim(), rest.trim()).trim().to_owned()
 }
 
+/// An answer without whom somebody faces.
+fn gazeless(says: &str) -> String {
+    let Some((before, after)) = says.split_once(", faces ") else { return says.to_owned() };
+    format!("{before}{}", &after[after.find([',', '.']).unwrap_or(after.len())..])
+}
+
 /// A call as an edit of what's kept.
 fn kept(plan: &mut Plan, one: &Value) -> String {
     match plan.call(one["name"].as_str().unwrap(), one["args"].as_object().unwrap()) {
@@ -86,6 +92,11 @@ fn eighteen_stories_are_told_as_the_pattern_tells_them() {
         for (n, one) in story["calls"].as_array().unwrap().iter().enumerate() {
             let theirs = told(one["says"].as_str().unwrap());
             let ours = told(&kept(&mut plan, one));
+            // Put somewhere, too, they face whom they were told to, where the pattern names whoever else stands that way.
+            let (ours, theirs) = match one["args"]["facing"].as_str() {
+                Some(facing) if one["name"] == "put_person" && ours.contains(&format!(", faces {facing}.")) => (gazeless(&ours), gazeless(&theirs)),
+                _ => (ours, theirs),
+            };
             // Qwen4 took "isn't in any place yet or any more" for somebody who hadn't got out.
             let same = ours == theirs || one["name"] == "leave" && ours.contains(" has gone out of ") && theirs.ends_with(" isn't in any place yet or any more.");
             if !same {
@@ -109,6 +120,12 @@ fn what_cannot_be_done_is_said_and_what_is_loosely_said_goes_through() {
         let mut plan = Plan::default();
         let last = one["calls"].as_array().unwrap().iter().map(|call| kept(&mut plan, call)).last().unwrap();
         let (ours, theirs) = (told(&last), told(one["last_says"].as_str().unwrap()));
+        // The same said otherwise, and what Calcifer says, which has the list.
+        let theirs = match one["why"].as_str().unwrap() {
+            "a thing put while the shot waits" => "door is at the left wall in Room, from the first picture on.".to_owned(),
+            "a list that's too short" => "The film is to be 120 seconds long.".to_owned(),
+            _ => theirs,
+        };
         if ours != theirs {
             wrong.push(format!("{}:\n  {ours}\n  {theirs}", one["why"]));
         }

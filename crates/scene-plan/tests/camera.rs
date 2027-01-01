@@ -1,4 +1,4 @@
-//! The cameras of the twelve stories: as many heads as in the JavaScript pattern's pictures (`heads.json`: of each shot, whose are seen as it begins, in
+//! The cameras of the eighteen stories: as many heads as in the JavaScript pattern's pictures (`heads.json`: of each shot, whose are seen as it begins, in
 //! its middle and as it ends). Which side a camera takes isn't compared, as two are often nearly as good.
 use std::time::Instant;
 
