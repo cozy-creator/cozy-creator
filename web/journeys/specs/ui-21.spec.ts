@@ -19,11 +19,11 @@ const SCENE = {
   },
 }
 
-test("UI-22: a Scene opened plays as a grey film over its cuts, with names, what happens, and the place from above", async ({ page }, info) => {
+test("UI-21: a Scene opened plays as a grey film over its cuts, with names, what happens, and the place from above", async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const health = new PageHealthGuard(page)
-  const shots = new StepScreenshots("ui-22", info)
-  const scratch = createScratchProject("ui22_scene")
+  const shots = new StepScreenshots("ui-21", info)
+  const scratch = createScratchProject("ui21_scene")
   try {
     runCozy(["apply", "-f", "-"], scratch.projectDir, `greenhouse:\n  kind: scene\n  scene: ${JSON.stringify(SCENE)}\n`)
     await page.goto(`${scratch.url}/nodes/greenhouse`)

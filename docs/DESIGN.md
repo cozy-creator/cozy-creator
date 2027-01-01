@@ -250,6 +250,8 @@ A box of kind `scene` holds one in its field `scene`, as how things stand to eac
 
 Nobody says where a camera stands, only whom and what the picture is to show, how large and from which side. `camera` fits views from 24 sides and four heights exactly around them over the whole shot, with whoever acts in it; rates each by what can be counted, such as faces turned away or people who'd change sides after a cut; draws the best ones 96 points wide at five moments; and takes the one whose pictures show most. "The picture shows …" in an answer is read from the picture, and `look_at` shows a shot as it begins, in its middle and as it ends, and from above.
 
+Opened on the page, a Scene plays as a grey film over its cuts: everybody's name over their head, a line for what just happens, the place from above with who is where and the camera, and its shots as a strip (`web/app/src/canvas/scene`, cl-1959). `…/assets/{name}/scene` says where everybody is four times a second, and each shot's clip and still are drawn in memory as they're asked for (`scene_film.rs`). None of it is written to a disk, neither here nor in the browser's cache, as a Scene may be of an encrypted project. What the assistant changes shows at once.
+
 A chat is offered `begin_scene` always, and the other functions once the project has a Scene, so no other chat carries them. `begin_scene` answers with how a Scene is told. A call names the Scene if there are several. Calls that change a Scene don't count towards the 50 things after which a chat that has rendered nothing stops, as each is a step that stands there; after 250 of them a person is asked.
 
 ### Reusable results
