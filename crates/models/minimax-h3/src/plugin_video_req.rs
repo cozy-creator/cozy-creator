@@ -173,6 +173,15 @@ impl MediaSource {
         }
     }
 
+    /// Whether it's the same file as `other`, whatever field each came in.
+    fn is_file_of(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ref { value, .. }, Self::Ref { value: other, .. }) => value == other,
+            (Self::Staged(path), Self::Staged(other)) => path == other,
+            _ => false,
+        }
+    }
+
     pub fn from_opt_staged(field: &str, media: Option<&StagedMedia>) -> Option<Self> {
         media.map(|m| Self::from_staged_media(field, m))
     }
@@ -924,7 +933,9 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
                     r.prompt_ref.name
                 ));
             }
-            let mut pr = r.prompt_ref.clone().with_source_index(idx);
+            // A file that came before under another name is that one: both names mean it, and it's attached once.
+            let same = |other: &ParsedPromptRef| other.input.kind == r.input.kind && other.input.source.is_file_of(&r.input.source);
+            let mut pr = r.prompt_ref.clone().with_source_index(plan.parsed_refs.iter().position(same).unwrap_or(idx));
             if r.prompt_ref.kind == PromptReferenceKind::Video {
                 // On plate edits with an audio-bearing plate, do not auto-enable an auxiliary
                 // `<Video N>`'s soundtrack unless the user explicitly requested `use_audio=true`
@@ -996,9 +1007,13 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
                     )));
                 }
             }
+            let attached = |at: usize, pref: &PromptReference| !call.references[..at].iter().any(|other| other.source_index.is_some() && other.source_index == pref.source_index && other.kind.ref_kind() == pref.kind.ref_kind());
             let final_refs: Vec<H3ReferenceInput> = call
                 .references
                 .iter()
+                .enumerate()
+                .filter(|(at, pref)| attached(*at, pref))
+                .map(|(_, pref)| pref)
                 .filter(|pref| pref.kind != PromptReferenceKind::AnchorVideo)
                 .filter(|pref| allow_any_audio || pref.kind != PromptReferenceKind::Audio)
                 .filter_map(|pref| {
@@ -1008,7 +1023,7 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
                             return None;
                         }
                         if input_ref.kind == RefKind::Video {
-                            input_ref.has_audio = Some(pref.use_audio);
+                            input_ref.has_audio = Some(call.references.iter().any(|one| one.source_index == pref.source_index && one.use_audio));
                         }
                         Some(input_ref)
                     })
@@ -2953,6 +2968,28 @@ mod tests {
         assert_eq!(asked(pickup(30), 2.0).unwrap(), KeyframeAnchor::At(22 + 48));
         assert_eq!(asked(pickup(60), 2.0).unwrap(), KeyframeAnchor::At(56 + 48));
         assert!(asked(pickup(60), 1e9).unwrap_err().contains("past the new part's last picture"));
+    }
+
+    /// A picture or a clip under two names is attached once, and the words of both point to it: two people found in one frame, a box and its copy.
+    #[test]
+    fn a_file_under_two_names_is_attached_once() {
+        let asked = |references: Value, text: &str| {
+            let input = GenerateInput::from_wire_value(json!({ "prompt": { "text": text, "references": references }, "duration_s": 5 })).unwrap();
+            let MinimaxH3PreparedRequest::Standard(req) = prepare_generate_request(&input, (None, None)).unwrap() else { panic!("expected Standard") };
+            req
+        };
+        let found = |name: &str, looks: &str, file: &str| json!({ "key": name, "type": "image", "file": file, "asset_type": "character", "role": "returns", "description": looks });
+        let both = asked(json!([found("Mara", "a tall woman in a red coat", "frame"), found("Joe", "a boy with a cap", "frame"), found("Ute", "a woman with a dog", "other")]), "<Mara> waves, <Joe> and <Ute> wave back.");
+        assert_eq!(both.references.len(), 2, "{:?}", both.references);
+        for told in ["a tall woman in a red coat", "a boy with a cap", "a woman with a dog"] {
+            let line = both.effective_prompt.lines().find(|line| line.contains(told)).unwrap_or_else(|| panic!("{}", both.effective_prompt));
+            assert!(line.contains(if told.contains("dog") { "<Picture 2>" } else { "<Picture 1>" }), "{line}");
+        }
+        assert!(!both.effective_prompt.contains("<Picture 3>"), "{}", both.effective_prompt);
+        let clip = |name: &str, sound: bool| json!({ "key": name, "type": "video", "file": "clip", "use_audio": sound });
+        let twice = asked(json!([clip("Walk", false), clip("Walk_copy", true)]), "As in <Walk>, with the steps of <Walk_copy>.");
+        assert_eq!((twice.references.len(), twice.references[0].has_audio), (1, Some(true)));
+        assert!(!twice.effective_prompt.contains("<Video 2>"), "{}", twice.effective_prompt);
     }
 
     /// One turn, pinned to its picture at both ends, under its caption alone. Its sound is computed with it: without that the picture is another.

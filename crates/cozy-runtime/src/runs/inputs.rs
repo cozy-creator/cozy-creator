@@ -387,7 +387,11 @@ fn validate_request_obj(
         }
     }
     validate_envelope_fields(&schema, obj)?;
-    needs::labels::settle(&schema, obj);
+    let content = |file: &str| {
+        let file = file.trim();
+        inputs.iter().find(|input| input.input_id.trim() == file).map_or_else(|| file.to_owned(), |input| input.digest.trim().to_owned())
+    };
+    needs::labels::settle(&schema, obj, &content);
     let staged = build_staged_set(inputs);
     for field in &schema.fields {
         if let Some(val) = obj.get_mut(&field.name) {

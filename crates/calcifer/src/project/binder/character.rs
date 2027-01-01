@@ -2,7 +2,7 @@
 //! an ordinary image (`face` first, then `body`, preserving RC direct-call and pre-PR saved
 //! rewrite ordering). Keep the grouping until edit promotion and Stage 3 binding determine labels.
 use super::{
-    Binder, HashMap, PromptBindState, PromptToken, graph, json, name_key, render_tokenized_prompt,
+    Binder, HashMap, PromptBindState, PromptToken, graph, json, labels, name_key, render_tokenized_prompt,
 };
 
 use api::canonical_prompt::{contains_media_label, six_section};
@@ -76,6 +76,16 @@ impl Binder<'_> {
             if face_only {
                 reference["metadata"]["scope"] = json!("face");
                 reference["metadata"]["locked_include"] = json!(true);
+            }
+            // A picture of the words' own may be this sheet: it's sent once, as the sheet.
+            let held = labels::same_as(&state.references, &reference, &str::to_owned).filter(|&at| state.by_number && state.references[at]["metadata"]["character_id"].is_null());
+            if let Some(at) = held {
+                let key = state.references[at]["key"].as_str().unwrap_or_default().to_owned();
+                let edited = state.references[at]["role"] == "edit";
+                state.references[at] = reference;
+                state.references[at]["key"] = json!(key);
+                if edited { state.references[at]["role"] = json!("edit") }
+                return Ok(key);
             }
             state.references.push(reference);
             Ok(key)

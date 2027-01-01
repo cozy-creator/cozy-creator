@@ -190,6 +190,31 @@ struct PromptBindState {
     said: Vec<String>,
     nothing: Vec<String>,
     missing_keys: BTreeSet<String>,
+    /// Its model knows pictures by their numbers (`labels::by_number`): a file that's there already is that reference, whatever it's called here.
+    by_number: bool,
+}
+
+impl PromptBindState {
+    /// The key of the reference that `one` is: itself, or the one that has its file already.
+    fn attach(&mut self, one: Value) -> String {
+        let key = one["key"].as_str().unwrap_or_default().to_owned();
+        let held = labels::same_as(&self.references, &one, &str::to_owned).filter(|_| self.by_number);
+        let idx = held.unwrap_or(self.references.len());
+        match held {
+            Some(idx) => labels::joins(&mut self.references[idx], &one),
+            None => self.references.push(one),
+        }
+        self.keys.insert(key, idx);
+        self.references[idx]["key"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// What a rewrite calls the reference that `id` names.
+    fn attached(&self, id: &str) -> Option<&str> {
+        let key = canonical_media_key(id);
+        let (_, &idx) = self.keys.iter().find(|(held, _)| canonical_media_key(held) == key)?;
+        let one = self.references.get(idx)?;
+        one["metadata"]["semantic_id"].as_str().or(one["key"].as_str())
+    }
 }
 
 struct Binder<'a> {
@@ -1379,14 +1404,19 @@ impl<'a> Binder<'a> {
     /// Whether `mention` names the video that's edited in place once more, all of what's edited: its model has it already, as its makers ask for it,
     /// and isn't given it again as a reference (cl-1965). Another part of it is another video.
     fn is_edited_clip(&self, mention: &graph::Mention) -> bool {
-        if !mention.role.is_reference() || mention.part.is_some() {
+        if !mention.role.is_reference() {
             return false;
+        }
+        let file = |mention: &graph::Mention| self.found(&graph::Mention { span: None, ..*mention }).flatten().map(|named| named.file);
+        // A file put into the field as it is.
+        let given = self.video_plate().and_then(|plate| self.call.fields.get(plate)?.as_str()).map(str::trim).filter(|plate| plate.starts_with("sha256:"));
+        if let Some(given) = given {
+            return mention.span.is_none() && file(mention).is_some_and(|file| file == given);
         }
         let Some(clip) = self.edited_clip() else { return false };
         let Some(clip) = self.mention_of(&clip) else { return false };
-        let file = |mention: &graph::Mention| self.found(&graph::Mention { span: None, ..*mention }).flatten().map(|named| named.file);
         let same = self.canonical_target_key(&graph::Mention { role: mention.role, ..clip }) == self.canonical_target_key(mention);
-        same || clip.part.is_none() && clip.span == mention.span && file(&clip).is_some_and(|clip| file(mention) == Some(clip))
+        same || clip.span == mention.span && file(&clip).is_some_and(|clip| file(mention) == Some(clip))
     }
 
     /// Whether a field of its own holds `mention`'s box, as an upscale's holds the clip it works on: in words that take no file it's a name then.
@@ -1873,6 +1903,7 @@ impl<'a> Binder<'a> {
             return PromptAction::Keep;
         }
         if self.is_edited_clip(&mention) {
+            self.found(&mention).flatten().iter().for_each(|named| self.record_inline(named));
             return PromptAction::Words(EDITED_CLIP.to_owned());
         }
         if mention.is_edit() && kind == TEXT {
@@ -1956,16 +1987,15 @@ impl<'a> Binder<'a> {
             return PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()));
         }
         self.record_inline(&named);
-        match state.keys.get(&named.key).copied() {
+        let key = match state.keys.get(&named.key).copied() {
             Some(idx) => {
                 if is_edited {
                     state.references[idx]["role"] = json!("edit");
                     state.references[idx]["file"] = json!(named.file);
                 }
+                state.references[idx]["key"].as_str().unwrap_or(&named.key).to_owned()
             }
             None => {
-                let idx = state.references.len();
-                state.keys.insert(named.key.clone(), idx);
                 // H3 finds a picture by the name in its words, and a part of a take isn't found by its box's alone.
                 state.names.insert(named.key.clone(), if mention.part.is_some() { mention.spelled(mention.name) } else { mention.name.to_owned() });
                 let mut reference = json!({
@@ -1981,10 +2011,10 @@ impl<'a> Binder<'a> {
                 if !named.metadata.is_empty() {
                     reference["metadata"] = Value::Object(named.metadata.clone());
                 }
-                state.references.push(reference);
+                state.attach(reference)
             }
-        }
-        PromptAction::BoundRef { key: named.key }
+        };
+        PromptAction::BoundRef { key }
     }
 
     /// Whether a person named more than `spec` takes, which is refused. A run's own files are, as they're bound (`inline_overflow`).
@@ -2029,6 +2059,7 @@ impl<'a> Binder<'a> {
             said: vec![],
             nothing: vec![],
             missing_keys: BTreeSet::new(),
+            by_number: labels::by_number(spec),
         };
         let is_primary = primary_prompt_field(self.call.callable) == Some(at);
         let form = prompt_form_for_package(self.call.package);
@@ -2053,7 +2084,7 @@ impl<'a> Binder<'a> {
             // A rewrite kept from before may have chosen the edited video as a reference too.
             let chosen: Vec<&String> = ep.into_iter().flat_map(|ep| &ep.selected_references)
                 .filter(|id| !self.mention_of(id).is_some_and(|mention| self.is_edited_clip(&mention))).collect();
-            let plan_refs = has_selection.then(|| chosen.iter().map(|id| SelectedRef::new((*id).clone())).collect::<Vec<_>>());
+            let plan_refs = has_selection.then(|| chosen.iter().map(|id| SelectedRef::new(state.attached(id).unwrap_or(id))).collect::<Vec<_>>());
 
             // Strip any missing/deleted mentions recorded from Original AND normalize author
             // aliases (e.g. dotted-box `<hero.v1>` -> `<hero_v1>`, `<self.1>` -> `<Shot.1>`)
@@ -2082,7 +2113,7 @@ impl<'a> Binder<'a> {
                     {
                         return PromptAction::Strip;
                     }
-                    if let Some(found) = state.keys.keys().find(|k| canonical_media_key(k) == key) {
+                    if let Some(found) = state.attached(&key) {
                         let canonical = format!("<{}{found}>", mention.written_prefix());
                         if canonical != format!("<{inner}>") {
                             return PromptAction::Words(canonical);
@@ -2125,11 +2156,12 @@ impl<'a> Binder<'a> {
             bundle.lock_required_single_reference();
             // What it chose and can't be found is never left out: the person sees which, and nothing is sent.
             let lost = chosen.into_iter()
+                .map(|id| state.attached(id).unwrap_or(id))
                 .find(|id| bundle.find_asset(id).is_none() && bundle.group_assets(id).is_empty() && !bundle.has_slot_only_asset(id));
             if let Some(id) = lost {
                 let why = format!("The enhanced prompt uses {id}, which your own prompt doesn't mention. Press Refresh at the enhanced prompt.");
                 self.lost_choice = true;
-                self.broken.push(Broken { mention: id.clone(), why, empty: None });
+                self.broken.push(Broken { mention: id.to_owned(), why, empty: None });
                 return Value::Null;
             }
             let plan = InvocationPlan {
@@ -3331,7 +3363,7 @@ mod tests {
     fn bind(call: &Call) -> Result<Bound, Error> {
         let bound = super::bind(call)?;
         let mut again = bound.payload.clone();
-        needs::labels::settle(&call.callable.request, &mut again);
+        needs::labels::settle(&call.callable.request, &mut again, &str::to_owned);
         assert_eq!(again, bound.payload);
         Ok(bound)
     }
@@ -3657,10 +3689,11 @@ mod tests {
         for c in 'a'..='f' {
             lock.files.insert(hash(c), folder::File { sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default() });
         }
-        let names = ["mara", "ashlyn", "elena", "kenji", "photo", "Kitchen"];
+        // The last has mara's picture.
+        let names = ["mara", "ashlyn", "elena", "kenji", "photo", "Kitchen", "mara_copy"];
         let boxed = |name: &&str| Boxed { name: (*name).into(), id: format!("{name}-id"), at: None, fields: vec![("node_kind".into(), json!("image"))] };
         let doc = Doc::of(&Folder::at(dir.path()), &Written { head: vec![], boxes: names.iter().map(boxed).collect() }, &lock).unwrap();
-        let stand: Vec<_> = ('a'..='f').map(|c| Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash(c))])), ..Default::default() }).collect();
+        let stand: Vec<_> = ('a'..='f').chain(['a']).map(|c| Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash(c))])), ..Default::default() }).collect();
         for (model, function, label) in [("flux.3-klein", "image", "image N"), ("qwen-image-2", "image", "<imageN>"), ("ideogram-4-6", "image", "image N"), ("minimax-h3-image", "generate", "<Picture N>"), ("p-h3-image", "generate", "<Picture N>")] {
             let builtin = api::builtins::find(model).unwrap();
             let interface = builtin.interface();
@@ -3694,6 +3727,11 @@ mod tests {
             let (text, files) = sent("Put <mara> in <edit:Kitchen>.", "Place the woman in <mara> at the stove of <Kitchen>.");
             let [first, second] = ["1", "2"].map(|n| label.replace('N', n));
             assert_eq!((text, files), (format!("Place the woman in {second} at the stove of {first}."), vec![hash('f'), hash('a')]), "{model}");
+            // One file is sent once, however many boxes have it (Paul, 2027-01-01).
+            for full in ["", "Put <mara> beside <mara_copy> in <Kitchen>."] {
+                let (text, files) = sent("Put <mara> beside <mara_copy> in <edit:Kitchen>.", full);
+                assert_eq!((text, files), (format!("Put {second} beside {second} in {first}."), vec![hash('f'), hash('a')]), "{model} {full}");
+            }
         }
     }
 
