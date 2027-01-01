@@ -912,35 +912,7 @@ impl Stream<'_, '_> {
         let values = self.reader.read_local(start, count, self.control)?;
         observe(start, cols, &values);
         self.read_bytes += count as u64 * pending.row_source_bytes;
-        let shape = [count as u64, cols as u64];
-        let amax = self.maximum.to_le_bytes();
-        let mut arrays = BTreeMap::from([(
-            "values",
-            PartBytes {
-                dtype: &Dtype::F32,
-                shape: &shape,
-                bytes: &values,
-            },
-        )]);
-        if pending.nvfp4 {
-            arrays.insert(
-                "tensor_amax",
-                PartBytes {
-                    dtype: &Dtype::F64,
-                    shape: &[],
-                    bytes: &amax,
-                },
-            );
-        }
-        let encoded = encode::quantize_measured(
-            &encode::Input {
-                dtype: &spec.dtype,
-                shape: &shape,
-                encoding: &spec.encoding,
-                arrays: &arrays,
-            },
-            &spec.strategy,
-        )?;
+        let encoded = encode_rows(spec, &values, cols, pending.nvfp4.then_some(self.maximum))?;
         if encoded.parts.len() != pending.parts.len() {
             return fail(Kind::Integrity, "quantizer changed its resolved part count");
         }
@@ -1006,6 +978,40 @@ impl Stream<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Rows in F32, encoded on all cores. No row depends on another, so the bytes are those of one core. A core gets 64 rows or more: beside
+/// them the one row of scratch that each needs is little.
+fn encode_rows(spec: &QuantizeTensor, values: &[u8], cols: usize, amax: Option<f64>) -> Result<encode::Quantized> {
+    let row = cols * 4;
+    let amax = amax.map(f64::to_le_bytes);
+    let some = |values: &[u8]| {
+        let shape = [(values.len() / row) as u64, cols as u64];
+        let mut arrays = BTreeMap::from([("values", PartBytes { dtype: &Dtype::F32, shape: &shape, bytes: values })]);
+        if let Some(amax) = &amax {
+            arrays.insert("tensor_amax", PartBytes { dtype: &Dtype::F64, shape: &[], bytes: amax });
+        }
+        encode::quantize_measured(&encode::Input { dtype: &spec.dtype, shape: &shape, encoding: &spec.encoding, arrays: &arrays }, &spec.strategy)
+    };
+    let rows = values.len() / row;
+    let cores = std::thread::available_parallelism().map_or(1, usize::from).min(rows / 64).max(1);
+    let mut done = std::thread::scope(|scope| {
+        let parts: Vec<_> = values.chunks(rows.div_ceil(cores) * row).map(|part| scope.spawn(|| some(part))).collect();
+        parts.into_iter().map(|part| part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect::<Vec<_>>()
+    })
+    .into_iter();
+    let mut all = done.next().ok_or_else(|| invalid("no rows to quantize"))??;
+    for next in done {
+        let next = next?;
+        all.stats.merge(&next.stats);
+        for (to, part) in all.parts.iter_mut().zip(next.parts) {
+            if !part.shape.is_empty() && part.role != "codebook" {
+                to.shape[0] += part.shape[0];
+                to.bytes.extend(part.bytes);
+            }
+        }
+    }
+    Ok(all)
 }
 
 /// One part of a `Stream` as the put reads it; a failure is kept for the put's caller to return.
@@ -1278,6 +1284,38 @@ mod tests {
     use super::quantization_implementation;
     use crate::format::encode;
 
+
+    #[test]
+    fn rows_encoded_on_all_cores_are_those_of_one() {
+        let (rows, cols) = (300_usize, 512_usize);
+        let values: Vec<u8> = (0..rows * cols).flat_map(|i| ((i as f32 * 0.37).sin() * (1.0 + (i / cols) as f32 * 0.01)).to_le_bytes()).collect();
+        let shape = [rows as u64, cols as u64];
+        for name in ["int8.convrot", "w4a8.convrot", "fp8.rowwise", "nvfp4", "ggml.q8_0", "ggml.q4_k"] {
+            let scheme = crate::quantize::SchemeSpec::parse(name).unwrap();
+            let spec = super::QuantizeTensor {
+                component: "m".into(),
+                key: "w".into(),
+                source_dtype: super::Dtype::F32,
+                shape: shape.to_vec(),
+                dtype: super::Dtype::BF16,
+                encoding: scheme.encoding.clone(),
+                strategy: scheme.strategy.to_owned(),
+                fit: None,
+            };
+            let amax = 4.0_f64;
+            let bytes = amax.to_le_bytes();
+            let part = |dtype, shape, bytes| super::PartBytes { dtype, shape, bytes };
+            let mut arrays = std::collections::BTreeMap::from([("values", part(&super::Dtype::F32, &shape[..], &values[..]))]);
+            if name == "nvfp4" {
+                arrays.insert("tensor_amax", part(&super::Dtype::F64, &[], &bytes));
+            }
+            let input = encode::Input { dtype: &spec.dtype, shape: &shape, encoding: &spec.encoding, arrays: &arrays };
+            let one = encode::quantize_measured(&input, &spec.strategy).unwrap();
+            let all = super::encode_rows(&spec, &values, cols, (name == "nvfp4").then_some(amax)).unwrap();
+            assert!(one.parts == all.parts, "{name}");
+            assert!((one.stats.sse - all.stats.sse).abs() <= 1e-9 * one.stats.sse, "{name}");
+        }
+    }
     #[test]
     fn build_time_quantization_implementation_hash_matches_sha256() {
         let got = quantization_implementation();
