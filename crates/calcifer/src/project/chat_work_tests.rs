@@ -1530,7 +1530,7 @@ fn a_box_says_who_wrote_its_full_text_and_whether_it_holds() {
     deep(async {
         let chat = Chat::new().await;
         let full = "A photograph of a wooden boat at dusk.";
-        let (status, wrote) = chat.calls("write_box", json!({"name": "Boat", "kind": "image", "tool": IMAGE, "prompt": "A boat at dusk.", "expanded": full}), None).await;
+        let (status, wrote) = chat.calls("write_box", json!({"name": "Boat", "kind": "image", "tool": IMAGE, "fields": {"prompt": "A boat at dusk."}, "expanded": full}), None).await;
         assert_eq!(status, 200, "{wrote}");
         let says = async |by: &str, holds: bool| {
             let read = chat.asks(reqwest::Method::GET, "assets/Boat", json!({})).await.1;
@@ -1576,7 +1576,7 @@ fn a_box_says_who_wrote_its_full_text_and_whether_it_holds() {
         set("official").await;
         let read = chat.asks(reqwest::Method::GET, "assets/Film", json!({})).await.1;
         assert_eq!(read.get("asset").unwrap_or(&read)["full"], json!({"model": VIDEO, "by": "rewriter", "holds": true}), "{read}");
-        let (status, wrote) = chat.calls("write_box", json!({"name": "Boat", "prompt": "A boat at dusk.", "expanded": full}), None).await;
+        let (status, wrote) = chat.calls("write_box", json!({"name": "Boat", "fields": {"prompt": "A boat at dusk."}, "expanded": full}), None).await;
         assert_eq!(status, 200, "{wrote}");
         says("assistant", true).await;
         set("off").await;

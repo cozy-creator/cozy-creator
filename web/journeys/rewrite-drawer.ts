@@ -137,11 +137,11 @@ test("the full text says who wrote it, and when it's out of date", async ({ page
     await shots.snap(page, "by_the_rewriter")
 
     // The assistant's own function, as a chat calls it: the short prompt and the same in full.
-    const given = { name: "shot", prompt: "A wooden boat at dusk.", expanded: "summary: A wooden boat drifts past the quay at dusk.\n\ndetailed_description: [Shot 1] The boat glides from left to right." }
+    const given = { name: "shot", fields: { prompt: "A wooden boat at dusk." }, expanded: "summary: A wooden boat drifts past the quay at dusk.\n\ndetailed_description: [Shot 1] The boat glides from left to right." }
     const before = asked.length
     const status = await page.evaluate(async ([to, body]) => (await fetch(to, { method: "POST", headers: { "content-type": "application/json" }, body })).status, [url().replace(/assets\/[^/]+$/, "functions/write_box"), JSON.stringify({ arguments: given })])
     expect(status).toBe(200)
-    await expect(prompt).toHaveText(given.prompt)
+    await expect(prompt).toHaveText(given.fields.prompt)
     await expect(words).toContainText("A wooden boat drifts past the quay at dusk.")
     await expect(title).toHaveText("for MiniMax H3, written by the assistant")
     // It holds, so it stays as the page asks ahead for a rewrite, and no line says that it's old.
