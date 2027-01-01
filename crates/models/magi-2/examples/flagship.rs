@@ -96,7 +96,7 @@ fn main() {
                 let inside = std::cell::RefCell::new(Vec::new());
                 let asked = std::cell::Cell::new(0);
                 let tau = of("SPARSE").map(|tau| tau as f32);
-                let heads = Attn { approx: if card { Approx::Int8Dense } else { Approx::Exact }, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
+                let heads = Attn { approx: if card && std::env::var_os("EXACT").is_none() { Approx::Int8Dense } else { Approx::Exact }, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
                 let branch = Branch { given: [v[2], v[3], v[4]], turns: [v[5], v[6]], rows };
                 let made = transformer(ops, &c, &[branch], [v[0], v[1]], |b, q, (k, v), sinks| {
                     let layer = asked.get();

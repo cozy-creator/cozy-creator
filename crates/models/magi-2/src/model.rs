@@ -202,6 +202,9 @@ pub fn transformer<'g>(
                 note(format!("between_{layer:02}"), streams);
                 let mlp = Part { b, c, rows: &branch.rows, outer, name: "mlp" };
                 let read = mlp.read(streams)?;
+                if i == 0 {
+                    note(format!("mlpread_{layer:02}"), read.x);
+                }
                 let x = b.reshape(read.x, row)?;
                 if outer {
                     let made = mlp.dense(x)?;
