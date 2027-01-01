@@ -87,11 +87,19 @@ fn main() {
                 ("sin", sin.desc().clone(), sin.bytes().to_vec()),
             ];
             let named: Vec<(&str, TensorDesc)> = inputs.iter().map(|(n, d, _)| (*n, d.clone())).collect();
+            let inside = std::cell::RefCell::new(Vec::new());
+            let names = std::cell::RefCell::new(Vec::new());
+            let look = film.join("../inside-truth.safetensors").exists();
             let graph = Ops::record_multi(&named, weights.as_ref(), |ops, v| {
                 let heads = Attn { approx: if card { Approx::Int8Dense } else { Approx::Exact }, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
                 let branch = Branch { given: [v[2], v[3], v[4]], turns: [v[5], v[6]], rows };
-                let made = transformer(ops, &c, &[branch], [v[0], v[1]], |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads))?;
-                Ok(made.into_iter().flatten().collect())
+                let made = transformer(ops, &c, &[branch], [v[0], v[1]], |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads), &inside)?;
+                let mut out: Vec<_> = made.into_iter().flatten().collect();
+                for (name, x) in inside.borrow_mut().drain(..).filter(|_| look) {
+                    names.borrow_mut().push(name);
+                    out.push(ops.cast(x, DType::F32)?);
+                }
+                Ok(out)
             }).unwrap();
             let fed: BTreeMap<_, _> = graph.inputs.iter().copied().zip(inputs.iter().map(|(_, _, x)| x.clone())).collect();
             let mut be = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig { enable_cuda_graphs: std::env::var_os("GRAPHS").is_some(), ..LiveBackendConfig::default() });
@@ -125,6 +133,18 @@ fn main() {
                 }
             }
             println!("{line}");
+            if look {
+                let (truth, theirs) = (read(&film.join("../inside-truth.safetensors")), read(&film.join("../inside-16.safetensors")));
+                for (i, name) in names.borrow().iter().enumerate() {
+                    let ours = floats(&out[&graph.outputs[2 + i]]);
+                    let Some(exact) = truth.get(name).map(|x| floats(&x.1)) else { continue };
+                    let other = floats(&theirs[name].1);
+                    let off = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / b.iter().map(|b| b * b).sum::<f32>()).sqrt() * 100.0;
+                    let (rows, each) = (rows.by_kind(), ours.len() / rows.total());
+                    let (v, a) = (rows[0] * each, (rows[0] + rows[1]) * each);
+                    println!("INSIDE {name}: {:.2} % from 32 bits (picture {:.2}, sound {:.2}, text {:.2}), the original's 16 bits {:.2} %", off(&ours, &exact), off(&ours[..v], &exact[..v]), off(&ours[v..a], &exact[v..a]), off(&ours[a..], &exact[a..]), off(&other, &exact));
+                }
+            }
         }
     }
 }

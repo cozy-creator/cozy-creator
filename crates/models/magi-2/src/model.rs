@@ -176,7 +176,10 @@ pub fn transformer<'g>(
     branches: &[Branch<'g>],
     noise: [Value<'g>; 2],
     kernel: impl Fn(&Ops<'g>, Value<'g>, (Value<'g>, Value<'g>), Value<'g>) -> Result<Value<'g>>,
+    // On the check branch only: the first branch's values on the way, by name.
+    inside: &std::cell::RefCell<Vec<(String, Value<'g>)>>,
 ) -> Result<Vec<[Value<'g>; 2]>> {
+    let note = |name: String, x: Value<'g>| inside.borrow_mut().push((name, x));
     let all = STREAMS * c.width;
 
     let time = |noise: Value<'g>| ops.timestep_embedding(noise, c.time_channels, TimeEmbed::DIFFUSERS_X1000);
@@ -201,18 +204,25 @@ pub fn transformer<'g>(
                 let row = [1, branch.rows.total(), c.width];
                 let attention = Part { b, c, rows: &branch.rows, outer, name: "attn" };
                 let read = attention.read(streams[i])?;
-                let streams = attention.write(streams[i], &read, attention.attention(b.reshape(read.x, row)?, branch.turns, &kernel)?)?;
+                let made = attention.attention(b.reshape(read.x, row)?, branch.turns, &kernel)?;
+                note(format!("read_{layer:02}"), read.x);
+                note(format!("attention_{layer:02}"), made);
+                let streams = attention.write(streams[i], &read, made)?;
+                note(format!("between_{layer:02}"), streams);
                 let mlp = Part { b, c, rows: &branch.rows, outer, name: "mlp" };
                 let read = mlp.read(streams)?;
                 let x = b.reshape(read.x, row)?;
                 if outer {
-                    return mlp.write(streams, &read, mlp.dense(x)?);
+                    let made = mlp.dense(x)?;
+                    note(format!("mlp_{layer:02}"), made);
+                    return mlp.write(streams, &read, made);
                 }
                 waiting.push((read, mlp.beside_experts(x)?));
                 Ok(streams)
             })
         })?;
         if outer {
+            note(format!("layer_{layer:02}"), streams[0]);
             continue;
         }
         let slice = c.experts_width() / c.experts.heads;
@@ -225,11 +235,14 @@ pub fn transformer<'g>(
             each(branches, |i, branch| {
                 let (read, [beside, _]) = &waiting[i];
                 let made = b.linear("merge_linear", b.concat(&heads[i], 2)?, c.width)?;
-                Part { b, c, rows: &branch.rows, outer, name: "mlp" }.write(streams[i], read, b.add(made, *beside)?)
+                let made = b.add(made, *beside)?;
+                note(format!("mlp_{layer:02}"), made);
+                Part { b, c, rows: &branch.rows, outer, name: "mlp" }.write(streams[i], read, made)
             })
         })?;
     }
 
+    note("last".into(), streams[0]);
     let o = ops.sub("post_adapter");
     let ends = branches.iter().zip(streams).map(|(branch, streams)| {
         let [picture, sound, _] = branch.rows.by_kind();

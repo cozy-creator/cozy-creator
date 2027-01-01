@@ -97,7 +97,7 @@ async fn denoised<'r>(req: &mut Request<'r>, clip: Rows, words: &[Tensor<'r>; 2]
                 Ok(Branch { given: [picture, sound, text], turns: [i[2 + 2 * n], i[3 + 2 * n]], rows: rows[n] })
             };
             let noise = o.reshape(step.table("told")?, [1])?;
-            let made = transformer(&o, &c, &[branch(0)?, branch(1)?], [noise; 2], |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads))?;
+            let made = transformer(&o, &c, &[branch(0)?, branch(1)?], [noise; 2], |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads), &Default::default())?;
             let guided = |kind: usize, all: usize| {
                 let [with, without] = [made[0][kind], made[1][kind]];
                 let led = o.add(o.scale(with, GUIDANCE[kind])?, o.scale(without, 1.0 - GUIDANCE[kind])?)?;

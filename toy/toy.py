@@ -48,13 +48,16 @@ if IN32:
     from safetensors.torch import load_file
     torch.bfloat16 = BF16; sd = {k: v.float() for k, v in load_file(a.out / 'weights/model.safetensors').items()}; torch.bfloat16 = torch.float32
 m.load_state_dict(sd); IN32 or save_file(sd, str(a.out / "weights" / "model.safetensors"))
-t, h, w, n = 4, 8, 14, 31
-lat, aud, txt = torch.randn(48, t, h, w, generator=g), torch.randn(n, 64, generator=g), (torch.randn(40, 5120, generator=g) * 2)
+t, h, w, n = 3, 4, 6, 11
+lat, aud, txt = torch.randn(48, t, h, w, generator=g), torch.randn(n, 64, generator=g), (torch.randn(13, 5120, generator=g) * 2)
 if IN32: txt = txt.to(BF16)
 txt = txt.bfloat16()
 inside = {}
 for i, layer in enumerate(m.block.layers):
     layer.register_forward_hook(lambda mod, args, out, i=i: inside.__setitem__(f"layer_{i:02}", out.float().contiguous()))
+    layer.attention.register_forward_pre_hook(lambda mod, args, i=i: inside.__setitem__(f"read_{i:02}", args[0].float().contiguous()))
+    layer.attention.register_forward_hook(lambda mod, args, out, i=i: inside.__setitem__(f"attention_{i:02}", out.float().contiguous()))
+    layer.mlp.register_forward_hook(lambda mod, args, out, i=i: inside.__setitem__(f"mlp_{i:02}", out.float().contiguous()))
 moe = m.block.layers[1].mlp
 moe = next(x for x in m.block.layers[1].modules() if hasattr(x, "_route")); route = moe._route
 def routed(x):
