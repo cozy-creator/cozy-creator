@@ -44,6 +44,7 @@ function Film({ name, film, project }: { name: string; film: SceneFilm; project:
   const begins = useMemo(() => film.shots.reduce<number[]>((all, one) => [...all, all[all.length - 1] + one.seconds], [0]), [film])
   const clipOf = (i: number) => (film.shots[i]?.filmed ? client.sceneFile(project, name, i + 1, "mp4", film.rev) : undefined)
   const clip = useAskedImage(project, `${film.rev}-${at}`, clipOf(at))
+  const still = useAskedImage(project, `${film.rev}-${at}-still`, clip.src || !shot.filmed ? undefined : client.sceneFile(project, name, at + 1, "png", film.rev))
   // The next one is there by the time it's played.
   useAskedImage(project, `${film.rev}-${at + 1}`, clip.src ? clipOf(at + 1) : undefined)
   const go = (i: number, from = 0) => { setChosen(i); setT(from); if (video.current && i === at) video.current.currentTime = from }
@@ -58,6 +59,7 @@ function Film({ name, film, project }: { name: string; film: SceneFilm; project:
         if (at + 1 < film.shots.length) return go(at + 1)
         setPlaying(false)
         video.current?.pause()
+        return setT(shot.seconds)
       }
       setT(Math.min(now, shot.seconds))
       frame = requestAnimationFrame(run)
@@ -82,7 +84,8 @@ function Film({ name, film, project }: { name: string; film: SceneFilm; project:
       <div className="scene-view">
         {clip.src && <video key={clip.src} ref={video} src={clip.src} muted playsInline preload="auto" onLoadedData={(event) => { clip.onLoad(); event.currentTarget.currentTime = t }} onError={clip.onError} />}
         {!shot.filmed && <p className="muted scene-none">Nobody and nothing that it's to show is there.</p>}
-        {shot.filmed && !clip.src && <p className="muted scene-none">{clip.failed ? "This shot couldn't be drawn." : "Drawing this shot"}</p>}
+        {still.src && <img src={still.src} alt="" draggable={false} onLoad={still.onLoad} onError={still.onError} />}
+        {clip.failed && <p className="muted scene-none">This shot couldn't be drawn.</p>}
         {clip.src && moment?.people.map((person) => person.head && (
           <span key={person.name} className="scene-tag" style={{ left: `${person.head[0] * 100}%`, top: `${Math.max(5, person.head[1] * 100)}%`, background: film.people[person.name] }}>{person.name}</span>
         ))}

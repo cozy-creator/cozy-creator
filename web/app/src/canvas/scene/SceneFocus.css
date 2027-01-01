@@ -1,8 +1,8 @@
 .scene-focus {
-  flex: 1;
+  height: 100%;
   display: grid;
   grid-template-columns: minmax(0, 1fr) min(376px, 27vw);
-  grid-template-rows: minmax(0, 1fr) 173px;
+  grid-template-rows: minmax(0, 1fr) auto;
   gap: 16px;
   min-width: 0;
   min-height: 0;
@@ -27,7 +27,9 @@
   align-self: center;
   background: #ece9e2;
 }
-.scene-view video {
+/* Until its clip is drawn, a shot shows its still. */
+.scene-view video,
+.scene-view img {
   display: block;
   width: 100%;
   height: 100%;
@@ -81,6 +83,11 @@
   justify-content: space-between;
   gap: 12px;
   margin: 0;
+  white-space: nowrap;
+}
+.scene-plan b {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .scene-plan svg {
   flex: 1;
