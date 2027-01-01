@@ -421,19 +421,19 @@ mod tests {
             let compare = |text: &str, names: &[&str]| read(pkg, "write", text, names);
             assert_eq!(
                 compare("Compare <b> with <a>", &["a", "b"]),
-                ["Compare ", "b.png", " with ", "a.png"]
+                ["Compare <b>", "b.png", " with <a>", "a.png"]
             );
             assert_eq!(
                 compare("Compare <a> with <b>", &["a", "b"]),
-                ["Compare ", "a.png", " with ", "b.png"]
+                ["Compare <a>", "a.png", " with <b>", "b.png"]
             );
             assert_eq!(
                 compare("Compare <b> with <a> and <b> again", &["a", "b"]),
-                ["Compare ", "b.png", " with ", "a.png", " and <b> again"]
+                ["Compare <b>", "b.png", " with <a>", "a.png", " and <b> again"]
             );
             assert_eq!(
                 compare("Compare <b> with <a>", &["a", "b", "c"]),
-                ["c.png", "Compare ", "b.png", " with ", "a.png"]
+                ["c.png", "Compare <b>", "b.png", " with <a>", "a.png"]
             );
         }
         let words = read(&pkg3, "caption", "", &["a", "b"]);
