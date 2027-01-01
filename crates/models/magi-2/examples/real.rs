@@ -85,7 +85,10 @@ fn main() {
                 clips.push(rows);
             }
             let named: Vec<(&str, TensorDesc)> = inputs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
-            for (way, approx) in [("8 bits", Approx::Int8Dense), ("16 bits", Approx::Exact)] {
+            // SPARSE=<tau>,...: also with sparse attention in the layers with experts.
+            let taus = std::env::var("SPARSE").unwrap_or_default();
+            let sparse = taus.split(',').filter_map(|t| t.parse::<f32>().ok()).map(|tau| (format!("8 bits, sparse at {tau}"), Approx::Int8Dense, Some(tau)));
+            for (way, approx, tau) in [("8 bits".to_owned(), Approx::Int8Dense, None), ("16 bits".to_owned(), Approx::Exact, None)].into_iter().chain(sparse) {
                 // The path for 16 bits is the slow one for any mask: minutes a step.
                 if way == "16 bits" && std::env::var_os("HALF").is_none() {
                     continue;
@@ -96,7 +99,20 @@ fn main() {
                         Branch { given: [v[0], v[1], v[2]], turns: [v[3], v[4]], rows: *rows }
                     }).collect();
                     let heads = Attn { approx, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
-                    let made = transformer(ops, &c, &branches, v[0], |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads))?;
+                    // Each layer asks once for each branch, in order.
+                    let asked = std::cell::Cell::new(0);
+                    let made = transformer(ops, &c, &branches, v[0], |b, q, (k, v), sinks| {
+                        let (layer, rows) = (asked.get() / branches.len(), branches[asked.get() % branches.len()].rows);
+                        asked.set(asked.get() + 1);
+                        let Some(tau) = tau.filter(|_| c.has_experts(layer)) else { return b.attention_with_sinks(q, (k, v), sinks, &heads) };
+                        // Sound and words first: everybody looks at them, and they at everything.
+                        let (pictures, others) = (rows.by_kind()[0], rows.total() - rows.by_kind()[0]);
+                        let turned = |x| b.concat(&[b.slice(x, 1, pictures, others)?, b.slice(x, 1, 0, pictures)?], 1);
+                        let heads = Attn { approx: Approx::sol_block_sparse(others, tau), ..heads };
+                        let made = b.attention(turned(q)?, &[(turned(k)?, turned(v)?)], &heads)?;
+                        let made = b.reshape(made, [1, rows.total(), c.heads(), c.head_dim])?;
+                        b.concat(&[b.slice(made, 1, others, pictures)?, b.slice(made, 1, 0, others)?], 1)
+                    })?;
                     Ok(made.into_iter().flatten().collect())
                 }).unwrap();
                 let mut be = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig::default());
@@ -110,7 +126,7 @@ fn main() {
                 };
                 println!("REAL plan {way}: {:?}, peak {:.2} GiB", plan.residency_mode, plan.peak_total_vram_bytes as f64 / f64::from(1 << 30));
                 let fed: BTreeMap<_, _> = graph.inputs.iter().copied().zip(feed.iter().cloned()).collect();
-                let runs = if at == 0 && way == "8 bits" { std::env::var("STEADY").ok().and_then(|n| n.parse().ok()).unwrap_or(1) } else { 1 };
+                let runs = if at == 0 { std::env::var("STEADY").ok().and_then(|n| n.parse().ok()).unwrap_or(1) } else { 1 };
                 let mut out = None;
                 for run in 0..runs {
                     let begun = Instant::now();
