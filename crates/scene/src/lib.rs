@@ -18,6 +18,7 @@ mod vector;
 
 pub use check::Checked;
 pub use clip::FPS;
+pub use now::Places;
 pub use seen::{Seen, What};
 
 pub type Rgb = [u8; 3];
@@ -68,6 +69,14 @@ pub struct Stance {
     pub z: f64,
     pub turn: f64,
     pub pose: Pose,
+    /// Whom or what they look at from then on, wherever that goes, in place of `turn`. Not as they walk or lie.
+    pub look: Option<Look>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Person(usize),
+    Thing(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +119,7 @@ pub enum Side {
 pub enum Rests {
     /// `z` is its underside's.
     At { room: usize, at: [f64; 2], z: f64, turn: f64 },
-    /// In this person's right hand, and wherever they go.
+    /// In this person's right hand, and wherever they go: one that's longer than a metre upright at their side.
     HeldBy(usize),
     Gone,
 }
