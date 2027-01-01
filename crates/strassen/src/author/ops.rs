@@ -2593,8 +2593,10 @@ mod tests {
         use crate::exec::kernels::{ExecTarget, select_kernels_for_graph};
         let half = |heads: usize| TensorDesc::contiguous(vec![1, 1000, heads, 128], DType::Bf16);
         let inputs = [("q", half(8)), ("k", half(2)), ("v", half(2)), ("sinks", TensorDesc::contiguous(vec![8], DType::F32))];
-        let int8 = Attn { approx: Approx::Int8Dense, ..Attn::new(8, 2, 128) };
-        let graph = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| ops.attention_with_sinks(x[0], (x[1], x[2]), x[3], &int8)).unwrap();
+        let graph = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| {
+            ops.attention_with_sinks(x[0], (x[1], x[2]), x[3], &Attn { approx: Approx::Int8Dense, ..Attn::new(8, 2, 128) })
+        })
+        .unwrap();
         let chosen = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
         assert!(chosen.iter().any(|k| k.kernel_id == "cuda_backend::int8_attention_key_bias"), "{chosen:?}");
     }
