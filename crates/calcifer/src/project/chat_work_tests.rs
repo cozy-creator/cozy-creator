@@ -2549,8 +2549,8 @@ fn a_shot_says_how_it_follows() {
         let meets = |shots: Value| ("plan_timeline", json!({"name": "Storm", "shots": shots}));
         let met = chat.does("They meet", &[meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay"}])), meets(json!([{"shot": "Back", "follows": "meets", "after": "Quay", "picture": "shot_2", "expanded": "summary:\nShe turns away."}])), meets(json!([made("End", "The end.", json!({"follows": "meets", "picture": "shot_2"}))]))]).await;
         assert!(!met[0].failed && met[0].output.contains("Make it with write_box") && !met[1].failed && !met[2].failed, "{met:?}");
-        assert_eq!((chat.field("Quay", "prompt"), chat.field("Back", "prompt")), (json!("<last-frame:shot_2> <shot_1> stands on a quay. <d>[English] Hello.</d>"), json!("<first-frame:shot_2> <shot_1> from behind.")));
-        assert_eq!(chat.field("Roof", "prompt"), "<last-frame:shot_2> A roof.");
+        assert_eq!((chat.field("Quay", "prompt"), chat.field("Back", "prompt")), (json!("<last-frame:shot_2> <shot_1> stands on a quay. <d>[English] Hello.</d>"), json!("<first-frame:shot_2> <after:Quay> <shot_1> from behind.")));
+        assert_eq!(chat.field("Roof", "prompt"), "<last-frame:shot_2> <after:Lost> A roof.");
         // A name with a dot is another box's, never that of the one it begins with.
         let dotted = json!({"name": "Dots", "shots": [made("Pier", "A pier.", json!({"seconds": 6})), made("Pier.Night", "A pier at night.", json!({"follows": "meets", "after": "Pier.Dawn", "picture": "shot_2"}))], "film": [{"clip": "Pier"}, {"clip": "Pier.Night", "seconds": 9}]});
         assert!(!chat.does("Two piers", &[("plan_timeline", dotted)]).await[0].failed);
