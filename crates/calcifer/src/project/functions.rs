@@ -600,7 +600,7 @@ pub(super) async fn call(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         *answer = match came {
             Came::Did(Did { output, said, file, saw, .. }) => {
                 let path = |sha256: &str| project.folder.reading_lock(|lock| lock.files.get(sha256).map(|file| file.path.clone()).unwrap_or_default());
-                let file = file.map(|Looked { name, kind, sha256 }| path(&sha256).map(|path| FunctionFile { name, kind, path })).transpose()?;
+                let file = file.map(|Looked { name, kind, sha256, .. }| path(&sha256).map(|path| FunctionFile { name, kind, path })).transpose()?;
                 (FunctionDid { output, said, file, rev: saw.as_ref().and_then(|saw| saw.rev.clone()), renders: None }, saw)
             }
             Came::Started(Started { jobs, said, .. }) => {
@@ -1003,7 +1003,7 @@ async fn find(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let of = if stands == Some(version.number) { name.clone() } else { format!("{name}.{}", version.number) };
     let stays = called.as_deref().map_or_else(|| " It isn't kept.".to_owned(), |called| format!(" It's kept: write <{of}.{called}> in another box to show the same there."));
     let output = format!("{what}, at {:.1} s: {}{stays}", best.at_s, best.why);
-    let file = Some(Looked { name: name.clone(), kind: "image".into(), sha256: best.sha256.clone() });
+    let file = Some(Looked { name: name.clone(), kind: "image".into(), sha256: best.sha256.clone(), of: Some(film.clone()) });
     let then = called.map_or(Then::Read, |called| Then::Keep { name: name.clone(), number: version.number, called, found: best, sought });
     Ok(Doing { did: Did { output, said: format!("Found \"{query}\" in {name}"), file, ..Did::default() }, asks: None, then })
 }
@@ -1037,7 +1037,7 @@ fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     };
     let shape = if file.width > 0 { format!(", {} by {}", file.width, file.height) } else { String::new() };
     let output = format!("{what}, {kind}{shape}:");
-    Ok(Doing { did: Did { output, said, file: Some(Looked { name, kind: kind.to_owned(), sha256 }), ..Did::default() }, asks: None, then: Then::Read })
+    Ok(Doing { did: Did { output, said, file: Some(Looked { name, kind: kind.to_owned(), sha256, of: None }), ..Did::default() }, asks: None, then: Then::Read })
 }
 
 /// The tools on Cozy's list: any other is code, or a package no one installed.
@@ -1602,7 +1602,8 @@ async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot, expanded: 
     let mut notes = [answer.warnings.as_slice(), &answer.notes, &answer.kept].iter().filter(|said| !said.is_empty()).map(|said| format!("\n{}", lines(said))).collect::<String>();
     notes += &unnamed;
     let as_it_was = !made && answer.nodes.first().is_none_or(|node| node.did == "unchanged");
-    if as_it_was && expanded.is_none() {
+    let has_it = |full: &str| Ok::<_, Error>(full_of(at.api, folder, &name)?.is_some_and(|(has, holds)| holds && has.trim() == full.trim()));
+    if as_it_was && expanded.as_ref().map_or(Ok(true), |(_, full)| has_it(full))? {
         return Ok(Doing::read(format!("{name} is like that already, so nothing changed.{notes}"), format!("Left {name} as it was")));
     }
     let (output, said) = match made {
