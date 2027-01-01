@@ -853,7 +853,7 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         }
         _ => return None,
     };
-    let expanded = call.doc.expand_text_mentions(raw, call.reserved);
+    let expanded = call.doc.expand_text_mentions(&call.with_frames(raw).unwrap_or_else(|| raw.to_owned()), call.reserved);
     let binder = Binder::new(call, true);
     let prompt_spec = call
         .callable
@@ -872,9 +872,6 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         let Some(mention) = binder.mention_of(inner) else {
             return PromptAction::Keep;
         };
-        if binder.saw_nothing(inner, &mention) {
-            return PromptAction::Strip;
-        }
         if !call.inline.is_empty()
             && binder.box_of(&mention).is_none()
             && binder.inline(&mention).is_none()
@@ -945,6 +942,14 @@ pub(crate) fn primary_prompt_field(callable: &Callable) -> Option<&str> {
 }
 
 impl Call<'_> {
+    /// `text` with what its box comes after spelled out (`kept::with_frames`). None: it comes after nothing.
+    fn with_frames(&self, text: &str) -> Option<String> {
+        match super::kept::with_frames(self.doc, self.lock, self.stand, self.own, text) {
+            Cow::Owned(text) => Some(text),
+            Cow::Borrowed(_) => None,
+        }
+    }
+
     /// The nonempty Enhanced value used by this call, also reported by the render preview.
     pub(super) fn enhanced_value(&self, field: &Field) -> Option<&str> {
         let enhanced = self.enhanced?;
@@ -964,7 +969,10 @@ impl<'a> Binder<'a> {
         if let Some(value) = self.call.enhanced_value(field) {
             return Some(Cow::Owned(Value::String(value.to_owned())));
         }
-        self.call.fields.get(&field.name).map(Cow::Borrowed)
+        self.call.fields.get(&field.name).map(|value| match value {
+            Value::String(text) => self.call.with_frames(text).map_or(Cow::Borrowed(value), |text| Cow::Owned(Value::String(text))),
+            _ => Cow::Borrowed(value),
+        })
     }
 
     /// Resolves a validated inferred top-level parameter from `call.enhanced.inferred_params`
@@ -1042,7 +1050,7 @@ impl<'a> Binder<'a> {
         }
         self.call.enhanced_value(field)?;
         let raw = self.call.fields.get(&field.name).and_then(Value::as_str).unwrap_or_default();
-        Some(self.call.doc.expand_text_mentions(raw, self.call.reserved))
+        Some(self.call.doc.expand_text_mentions(&self.call.with_frames(raw).unwrap_or_else(|| raw.to_owned()), self.call.reserved))
     }
     fn declared_slot(&self, slot_key: &str) -> Option<DeclaredSlot<'a>> {
         let field = self
@@ -1367,11 +1375,6 @@ impl<'a> Binder<'a> {
         self.broke(inner, why, None);
     }
 
-    /// Whether `inner` is `<after:Quay>` and nothing is kept yet of how Quay ended.
-    fn saw_nothing(&self, inner: &str, mention: &graph::Mention) -> bool {
-        graph::mention(inner).is_some_and(|read| read.comes_after()) && self.found(mention).flatten().is_none()
-    }
-
     /// Whether `inner` is a picture kept of a take that's looked for in the new one before this box is made.
     fn comes(&self, inner: &str) -> bool {
         self.call.own.is_some_and(|i| super::kept::comes(self.call.doc, self.call.lock, self.call.stand, i, inner))
@@ -1667,10 +1670,6 @@ impl<'a> Binder<'a> {
         }
         if mention.role.is_face() && self.declared_slot("face").is_none() {
             self.character_error.get_or_insert_with(|| format!("<{inner}> needs a Character with an approved Look."));
-            return PromptAction::Strip;
-        }
-        // Nothing is kept yet of how the shot before ended: it isn't made, or nobody looked. This one is made without.
-        if self.saw_nothing(inner, &mention) {
             return PromptAction::Strip;
         }
         // Count the edit before assigning this mention to the required video input.
@@ -2370,7 +2369,7 @@ impl<'a> Binder<'a> {
         let (role, stripped) = graph::strip_role(inner);
         match self.call.doc.dotted_box(stripped) {
             Some(_) => Some(graph::Mention { role, name: stripped, version: None, part: None, span: None }),
-            None => graph::mention(inner).map(super::kept::sent_as),
+            None => graph::mention(inner),
         }
     }
 
@@ -2487,9 +2486,10 @@ impl<'a> Binder<'a> {
         let metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
         let asset_type = asset.asset_type.clone();
         // The frame of how the shot before ended says where everything stands. It isn't what the box itself is described as.
-        let (description, asset_type) = match mention.part == Some(super::kept::ENDED) {
-            true => (String::new(), Some("world_state".to_owned())),
-            false => (asset.description.clone(), asset_type),
+        let (description, asset_type) = match mention.part {
+            Some(super::kept::ENDED) => (String::new(), Some("world_state".to_owned())),
+            Some(super::kept::BEST) => (String::new(), Some("prop".to_owned())),
+            _ => (asset.description.clone(), asset_type),
         };
         Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description, metadata, made_by, own: Some(j) == self.call.own, asset_type, uncut: false }))
     }

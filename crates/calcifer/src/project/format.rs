@@ -1865,10 +1865,13 @@ impl Doc {
         }
         // Of the pictures kept with a take, those that are mentioned by name.
         for said in self.effective_mentions_of(i) {
-            let Some((part, (j, number))) = graph::mention(&said).and_then(|read| super::kept::sent_as(read).part).zip(self.mentioned(i, &said)) else { continue };
+            let Some((asked, (j, number))) = graph::mention(&said).zip(self.mentioned(i, &said)) else { continue };
             let Some(read) = reads.iter_mut().find(|read| read.asset == j && read.number == number) else { continue };
-            if let Some(picture) = super::kept::picture(self, lock, done, j, number, part) {
-                read.files.entry(part.to_owned()).or_insert(picture);
+            let parts = if asked.comes_after() { vec![super::kept::ENDED, super::kept::BEST] } else { asked.part.into_iter().collect() };
+            for part in parts {
+                if let Some(picture) = super::kept::picture(self, lock, done, j, number, part) {
+                    read.files.entry(part.to_owned()).or_insert(picture);
+                }
             }
         }
         (!tool || !reads.is_empty()).then_some(reads)

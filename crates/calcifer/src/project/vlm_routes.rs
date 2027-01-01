@@ -196,7 +196,8 @@ pub(super) fn collect_context_from_prompts(
     let mut slot_image_to_idx: HashMap<(String, String), usize> = HashMap::new();
     let mut characters = HashMap::new();
 
-    for prompt in prompts {
+    let prompts: Vec<_> = prompts.iter().map(|prompt| super::kept::with_frames(doc, lock, stand, own_asset, prompt)).collect();
+    for prompt in &prompts {
         for inner in graph::mentions(prompt) {
             if doc.literal_tag(tags, inner) || binder::native_image_label(inner) {
                 continue;
@@ -214,7 +215,7 @@ pub(super) fn collect_context_from_prompts(
                 let Some(m) = graph::mention(inner) else {
                     continue;
                 };
-                super::kept::sent_as(m)
+                m
             };
             let role = if parsed.is_edit() {
                 "edit".to_owned()

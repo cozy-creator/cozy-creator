@@ -6,7 +6,7 @@ use api::{
     error::{Error, Kind},
     machine::Priority,
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -22,9 +22,11 @@ use crate::{api::Api, placement, vlm};
 
 /// The key of its file in a take's metadata of it.
 const PICTURE: &str = "picture";
-/// What `<after:Quay>` is sent as: the last whole frame of Quay's take that shows everybody, kept with it under this name, beside notes of what the
+/// The first of the two that `<after:Quay>` is sent as: the last whole frame of Quay's take that shows everybody, kept with it under this name, beside notes of what the
 /// take really showed (cl-1952). The shot after the cut is written from both.
 pub(super) const ENDED: &str = "as_it_ended";
+/// And the frame that shows the thing that matters at its best: with it, its design stayed (3.83 of 4, 2.33 without).
+pub(super) const BEST: &str = "at_its_best";
 const NOTES: &str = "notes";
 /// The most characters of a shot's words in that question, which takes 4,096 in all.
 const MOST_WORDS: usize = 2400;
@@ -38,9 +40,19 @@ const ASKS: &str = "You keep the continuity notes of a film. The next shot is ma
     so that it could be drawn again, and where it is at the end. Ground, sea, walls and furniture belong to the place. Others: how many people without a name, where, what they do. \
     As it ends: who and what is where in the last picture, in two sentences.";
 
-/// `read` as it's sent: `<after:Quay>` is the frame kept of how Quay ended.
-pub(super) fn sent_as(read: graph::Mention<'_>) -> graph::Mention<'_> {
-    if read.comes_after() { graph::Mention { role: graph::MentionRole::Reference, part: Some(ENDED), ..read } } else { read }
+/// `text` with each `<after:Quay>` spelled out as the frames kept of Quay's take, `<Quay.as_it_ended> <Quay.at_its_best>`. Where nothing is kept yet, as
+/// Quay isn't made or nobody has looked, it's gone.
+pub(crate) fn with_frames<'t>(doc: &Doc, lock: &Lock, stand: &[Standing], own: Option<usize>, text: &'t str) -> Cow<'t, str> {
+    let after: Vec<&str> = graph::mentions(text).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.comes_after())).collect();
+    after.into_iter().fold(Cow::Borrowed(text), |text, inner| {
+        let of = own.and_then(|i| doc.mentioned(i, inner)).and_then(|(j, number)| Some((&doc.assets[j].name, number, take(doc, lock, stand, j, number)?.1)));
+        let frames = of.into_iter().flat_map(|(name, number, version)| {
+            let number = number.map_or_else(String::new, |number| format!(".{number}"));
+            [ENDED, BEST].into_iter().filter(|called| version.picture(called).is_some()).map(move |called| format!("<{name}{number}.{called}> "))
+        }).collect::<String>();
+        let said = format!("<{inner}>");
+        Cow::Owned(text.replace(&format!("{said} "), &frames).replace(&said, frames.trim_end()))
+    })
 }
 
 /// What was asked of the film, as `FRAME_FINDER` is.
@@ -270,17 +282,29 @@ impl Walk {
             let mut whole = Sought { query: MATTERS.into(), from_s: None }.asks();
             whole.insert("also".into(), json!(format!("{ASKS} The words that the video was made from: {}", words.chars().take(MOST_WORDS).collect::<String>())));
             let (notes, taking_too) = self.searched(job, name, film, (FRAME_FINDER, whole), &whom, target, priority).await?;
+            let best = notes.clone();
             let notes = notes.result.as_ref().and_then(|said| said.get("answer")?.as_str()).unwrap_or_default().to_owned();
             let access = vault::admit_work(&self.project).await?;
             tokio::task::block_in_place(|| {
                 let _read = access.here();
                 let Value::Object(mut said) = json!(ended) else { unreachable!("a struct is an object") };
+                let frame = |one: Found| [(PICTURE.to_owned(), json!(one.sha256)), ("at_s".to_owned(), json!(one.at_s)), ("why".to_owned(), json!(one.why))];
                 // Without such a frame the notes alone are given.
                 if let Ok(one) = found(self.folder(), &last)? {
-                    said.extend([(PICTURE.to_owned(), json!(one.sha256)), ("at_s".to_owned(), json!(one.at_s)), ("why".to_owned(), json!(one.why))]);
+                    said.extend(frame(one));
                 }
                 said.insert(NOTES.to_owned(), json!(notes));
-                self.folder().act(|| self.folder().update_lock(|lock| assets::set_metadata(lock, of, *number, ENDED, said.clone())))?;
+                let best = found(self.folder(), &best)?.ok().map(|one| {
+                    let Value::Object(mut said) = json!(Sought { query: MATTERS.into(), from_s: None }) else { unreachable!("a struct is an object") };
+                    said.extend(frame(one));
+                    said
+                });
+                self.folder().act(|| self.folder().update_lock(|lock| {
+                    if let Some(best) = &best {
+                        assets::set_metadata(lock, of, *number, BEST, best.clone());
+                    }
+                    assets::set_metadata(lock, of, *number, ENDED, said.clone());
+                }))?;
                 drop((taking, taking_too));
                 Ok::<_, Error>(())
             })?;

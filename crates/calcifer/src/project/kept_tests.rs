@@ -165,10 +165,13 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
         };
         assert_eq!((&last["from_s"], &whole["from_s"]), (&json!(-2.0), &Value::Null));
         assert!(whole["also"].as_str().unwrap().ends_with("A quay at dawn."), "{whole}");
-        film.searched(4, Ok(None)).await;
+        let best = other_at(root.path(), "blue");
+        film.searched(4, Ok(Some(&best))).await;
         let sent = film.sent(5).await;
-        assert_eq!(files(&sent), [json!(folder::hash(&still).unwrap())], "{sent}");
-        assert!(sent["prompt"]["references"][0]["asset_type"] == "world_state" && !sent["prompt"].to_string().contains("after:"), "{sent}");
+        // How it ended, and the thing at its best.
+        let both = [&still, &best].map(|frame| json!(folder::hash(frame).unwrap()));
+        assert_eq!(files(&sent), both, "{sent}");
+        assert!(sent["prompt"]["references"][0]["asset_type"] == "world_state" && sent["prompt"]["references"][1]["asset_type"] == "prop" && !sent["prompt"].to_string().contains("after:"), "{sent}");
         // The notes are for who writes the shot out, and not for its model.
         let told = |film: &Film, name: &str| {
             let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
@@ -179,7 +182,7 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
         film.is_over().await;
         // Another shot after it: nobody looks again.
         renders(&film, "Boat").await;
-        assert_eq!(files(&film.sent(6).await), [json!(folder::hash(&still).unwrap())]);
+        assert_eq!(files(&film.sent(6).await), both);
         film.makes(6).await;
         film.is_over().await;
 

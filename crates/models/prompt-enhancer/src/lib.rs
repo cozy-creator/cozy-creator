@@ -465,9 +465,10 @@ fn chosen_settings(raw: &str, specs: &[InferableParamSpec]) -> Option<BTreeMap<S
 /// Said before the notes of what the shots before really showed (`evidence/cl-1952`: with them and a frame 0.98 of what should stay stayed, 0.30 without).
 const SHOTS_BEFORE: &str = "What the shots before this one really showed. Keep what still holds and can be seen here: the place and what stands where, who stands where and faces which way, \
     clothes and what has changed on them, how things look, the people around, light, mood. Write it as part of this scene, and don't speak of other shots: its model sees this prompt alone. \
-    A picture called as_it_ended is a whole frame of that moment: the place in it is one subject, partially_preserved, its things and where they are and the light are kept, while camera position, framing, \
-    poses and actions are newly set by this shot. People are defined by their own pictures alone. Begin with where the camera stands in the place, beside whom or what, how near, how high, \
-    which way it looks; then who is left, middle and right as seen from there. If it stands on another side than in the frame, left and right change round. Describe nothing that can't be seen from there. \
+    A picture called as_it_ended is a whole frame of the last moment, and it alone counts for where everybody and everything stands: the place in it is one subject, partially_preserved, its things and \
+    where they are and the light are kept, while camera position, framing, poses and actions are newly set by this shot. One called at_its_best counts for the thing it shows and for nothing else: \
+    that's a subject of its own, fully_preserved in shape, material, colours and marks. People are defined by their own pictures alone. Begin with where the camera stands in the place, beside whom or what, how near, how high, \
+    which way it looks; then always who is left, middle and right, near and far, as seen from there. If it stands on another side than in the frame, left and right change round. Describe nothing that can't be seen from there. \
     The human prompt wins where it says otherwise.\n";
 
 /// `bundle` with each setting as it will be made: `chosen`, else its tool's own. Nothing is left to choose in it, and what the kind of edit
