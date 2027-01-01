@@ -24,12 +24,12 @@ pub struct Branch<'g> {
     pub rows: Rows,
 }
 
-/// `of` the rows of each kind with that kind's own weights.
-fn by_kind<'g>(b: &Ops<'g>, rows: &Rows, x: Value<'g>, of: impl Fn(&Ops<'g>, Value<'g>) -> Result<Value<'g>>) -> Result<Value<'g>> {
+/// `of` the rows of each kind with that kind's own weight of this name.
+fn by_kind<'g>(b: &Ops<'g>, rows: &Rows, name: &str, x: Value<'g>, of: impl Fn(&str, Value<'g>) -> Result<Value<'g>>) -> Result<Value<'g>> {
     let mut from = 0;
     let mut made = Vec::with_capacity(3);
     for (kind, count) in KINDS.iter().zip(rows.by_kind()).filter(|(_, count)| *count > 0) {
-        made.push(of(&b.sub(kind), b.slice(x, 1, from, count)?)?);
+        made.push(of(&format!("{name}.{kind}"), b.slice(x, 1, from, count)?)?);
         from += count;
     }
     b.concat(&made, 1)
@@ -54,31 +54,31 @@ struct Read<'g> {
 }
 
 impl<'g> Part<'g, '_> {
-    fn weighted(&self, outer: bool, b: &Ops<'g>, x: Value<'g>, of: impl Fn(&Ops<'g>, Value<'g>) -> Result<Value<'g>>) -> Result<Value<'g>> {
-        if outer { by_kind(b, self.rows, x, of) } else { of(b, x) }
+    fn weighted(&self, outer: bool, b: &Ops<'g>, name: &str, x: Value<'g>, of: impl Fn(&str, Value<'g>) -> Result<Value<'g>>) -> Result<Value<'g>> {
+        if outer { by_kind(b, self.rows, name, x, of) } else { of(name, x) }
     }
 
     fn norm(&self, outer: bool, b: &Ops<'g>, name: &str, x: Value<'g>) -> Result<Value<'g>> {
-        self.weighted(outer, &b.sub(name), x, |b, x| b.rms_norm_zero_centered("", x, EPS))
+        self.weighted(outer, b, name, x, |name, x| b.rms_norm_zero_centered(name, x, EPS))
     }
 
     fn linear(&self, outer: bool, b: &Ops<'g>, name: &str, x: Value<'g>, out: usize) -> Result<Value<'g>> {
-        self.weighted(outer, &b.sub(name), x, |b, x| b.linear("", x, out))
+        self.weighted(outer, b, name, x, |name, x| b.linear(name, x, out))
     }
 
     /// `streams` are `[rows, 4, width]`.
     fn read(&self, streams: Value<'g>) -> Result<Read<'g>> {
         let (b, rows, all) = (self.b, self.rows.total(), STREAMS * self.c.width);
         let flat = b.reshape(streams, [1, rows, all])?;
-        let of = |b: &Ops<'g>, x: Value<'g>| -> Result<Value<'g>> {
+        let of = |norm: &str, x: Value<'g>| -> Result<Value<'g>> {
             let count = b.shape(x)?[1];
             let pieces = (0..count).step_by(NORMED).map(|from| {
                 let wide = b.cast(b.slice(x, 1, from, NORMED.min(count - from))?, DType::F32)?;
-                self.b.linear(&format!("mhc_phi_fused_{}", self.name), b.rms_norm_zero_centered("", wide, EPS)?, 2 * STREAMS + STREAMS * STREAMS)
+                b.linear(&format!("mhc_phi_fused_{}", self.name), b.rms_norm_zero_centered(norm, wide, EPS)?, 2 * STREAMS + STREAMS * STREAMS)
             });
             b.concat(&pieces.collect::<Result<Vec<_>>>()?, 1)
         };
-        let said = self.weighted(self.outer, &b.sub("mhc_norm"), flat, of)?;
+        let said = self.weighted(self.outer, b, "mhc_norm", flat, of)?;
         let said = b.scale(b.reshape(said, [rows, 2 * STREAMS + STREAMS * STREAMS])?, 1.0 / (all as f32).sqrt())?;
         // Each in its own strength and from its own start.
         let line = |what: &str, from: usize, count: usize| {
