@@ -202,6 +202,9 @@ fn by_keys(
     if all(&["block.layers.0.mhc_phi_fused_attn.weight", "block.layers.0.mhc_norm.video.weight"]) && has_prefix("block.heads.") {
         return Some(COZY_ARCH_MAGI_2_PREVIEW_DIT);
     }
+    if has("block.layers.0.mhc_phi_fused_attn.video.weight") && has_prefix("block.heads.") {
+        return Some(COZY_ARCH_MAGI_2_DIT);
+    }
     if all(&["decoder.conv_in.conv.weight", "decoder.mid_block.resnets.0.conv1.conv.weight", "decoder.up_blocks.0.upsamplers.0.resample.1.weight"]) {
         return Some("cozy.magi_2.video_decoder/1");
     }

@@ -1,12 +1,13 @@
 //! The transformer that computes picture and sound together.
 //!
-//! From Sand.ai's `inference/model/magi2_preview.py`, with its names; an import stores a weight of each kind of row under the kind's name,
+//! From Sand.ai's `inference/model/magi2_preview.py`, with its names, and their Flagship's `magi2.py`, whose weights an import names and
+//! shapes as the Preview's; an import stores a weight of each kind of row under the kind's name,
 //! the gates of an MLP before its other half, and each head's experts as a group. The rows lie by kind: picture, sound, text.
 
 use strassen::exec::graph::CanonicalF32;
 use strassen::prelude::*;
 
-use crate::config::{STREAMS, TransformerConfig};
+use crate::config::{Make, STREAMS, TransformerConfig};
 use crate::positions::Rows;
 
 const KINDS: [&str; 3] = ["video", "audio", "text"];
@@ -59,7 +60,10 @@ impl<'g> Part<'g, '_> {
     }
 
     fn norm(&self, outer: bool, b: &Ops<'g>, name: &str, x: Value<'g>) -> Result<Value<'g>> {
-        self.weighted(outer, b, name, x, |name, x| b.rms_norm_zero_centered(name, x, EPS))
+        self.weighted(outer, b, name, x, |name, x| match self.c.make {
+            Make::Preview => b.rms_norm_zero_centered(name, x, EPS),
+            Make::Flagship => b.rms_norm_weighted(name, x, EPS),
+        })
     }
 
     fn linear(&self, outer: bool, b: &Ops<'g>, name: &str, x: Value<'g>, out: usize) -> Result<Value<'g>> {
@@ -70,23 +74,28 @@ impl<'g> Part<'g, '_> {
     fn read(&self, streams: Value<'g>) -> Result<Read<'g>> {
         let (b, rows, all) = (self.b, self.rows.total(), STREAMS * self.c.width);
         let flat = b.reshape(streams, [1, rows, all])?;
-        let of = |norm: &str, x: Value<'g>| -> Result<Value<'g>> {
-            let count = b.shape(x)?[1];
-            let pieces = (0..count).step_by(NORMED).map(|from| {
-                let wide = b.cast(b.slice(x, 1, from, NORMED.min(count - from))?, DType::F32)?;
-                b.linear(&format!("mhc_phi_fused_{}", self.name), b.rms_norm_zero_centered(norm, wide, EPS)?, 2 * STREAMS + STREAMS * STREAMS)
+        let (count, flagship) = (2 * STREAMS + STREAMS * STREAMS, self.c.make == Make::Flagship);
+        let matrix = format!("mhc_phi_fused_{}", self.name);
+        // `own` is a weight that a kind of row has for itself: the Preview's norm, the Flagship's matrix.
+        let of = |own: &str, x: Value<'g>| -> Result<Value<'g>> {
+            let rows = b.shape(x)?[1];
+            let pieces = (0..rows).step_by(NORMED).map(|from| {
+                let wide = b.cast(b.slice(x, 1, from, NORMED.min(rows - from))?, DType::F32)?;
+                if flagship { b.linear(own, b.rms_norm(own, wide, EPS)?, count) } else { b.linear(&matrix, b.rms_norm_zero_centered(own, wide, EPS)?, count) }
             });
             b.concat(&pieces.collect::<Result<Vec<_>>>()?, 1)
         };
-        let said = self.weighted(self.outer, b, "mhc_norm", flat, of)?;
-        let said = b.scale(b.reshape(said, [rows, 2 * STREAMS + STREAMS * STREAMS])?, 1.0 / (all as f32).sqrt())?;
+        let said = self.weighted(self.outer, b, if flagship { &matrix } else { "mhc_norm" }, flat, of)?;
+        let said = b.reshape(said, [rows, count])?;
+        let said = if flagship { said } else { b.scale(said, 1.0 / (all as f32).sqrt())? };
         // Each in its own strength and from its own start.
         let line = |what: &str, from: usize, shape: &[usize]| {
             let count = shape.iter().product();
-            let strength = b.weight_tensor(&format!("mhc_alpha_{what}_{}", self.name), &[1], DType::F32)?;
             let start = b.weight_tensor(&format!("mhc_bias_{what}_{}", self.name), shape, DType::F32)?;
             let start = b.expand(b.reshape(start, [1, count])?, &[rows, count])?;
-            b.add(b.scale_by(b.slice(said, 1, from, count)?, strength)?, start)
+            let said = b.slice(said, 1, from, count)?;
+            let said = if flagship { said } else { b.scale_by(said, b.weight_tensor(&format!("mhc_alpha_{what}_{}", self.name), &[1], DType::F32)?)? };
+            b.add(said, start)
         };
         Ok(Read {
             x: b.gated_stream_sum(streams, line("pre", 0, &[STREAMS])?, 1.0)?,
@@ -108,7 +117,10 @@ impl<'g> Part<'g, '_> {
         let split = |from: usize, heads: usize| b.reshape(b.slice(qkv, 2, from * dim, heads * dim)?, [1, rows, heads, dim]);
         let turned = |name: &str, x: Value<'g>| -> Result<Value<'g>> {
             let x = self.norm(outer, &b, name, x)?;
-            let part = 3 * dim / 4;
+            let part = 2 * b.shape(turns[0])?[1];
+            if part == dim {
+                return b.rope(x, turns[0], turns[1], false, 10_000.0);
+            }
             let front = b.rope(b.slice(x, 3, 0, part)?, turns[0], turns[1], false, 10_000.0)?;
             b.concat(&[front, b.slice(x, 3, part, dim - part)?], 3)
         };
@@ -133,17 +145,17 @@ impl<'g> Part<'g, '_> {
         self.mlp(true, &b, ["up_gate_proj", "down_proj"], n, self.c.dense_hidden)
     }
 
-    /// The two MLPs beside the experts, and what the experts read, `[1, rows, width]` both.
+    /// The two MLPs beside the experts, `[1, rows, width]`, and what the experts read.
     fn beside_experts(&self, x: Value<'g>) -> Result<[Value<'g>; 2]> {
         let (b, hidden) = (self.b.sub("mlp"), self.c.experts.shared_hidden);
         let n = self.norm(true, &b, "pre_norm", x)?;
         let for_all = self.mlp(false, &b, ["shared_expert_fc1", "shared_expert_fc2"], n, hidden)?;
         let own = self.mlp(true, &b, ["modality_specific_shared_expert_fc1", "modality_specific_shared_expert_fc2"], n, hidden)?;
-        Ok([b.add(for_all, own)?, b.linear("split_linear", n, self.c.width)?])
+        Ok([b.add(for_all, own)?, b.linear("split_linear", n, self.c.experts_width())?])
     }
 }
 
-/// A head's experts read its slice of the rows. `x` is `[1, rows, width / heads]`.
+/// A head's experts read its slice of the rows. `x` is `[1, rows, experts' width / heads]`.
 fn experts<'g>(b: &Ops<'g>, c: &TransformerConfig, x: Value<'g>) -> Result<Value<'g>> {
     let e = &c.experts;
     let router = Router { score: RouterScore::Sigmoid, renorm: true, scale: CanonicalF32::new(e.scale), ..Router::default() };
@@ -156,26 +168,26 @@ fn each<'g>(branches: &[Branch<'g>], mut made: impl FnMut(usize, &Branch<'g>) ->
     branches.iter().enumerate().map(|(i, branch)| made(i, branch)).collect()
 }
 
-/// One step: the velocities of picture and sound of each branch, `[1, rows, channels]` in F32. `noise` is the step's, `[1]` in F32, 1 at the
-/// start. Weights are read once for all branches, and each head's experts are a block of their own, as a layer of them is large.
+/// One step: the velocities of picture and sound of each branch, `[1, rows, channels]` in F32. `noise` is how much is left in the picture and
+/// in the sound, `[1]` in F32 each, 1 at the start. Weights are read once for all branches, and each head's experts are a block of their own, as a layer of them is large.
 pub fn transformer<'g>(
     ops: &Ops<'g>,
     c: &TransformerConfig,
     branches: &[Branch<'g>],
-    noise: Value<'g>,
+    noise: [Value<'g>; 2],
     kernel: impl Fn(&Ops<'g>, Value<'g>, (Value<'g>, Value<'g>), Value<'g>) -> Result<Value<'g>>,
 ) -> Result<Vec<[Value<'g>; 2]>> {
     let all = STREAMS * c.width;
 
     let time = |noise: Value<'g>| ops.timestep_embedding(noise, c.time_channels, TimeEmbed::DIFFUSERS_X1000);
     // Words are never noisy.
-    let times = [time(noise)?, time(ops.scale(noise, 0.0)?)?];
+    let times = [time(noise[0])?, time(noise[1])?, time(ops.scale(noise[0], 0.0)?)?];
     let o = ops.sub("pre_adapter");
     let mut streams = each(branches, |_, branch| {
         let kinds = KINDS.iter().zip(branch.given).zip(branch.rows.by_kind()).enumerate().filter(|(_, (_, count))| *count > 0);
         let rows = kinds.map(|(kind, ((name, given), count))| {
             let wide = o.linear_bias(&format!("{name}_embedder"), given, all)?;
-            let time = o.expand(o.reshape(times[kind / 2], [1, 1, c.time_channels])?, &[1, count, c.time_channels])?;
+            let time = o.expand(o.reshape(times[kind], [1, 1, c.time_channels])?, &[1, count, c.time_channels])?;
             o.cast(o.concat(&[time, o.slice(wide, 2, c.time_channels, all - c.time_channels)?], 2)?, DType::Bf16)
         });
         o.reshape(o.concat(&rows.collect::<Result<Vec<_>>>()?, 1)?, [branch.rows.total(), STREAMS, c.width])
@@ -203,7 +215,7 @@ pub fn transformer<'g>(
         if outer {
             continue;
         }
-        let slice = c.width / c.experts.heads;
+        let slice = c.experts_width() / c.experts.heads;
         let mut heads = vec![Vec::with_capacity(c.experts.heads); branches.len()];
         for head in 0..c.experts.heads {
             let made = ops.block(layer * c.experts.heads + head, "block.heads", |b| each(branches, |i, _| experts(b, c, b.slice(waiting[i].1[1], 2, head * slice, slice)?)))?;
@@ -224,7 +236,9 @@ pub fn transformer<'g>(
         let flat = o.reshape(streams, [1, branch.rows.total(), all])?;
         let end = |kind: usize, from: usize, count: usize| {
             let wide = o.cast(o.slice(flat, 1, from, count)?, DType::F32)?;
-            o.linear(&format!("final_linear_{}", KINDS[kind]), o.rms_norm_zero_centered(&format!("final_norm_{}", KINDS[kind]), wide, EPS)?, c.channels[kind])
+            let norm = format!("final_norm_{}", KINDS[kind]);
+            let even = if c.make == Make::Flagship { o.rms_norm(&norm, wide, EPS)? } else { o.rms_norm_zero_centered(&norm, wide, EPS)? };
+            o.linear(&format!("final_linear_{}", KINDS[kind]), even, c.channels[kind])
         };
         Ok([end(0, 0, picture)?, end(1, picture, sound)?])
     });

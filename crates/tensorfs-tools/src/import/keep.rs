@@ -144,7 +144,7 @@ pub(crate) fn narrow(planned: &mut [Planned], components: &[Folder]) -> Option<S
         return None;
     }
     let classes: BTreeMap<&str, &ClassRef> = components.iter().map(|c| (c.name.as_str(), &c.class)).collect();
-    let magi_2: Vec<String> = planned.iter().filter(|p| p.key == super::magi_2::MARK).map(|p| p.component.clone()).collect();
+    let magi_2: Vec<String> = planned.iter().filter(|p| [super::magi_2::MARK, super::magi_2::FLAGSHIP_MARK].contains(&p.key.as_str())).map(|p| p.component.clone()).collect();
     let mut done: BTreeMap<String, Done> = BTreeMap::new();
     for p in planned.iter_mut().filter(|p| p.dtype == Dtype::F32 && p.encoding.is_none()) {
         let entry = done.entry(p.component.clone()).or_default();

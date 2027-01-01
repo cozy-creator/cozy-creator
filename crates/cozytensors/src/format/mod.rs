@@ -65,6 +65,7 @@ pub const V2_REQUIRED_ERROR: &str = "checkpoint requires cozytensors/2 (run tfs 
 pub const COZY_ARCH_FLUX3_KLEIN_DIT: &str = "cozy.flux_3_klein.dit/1";
 pub const COZY_ARCH_IDEOGRAM_4_6_DIT: &str = "cozy.ideogram_4_6.dit/1";
 pub const COZY_ARCH_LTX_2_5_DIT: &str = "cozy.ltx_2_5.dit/1";
+pub const COZY_ARCH_MAGI_2_DIT: &str = "cozy.magi_2.dit/1";
 pub const COZY_ARCH_MAGI_2_PREVIEW_DIT: &str = "cozy.magi_2_preview.dit/1";
 pub const COZY_ARCH_QWEN_IMAGE_2_DIT: &str = "cozy.qwen_image_2.dit/1";
 pub const COZY_ARCH_MINIMAX_H3_DIT: &str = "cozy.minimax_h3.dit/1";

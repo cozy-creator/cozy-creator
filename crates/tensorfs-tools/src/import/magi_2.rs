@@ -2,29 +2,37 @@
 //! an MLP as every second row, all heads' experts in one tensor with the input first, and the hyper-connections' matrices turned. Here each
 //! kind and each head has tensors of its own, outputs first and gates before the other half.
 //!
+//! The Flagship's weights get the same names. Its experts may come in 4 bits, as ComfyUI's `asym_w4a8_int8` in the maker's tensors.
+//!
 //! Its sound comes from Stable Audio Open, of which only the decoder is taken.
 
 use std::sync::Arc;
 
+use super::carriers::{Folded, FoldedPart};
 use super::source::{Derive, SourceSet, Tensor};
 
 /// The format an import that did it names (`SourceFormat`).
-pub(crate) const FORMAT: &str = "sand-ai.magi-2-preview";
+pub(crate) const FORMAT: &str = "sand-ai.magi-2";
 /// This rule's identity in the tables' digest: changed whenever what it writes is.
-pub(crate) const RULE: &str = "sand-ai.magi-2-preview/1";
+pub(crate) const RULE: &str = "sand-ai.magi-2/2";
 
 /// A weight that only its transformer has, as it's written here.
 pub(crate) const MARK: &str = "block.layers.0.mhc_phi_fused_attn.weight";
+/// The same of the Flagship.
+pub(crate) const FLAGSHIP_MARK: &str = "block.layers.0.mhc_phi_fused_attn.video.weight";
 
-/// The same weight as its maker names it.
+/// A weight of each transformer as its maker names it.
 const STREAMS: &str = "block.layers.0.mhc_phi_fused_attn";
+const FLAGSHIP: &str = "block.layers.0.mhc_attn.proj.weight";
+/// Experts of a head.
+const EXPERTS: u64 = 256;
 
 const KINDS: [&str; 3] = ["video", "audio", "text"];
 
 /// Every group that is one. Whether there was any.
 pub(crate) fn split(set: &mut SourceSet) -> bool {
     // Without the transformer it's Stable Audio Open by itself, and stays whole.
-    let any = set.groups.iter().any(|group| group.tensors.contains_key(STREAMS));
+    let any = set.groups.iter().any(|group| group.tensors.contains_key(STREAMS) || group.tensors.contains_key(FLAGSHIP));
     if !any {
         return false;
     }
@@ -32,6 +40,11 @@ pub(crate) fn split(set: &mut SourceSet) -> bool {
         if group.tensors.contains_key("pretransform.model.decoder.layers.1.layers.0.alpha") {
             let all = std::mem::take(&mut group.tensors).into_iter();
             group.tensors = all.filter_map(|(key, tensor)| Some((key.strip_prefix("pretransform.model.").filter(|key| key.starts_with("decoder."))?.to_owned(), tensor))).collect();
+            continue;
+        }
+        if group.tensors.contains_key(FLAGSHIP) {
+            let outer: Vec<String> = group.tensors.keys().filter_map(|k| Some(k.strip_suffix("mlp.gate_up_proj.weight")?.to_owned())).collect();
+            group.tensors = std::mem::take(&mut group.tensors).into_iter().flat_map(|(key, tensor)| flagship(&key, tensor, &outer)).collect();
             continue;
         }
         let (Some(streams), Some(norm)) = (group.tensors.get(STREAMS), group.tensors.get("block.layers.0.attention.q_norm.weight")) else { continue };
@@ -80,11 +93,90 @@ fn one(key: &str, t: Tensor, heads: u64, outer: &[String]) -> Vec<(String, Tenso
     }
 }
 
+fn flagship(key: &str, t: Tensor, outer: &[String]) -> Vec<(String, Tensor)> {
+    if let Some((layer, of)) = key.split_once(".mlp.moe_mlp.") {
+        let Some(layer) = layer.rsplit('.').next().and_then(|n| n.parse::<u64>().ok()) else { return vec![(key.to_owned(), t)] };
+        let of = of.strip_suffix(".weight").unwrap_or(of);
+        let heads = t.shape[0] / EXPERTS;
+        let own = |head| -> Vec<(String, Tensor)> {
+            let (part, at) = (rows(&t, head, heads), format!("block.heads.{}", layer * heads + head));
+            match of {
+                "router" => vec![(format!("{at}.gate.weight"), part)],
+                "router.expert_bias" => vec![(format!("{at}.expert_bias"), part)],
+                "W_gate_up" => vec![(format!("{at}.gate_proj.weight"), half(&part, 0)), (format!("{at}.up_proj.weight"), half(&part, 1))],
+                "W_down" => vec![(format!("{at}.down_proj.weight"), part)],
+                _ => Vec::new(),
+            }
+        };
+        return (0..heads).flat_map(own).collect();
+    }
+    for part in ["attn", "mlp"] {
+        if let Some(layer) = key.strip_suffix(&format!(".mhc_{part}.proj.weight")) {
+            let stem = format!("{layer}.mhc_phi_fused_{part}");
+            return if outer.iter().any(|o| key.starts_with(o.as_str())) { by_kind(&stem, &t) } else { vec![(format!("{stem}.weight"), t)] };
+        }
+        if let Some(layer) = key.strip_suffix(&format!(".mhc_{part}.bias")) {
+            // 4 for what a layer reads, 4 for where it goes, 4 x 4 for how the streams mix.
+            let sixth = |from: u64, count: u64, shape: &[u64]| {
+                let len = t.len / 6;
+                Tensor { shape: shape.to_vec(), start: t.start + from * len, len: count * len, ..t.clone() }
+            };
+            return [("pre", sixth(0, 1, &[4])), ("post", sixth(1, 1, &[4])), ("res", sixth(2, 4, &[4, 4]))].map(|(what, t)| (format!("{layer}.mhc_bias_{what}_{part}"), t)).into();
+        }
+    }
+    let Some(stem) = key.strip_suffix(".weight") else { return vec![(key.to_owned(), t)] };
+    if let Some(layer) = stem.strip_suffix(".mlp.merge_linear") {
+        return vec![(format!("{}.merge_linear.weight", layer.replace("block.layers", "block.merges")), t)];
+    }
+    let renamed = [
+        (".mlp.gate_up_proj", ".mlp.up_gate_proj"),
+        (".mlp.shared_gate_up_proj", ".mlp.shared_expert_fc1"),
+        (".mlp.shared_down_proj", ".mlp.shared_expert_fc2"),
+        (".mlp.modality_gate_up_proj", ".mlp.modality_specific_shared_expert_fc1"),
+        (".mlp.modality_down_proj", ".mlp.modality_specific_shared_expert_fc2"),
+    ];
+    let stem = renamed.iter().find_map(|(from, to)| Some(format!("{}{to}", stem.strip_suffix(from)?))).unwrap_or_else(|| stem.to_owned());
+    if stem.contains(".modality_specific") || stem.ends_with(".mlp.pre_norm") || outer.iter().any(|o| key.starts_with(o.as_str())) { by_kind(&stem, &t) } else { vec![(format!("{stem}.weight"), t)] }
+}
+
+fn by_kind(stem: &str, t: &Tensor) -> Vec<(String, Tensor)> {
+    KINDS.iter().zip(0..).map(|(kind, i)| (format!("{stem}.{kind}.weight"), rows(t, i, 3))).collect()
+}
+
+/// The first or the second half of each expert's rows, `t` being `[experts, rows, columns]`.
+fn half(t: &Tensor, second: u64) -> Tensor {
+    let experts = t.shape[0];
+    let cut = |t: &Tensor, shape: &[u64]| {
+        let len = t.len / experts / 2;
+        let of = |expert: u64| (t.start + (2 * expert + second) * len, len);
+        let derive = Derive { with: (1..experts).map(of).collect(), len: len * experts, f: Arc::new(|parts: &[&[u8]]| parts.concat()) };
+        Tensor { shape: [&[experts, shape[1] / 2], &shape[2..]].concat(), start: of(0).0, len, derive: Some(derive), encoded: None, ..t.clone() }
+    };
+    with_parts(t, cut(t, &t.shape), |part| cut(&part.at, &part.shape))
+}
+
+/// `made` of `t`, and if `t` is encoded, each part with its rows made by `of`. A codebook has none.
+fn with_parts(t: &Tensor, made: Tensor, of: impl Fn(&FoldedPart) -> Tensor) -> Tensor {
+    let encoded = t.encoded.as_ref().map(|folded| {
+        let parts = folded.parts.iter().map(|part| {
+            if part.shape.first() != t.shape.first() {
+                return part.clone();
+            }
+            let at = of(part);
+            FoldedPart { shape: at.shape.clone(), at, ..part.clone() }
+        });
+        Box::new(Folded { encoding: folded.encoding.clone(), shape: made.shape.clone(), parts: parts.collect() })
+    });
+    Tensor { encoded, ..made }
+}
+
 /// The `i`th of `parts` equal parts of its rows.
 fn rows(t: &Tensor, i: u64, parts: u64) -> Tensor {
-    let (len, mut shape) = (t.len / parts, t.shape.clone());
-    shape[0] /= parts;
-    Tensor { shape, start: t.start + i * len, len, ..t.clone() }
+    let cut = |t: &Tensor, shape: &[u64]| {
+        let len = t.len / parts;
+        Tensor { shape: [&[shape[0] / parts], &shape[1..]].concat(), start: t.start + i * len, len, encoded: None, ..t.clone() }
+    };
+    with_parts(t, cut(t, &t.shape), |part| cut(&part.at, &part.shape))
 }
 
 fn derived(t: Tensor, shape: Vec<u64>, f: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) -> Tensor {
