@@ -29,6 +29,9 @@ use super::{
 };
 use crate::runs::clip::Range;
 
+/// What the video that's edited in place is called in words, which its model has beside them: its makers call it so too.
+const EDITED_CLIP: &str = "the guide video";
+
 /// What a payload holds in place of a part of a video, until it's cut: `cut:<n>`, the `n`th of `Bound::cuts`.
 pub(crate) const CUT: &str = "cut:";
 
@@ -910,6 +913,9 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         {
             return PromptAction::Strip;
         }
+        if binder.is_edited_clip(&mention) {
+            return PromptAction::Words(EDITED_CLIP.to_owned());
+        }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
             if binder.declared_slot(&slot_key).is_some() || binder.picks_up(&slot_key) {
@@ -1154,7 +1160,7 @@ impl<'a> Binder<'a> {
                 continue;
             }
             let Some(mention) = self.mention_of(inner) else { continue };
-            // An additional plain reference to the same plate remains a reference.
+            // The video that's edited isn't a reference too (`is_edited_clip`).
             if mention.is_edit() && !self.text_box(&mention)
                 && let Some(kind) = self.kind_of(&mention)
                 && !(kind == "video" && self.video_plate().is_some())
@@ -1350,6 +1356,37 @@ impl<'a> Binder<'a> {
         let takes: Vec<String> = takes.iter().filter(|kind| **kind != TEXT).map(|kind| format!("{}s", noun(kind))).collect();
         let only = if takes.is_empty() { "words".to_owned() } else { takes.join(" and ") };
         Some(format!("{} is {}, and {} takes only {only}{here}", graph::strip_role(inner).1, a(kind), self.call.title))
+    }
+
+    /// The video that's edited in place, as its field or the words' mark names it, whatever stands before or after.
+    fn edited_clip(&self) -> Option<Cow<'a, str>> {
+        let plate = self.video_plate()?;
+        let own = |inner: &&str| {
+            self.mention_of(inner).is_some_and(|mention| {
+                let marks = mention.is_edit() || matches!(mention.role, MentionRole::Slot(raw) if graph::slot_field_key(raw) == plate);
+                marks && self.kind_of(&mention).as_deref() == Some("video")
+            })
+        };
+        if let Some(held) = self.call.fields.get(plate).and_then(Value::as_str).and_then(|held| mentions(held).into_iter().next()) {
+            return Some(Cow::Borrowed(held));
+        }
+        self.call.callable.request.fields.iter().filter(|field| matches!(field.ty.plain(), Type::Prompt(_))).find_map(|field| {
+            let text = self.call.doc.expand_text_mentions(self.call.fields.get(&field.name)?.as_str()?, self.call.reserved);
+            mentions(&text).into_iter().find(own).map(|inner| Cow::Owned(inner.to_owned()))
+        })
+    }
+
+    /// Whether `mention` names the video that's edited in place once more, all of what's edited: its model has it already, as its makers ask for it,
+    /// and isn't given it again as a reference (cl-1965). Another part of it is another video.
+    fn is_edited_clip(&self, mention: &graph::Mention) -> bool {
+        if !mention.role.is_reference() || mention.part.is_some() {
+            return false;
+        }
+        let Some(clip) = self.edited_clip() else { return false };
+        let Some(clip) = self.mention_of(&clip) else { return false };
+        let file = |mention: &graph::Mention| self.found(&graph::Mention { span: None, ..*mention }).flatten().map(|named| named.file);
+        let same = self.canonical_target_key(&graph::Mention { role: mention.role, ..clip }) == self.canonical_target_key(mention);
+        same || clip.part.is_none() && clip.span == mention.span && file(&clip).is_some_and(|clip| file(mention) == Some(clip))
     }
 
     /// Whether a field of its own holds `mention`'s box, as an upscale's holds the clip it works on: in words that take no file it's a name then.
@@ -1835,6 +1872,9 @@ impl<'a> Binder<'a> {
             }
             return PromptAction::Keep;
         }
+        if self.is_edited_clip(&mention) {
+            return PromptAction::Words(EDITED_CLIP.to_owned());
+        }
         if mention.is_edit() && kind == TEXT {
             if !self.text_edits.iter().any(|held| held == inner) {
                 self.text_edits.push(inner.to_owned());
@@ -2031,6 +2071,9 @@ impl<'a> Binder<'a> {
                     let Some(mention) = self.mention_of(inner) else {
                         return PromptAction::Keep;
                     };
+                    if self.is_edited_clip(&mention) {
+                        return PromptAction::Words(EDITED_CLIP.to_owned());
+                    }
                     let resolved_name = self
                         .box_of(&mention)
                         .map_or(mention.name, |j| self.call.doc.assets[j].name.as_str());
@@ -4996,7 +5039,13 @@ mod tests {
         assert!(serde_json::to_string(&missing).unwrap().contains("<Edit:Video1>"));
         let both = edited("<Edit:clip> Keep the camera of <clip>.", Some("<clip>")).unwrap();
         assert_eq!(both.payload["plate"], json!(clip_orig));
-        assert_eq!(both.payload["prompt"]["references"][0]["role"], "reference");
+        // Its model gets the video that's edited once, wherever the words name it again. Another part of it is another video.
+        let told = |bound: &Bound| (bound.payload["prompt"]["text"].as_str().unwrap().to_owned(), bound.payload["prompt"]["references"].as_array().map_or(0, Vec::len));
+        assert_eq!(told(&both), ("Keep the camera of the guide video.".to_owned(), 0));
+        for (text, field) in [("In <clip> it rains. <Edit:clip>", None), ("In <clip> it rains.", Some("<clip>")), ("In <Clip> it rains.", Some("<clip>"))] {
+            assert_eq!(told(&edited(text, field).unwrap()), ("In the guide video it rains.".to_owned(), 0), "{text}");
+        }
+        assert_eq!(told(&edited("<Edit:clip> The light of <clip:0-24>.", None).unwrap()).1, 1);
         let same_video = Map::from_iter([("prompt".to_owned(), json!("<Edit:clip> Change the light."))]);
         let generated = bind(&h3_call!(&same_video)).unwrap();
         assert!(!generated.payload.contains_key("plate"));
