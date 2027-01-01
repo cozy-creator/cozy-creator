@@ -772,7 +772,10 @@ impl Film {
     }
 
     /// Its machine has searched for run `number`: with `picture`, it's of the first it was asked for; with none, nobody is in the film. Err: it failed.
-    pub(super) async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) {
+    pub(super) async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) { self.searched_for(number, 1, picture).await }
+
+    /// The same of `many` who were asked for at once: `picture` shows each.
+    pub(super) async fn searched_for(&self, number: u64, many: usize, picture: Result<Option<&std::path::Path>, ()>) {
         let run = self.run(number).await;
         let outcome = match picture {
             Err(()) => json!({"status": "failed"}),
@@ -780,8 +783,9 @@ impl Film {
             Ok(Some(picture)) => {
                 let bytes = std::fs::read(picture).unwrap();
                 self.told.made.lock().unwrap().insert((run.sent_id().as_str().to_owned(), "pictures".to_owned()), bytes.clone().into());
-                let still = json!({"output": "pictures", "index": 1, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(picture).unwrap(), "media_type": "image/png"});
-                json!({"status": "succeeded", "result": {"of": [0], "at_s": [1.0], "why": [SEEN]}, "outputs": [still]})
+                let still = |index: usize| json!({"output": "pictures", "index": index, "rev": 1, "length": bytes.len(), "digest": super::folder::hash(picture).unwrap(), "media_type": "image/png"});
+                let of: Vec<usize> = (0..many).collect();
+                json!({"status": "succeeded", "result": {"of": of, "at_s": vec![1.0; many], "why": vec![SEEN; many]}, "outputs": (1..=many).map(still).collect::<Vec<_>>()})
             }
         };
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();

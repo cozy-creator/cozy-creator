@@ -41,7 +41,7 @@ use super::{
     graph::{self, name_key},
     history, kept, keyed,
     nodes::{self, Shown},
-    planned, render_scoped, timeline_plan, vault,
+    planned, render_scoped, stop_at_machines, timeline_plan, vault,
     written::Boxed,
 };
 use crate::{
@@ -214,11 +214,12 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "render",
-            description: "Makes new takes of boxes. Of a Timeline it makes the shots that have none yet; once all have one, it puts the film together.",
+            description: "Makes new takes of boxes. It answers at once, and they're made while you go on: you're told as the first is there, and once all are. Of a Timeline it makes the shots that have none yet; once all have one, it puts the film together.",
             parameters: takes(
                 json!({
                     "names": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                     "takes": {"type": "integer", "minimum": 1, "maximum": TAKES, "description": "Of each. Left out: 1"},
+                    "more": {"type": "boolean", "description": "These come on top of takes of it that are on their way"},
                 }),
                 &["names"],
             ),
@@ -242,6 +243,22 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             asks: false,
             does: "look for something in {}",
             run: |at, args| Box::pin(find(at, args)),
+        },
+        Function {
+            name: "list_renders",
+            description: "Lists what is being rendered now, and what waits.",
+            parameters: takes(json!({}), &[]),
+            asks: false,
+            does: "list the renders",
+            run: |at, _| Box::pin(async move { list_renders(at) }),
+        },
+        Function {
+            name: "cancel_render",
+            description: "Stops renders that aren't needed any more, running or waiting. Of a Timeline, its shots'.",
+            parameters: takes(json!({"names": {"type": "array", "items": {"type": "string"}, "minItems": 1}}), &["names"]),
+            asks: false,
+            does: "stop a render",
+            run: |at, args| Box::pin(async move { cancel_render(at, args) }),
         },
     ]
 });
@@ -366,23 +383,23 @@ enum Then {
     Delete { name: String, id: String, etag: String },
     /// New takes of `names`, `n` each: `takes` in all, of `boxes`, and `said` of them.
     Render { names: Vec<String>, n: u32, takes: BTreeMap<String, u32>, boxes: BTreeMap<String, String>, said: Vec<String> },
+    /// What of these boxes is being made or waits, stopped.
+    Cancel { names: Vec<String> },
 }
 
 /// What a call came to as it was done.
 pub(super) enum Came {
     Did(Did),
-    /// It goes on: `over` says once it has ended.
+    /// It goes on (`chat::Turn::landed`).
     Started(Started),
 }
 
 /// A render a call started.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Default)]
 pub(crate) struct Started {
-    /// Its ask, and each of its takes, by id, with its box.
-    pub ask: String,
+    /// Each of its takes, by id, with its box.
     pub jobs: Vec<(String, String)>,
     /// What there is to know of it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<String>,
 }
 
@@ -453,6 +470,15 @@ impl Doing {
         matches!(self.then, Then::Undo { .. })
     }
 
+    /// The boxes that aren't to be rendered once it's done: stopped, or gone.
+    pub(super) fn leaves_out(&self) -> Option<&[String]> {
+        match &self.then {
+            Then::Cancel { names } => Some(names),
+            Then::Delete { name, .. } => Some(std::slice::from_ref(name)),
+            _ => None,
+        }
+    }
+
     /// Does it, with what `kept` says of it in the same transaction, or nothing.
     pub(super) async fn done(self, api: &Arc<Api>, project: &Arc<Project>, goes: Goes, kept: Kept<'_>) -> Result<(), Error> {
         let Self { mut did, then, .. } = self;
@@ -478,11 +504,28 @@ impl Doing {
                 }
                 ask.takes.iter().try_for_each(|take| folder.track_job(&take.key))?;
                 let jobs = ask.takes.iter().map(|take| (take.key.clone(), take.asset.clone())).collect();
-                (kept.came)(Came::Started(Started { ask: ask.id.clone(), jobs, said: said.clone() }))
+                (kept.came)(Came::Started(Started { jobs, said: said.clone() }))
             };
             let runs = api::calcifer::project::Runs { gpus: goes.gpus, agreed: goes.agreed, ..super::chat_work::runs(names, n, goes.on) };
             let how = Terms { receipt: goes.receipt, whole: true, with: Some(&with), says: kept.asked, ..Terms::default() };
             return render_scoped(api, &project.id, runs, how).await.map(drop).map_err(|Refusal(why)| why);
+        }
+        if let Then::Cancel { names } = then {
+            let ids_of = |takes: &[(String, String)]| takes.iter().map(|(take, _)| take.clone()).collect::<Vec<_>>();
+            let first = ids_of(&going_of(project, &names)?);
+            stop_at_machines(api, project, &folder.lock()?, &|_, take| first.iter().any(|id| id == take));
+            return folder.act(|| {
+                (kept.wanted)()?;
+                // What landed just before stays.
+                let takes = going_of(project, &names)?;
+                let did = canceled_did(project, &names, &takes)?;
+                let ids = ids_of(&takes);
+                if !ids.is_empty() {
+                    project.canceled_ids.lock().expect("canceled lock").add(&ids);
+                    super::cancelled(api, project, &[], &ids, &|_| "canceled".to_owned()).map_err(|Refusal(why)| why)?;
+                }
+                (kept.came)(Came::Did(did))
+            });
         }
         let looked = did.file.clone();
         let acted = folder.act(|| {
@@ -492,7 +535,7 @@ impl Doing {
                 return Err(wrong(format!("The film of {name} was deleted for good while it was looked through.")));
             }
             match &then {
-                Then::Read | Then::Render { .. } | Then::Undo { .. } => {}
+                Then::Read | Then::Render { .. } | Then::Undo { .. } | Then::Cancel { .. } => {}
                 Then::Write { name, worked, expanded } => {
                     worked.write(project)?;
                     // With its box: the answer says that it's kept, and the next call may be its render.
@@ -549,40 +592,27 @@ pub(super) fn makes(folder: &folder::Folder, started: &Started) -> Result<Vec<Ma
     Ok(of)
 }
 
-/// What render `started` came to. None: it still goes.
-pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<Did>, Error> {
-    let folder = &project.folder;
-    let walk = folder.walk_now()?;
-    if walk.walk.asks.iter().any(|ask| ask.id == started.ask) || walk.pending.values().any(|pending| pending.ask == started.ask) {
-        return Ok(None);
-    }
-    let mut jobs: Vec<Job> = started.jobs.iter().map(|(id, name)| Job { id: id.clone(), asset: name.clone(), ..Job::default() }).collect();
-    folder.resolve_action_jobs(&mut jobs)?;
-    let said = |job: &Job| {
-        let why = || job.error.as_ref().map(|error| error.message.clone()).or_else(|| job.why.clone());
+/// What became of `takes`, each with its box's id and its name then, that are over: a sentence for each, by the box's name now, and those that their person
+/// stopped.
+pub(super) fn became(project: &Project, takes: &[(String, String, String)]) -> Result<(Vec<String>, Vec<Made>), Error> {
+    let now: BTreeMap<String, String> = project.folder.reading_boxes(|written| written.boxes.iter().map(|held| (held.id.clone(), held.name.clone())).collect())?;
+    let mut jobs: Vec<Job> = takes.iter().map(|(id, of, name)| Job { id: id.clone(), asset: now.get(of).unwrap_or(name).clone(), ..Job::default() }).collect();
+    project.folder.resolve_action_jobs(&mut jobs)?;
+    let mut stopped = vec![];
+    let said = jobs.iter().zip(takes).map(|(job, (take, of, name))| {
+        let asset = now.get(of).unwrap_or(name);
+        let why = || job.error.as_ref().map(|error| error.message.clone()).or_else(|| job.why.clone()).map(|why| why.trim_end_matches('.').to_owned());
         match (job.state, job.number) {
-            (JobState::Done, Some(number)) => format!("{} take {number} is done.", job.asset),
-            (JobState::Done, None) => format!("{}: {}", job.asset, why().unwrap_or_else(|| "it was made already".into())),
-            (JobState::Canceled, _) => format!("{} was canceled. Don't start it again unless the person asks for it.", job.asset),
-            _ => format!("{} didn't render: {}", job.asset, why().unwrap_or_else(|| "it was never sent".into())),
+            (JobState::Done, Some(number)) => format!("{asset} take {number} is done."),
+            (JobState::Done, None) => format!("{asset}: {}.", why().unwrap_or_else(|| "it was made already".into())),
+            (JobState::Canceled, _) => {
+                stopped.push(Made { box_id: of.clone(), name: asset.clone(), takes: vec![take.clone()] });
+                format!("{asset} was canceled. Don't start it again unless the person asks for it.")
+            }
+            _ => format!("{asset} didn't render: {}.", why().unwrap_or_else(|| "it was never sent".into())),
         }
-    };
-    // What its person stops is a no, until they write again.
-    let refused: Vec<String> = jobs.iter().filter(|job| job.state == JobState::Canceled).map(|job| job.asset.clone()).collect();
-    let stop = (!refused.is_empty()).then(|| super::chat_work::STOP.to_owned());
-    let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).chain(stop).collect();
-    let of = makes(folder, started)?;
-    let mut made: Vec<&str> = jobs.iter().filter(|job| job.state == JobState::Done).map(|job| job.asset.as_str()).collect();
-    made.dedup();
-    Ok(Some(match made.is_empty() {
-        true => Did { made: of, refused, ..Did::failed(lines.join("\n"), "Couldn't render") },
-        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), made: of, refused, ..Did::default() },
-    }))
-}
-
-/// Its takes needn't be kept in mind any more: `over` has said what they came to.
-pub(super) fn forgets(folder: &folder::Folder, started: &Started) -> Result<(), Error> {
-    started.jobs.iter().try_for_each(|(id, _)| folder.untrack_job(id))
+    }).collect();
+    Ok((said, stopped))
 }
 
 /// `GET /v1/projects/{id}/functions`: each of them, as a model is told of it.
@@ -1675,6 +1705,17 @@ fn undo(at: &At<'_>) -> Result<Doing, Error> {
     Ok(Doing { did: Did::default(), asks: None, then: Then::Undo { chat: chat.to_owned(), edit } })
 }
 
+/// What says to `render` that its takes come on top of those on their way.
+const MORE: &str = "more";
+
+/// What a render is `given`, which its person has been asked about: their yes holds whatever goes by then.
+pub(super) fn whatever_goes(mut given: Value) -> Value {
+    if let Some(given) = given.as_object_mut() {
+        given.insert(MORE.into(), Value::Bool(true));
+    }
+    given
+}
+
 async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let n = args.count("takes").unwrap_or(1);
     let (mut names, mut boxes) = (vec![], BTreeMap::new());
@@ -1683,13 +1724,25 @@ async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         not_own(at, &name, "render")?;
         // Of a film its shots are made first, as the page's Render does; with all of them there, it's put together.
         let read = at.project.folder.node_snapshot()?;
-        let shots = timeline_plan::unmade(&read.written, &read.lock, &name).filter(|shots| !shots.is_empty());
+        let making = timeline_plan::being_made(&read.written, &read.walk, &name);
+        if !making.is_empty() && timeline_plan::unmade(&read.written, &read.lock, &read.walk, &name).is_some_and(|shots| shots.is_empty()) {
+            return Err(wrong(format!("{} still being made.", match making.as_slice() { [one] => format!("{one} is"), more => format!("{} are", more.join(", ")) })));
+        }
+        let shots = timeline_plan::unmade(&read.written, &read.lock, &read.walk, &name).filter(|shots| !shots.is_empty());
         for name in shots.unwrap_or_else(|| vec![name]) {
             let id = boxed(at.project, &name)?.1;
             if boxes.insert(id, name.clone()).is_none() {
                 names.push(name);
             }
         }
+    }
+    // Asked for one in place of three, it asked for one more, and read only afterwards that there were four.
+    let going = going_of(at.project, &names)?;
+    if args.given.get(MORE) != Some(&Value::Bool(true))
+        && let Some((_, name)) = going.first()
+    {
+        let n = going.iter().filter(|(_, of)| of == name).count();
+        return Err(wrong(format!("{name} has {n} on the way already, so nothing was started. For others in their place, or fewer, stop them first with cancel_render. For these on top of them, call this again with `{MORE}`: true.")));
     }
     let (takes, of, said) = would(at.api, at.project, &names, n).await?;
     boxes.extend(of);
@@ -1700,6 +1753,92 @@ async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     };
     let wants = Wants { what, takes: takes.clone(), of: boxes.clone() };
     Ok(Doing { did: Did::default(), asks: Some(wants), then: Then::Render { names, n, takes, boxes, said } })
+}
+
+/// Every take of the project's boxes that's being made or waits, with its box: no chat's answer.
+pub(super) fn going(project: &Project) -> Result<Vec<(String, String)>, Error> {
+    let walk = project.folder.walk_now()?;
+    let asked = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| take.chat.is_none()).map(|take| (take.key.clone(), take.asset.clone()));
+    let sent = walk.pending.iter().filter(|(_, pending)| !pending.stopped && pending.version.turn.is_none()).map(|(key, pending)| (pending.job_of(key).to_owned(), pending.asset.clone()));
+    let (mut seen, mut going) = (BTreeSet::new(), vec![]);
+    going.extend(sent.chain(asked).filter(|(take, _)| seen.insert(take.clone())));
+    Ok(going)
+}
+
+/// Those of boxes `names`.
+fn going_of(project: &Project, names: &[String]) -> Result<Vec<(String, String)>, Error> {
+    let keys: BTreeSet<String> = names.iter().map(|name| name_key(name)).collect();
+    Ok(going(project)?.into_iter().filter(|(_, name)| keys.contains(&name_key(name))).collect())
+}
+
+/// The queue's row of each take that's being made or waits, those being made first, then as they stand in line.
+fn rows(project: &Project) -> Result<Vec<Job>, Error> {
+    let mut board: BTreeMap<String, Job> = project.jobs.board().jobs.into_iter().map(|job| (job.id.clone(), job)).collect();
+    let mut rows: Vec<Job> = going(project)?.into_iter().map(|(id, asset)| board.remove(&id).unwrap_or(Job { id, asset, ..Job::default() })).collect();
+    rows.sort_by_key(|job| (job.state != JobState::Running, job.starts_at_ms.unwrap_or(i64::MAX)));
+    Ok(rows)
+}
+
+/// A take by its box and its number, once it has one.
+fn take_of(job: &Job) -> String {
+    job.number.map_or_else(|| job.asset.clone(), |number| format!("{} take {number}", job.asset))
+}
+
+fn list_renders(at: &At<'_>) -> Result<Doing, Error> {
+    let (now, mut waiting) = (crate::store::now_ms(), 0);
+    let lines: Vec<String> = rows(at.project)?.iter().map(|job| {
+        let on = job.machine.as_ref().map(|machine| if machine == "local" { "on this computer".to_owned() } else { format!("on {machine}") });
+        let how = if job.state == JobState::Running {
+            let done = job.fraction.map(|done| format!("{:.0} % done", done * 100.0));
+            let left = job.ends_at_ms.map(|ends| (ends - now) / 1000).filter(|left| *left > 0).map(|left| if left < 90 { format!("about {left} s left") } else { format!("about {} min left", (left + 30) / 60) });
+            ["rendering".to_owned()].into_iter().chain(done).chain(left).chain(on).collect::<Vec<_>>().join(", ")
+        } else {
+            waiting += 1;
+            [format!("waiting, number {waiting} in line")].into_iter().chain(on).collect::<Vec<_>>().join(", ")
+        };
+        format!("{}: {how}", take_of(job))
+    }).collect();
+    let output = if lines.is_empty() { "Nothing is being rendered.".to_owned() } else { lines.join("\n") };
+    Ok(Doing::read(output, "Looked at the renders".into()))
+}
+
+fn cancel_render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let mut names: Vec<String> = vec![];
+    for named in args.given["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(plainly) {
+        let (name, ..) = boxed(at.project, named)?;
+        not_own(at, &name, "stop")?;
+        let shots = timeline_plan::shots(&at.project.folder.node_snapshot()?.written, &name);
+        names.extend([name].into_iter().chain(shots).filter(|name| !names.contains(name)).collect::<Vec<_>>());
+    }
+    Ok(Doing { did: Did::default(), asks: None, then: Then::Cancel { names } })
+}
+
+/// What a render is `given`, without boxes `names`. None: nothing is left of it, or it isn't asked for them by their names.
+pub(super) fn without(project: &Arc<Project>, given: &Value, names: &[String]) -> Result<Option<Value>, Error> {
+    let mut left = given.clone();
+    let Some(of) = left.get_mut("names").and_then(Value::as_array_mut) else { return Ok(None) };
+    let before = of.len();
+    for at in (0..before).rev() {
+        let gone = of[at].as_str().map(|named| boxed(project, plainly(named))).transpose()?.is_some_and(|(name, ..)| names.contains(&name));
+        if gone {
+            of.remove(at);
+        }
+    }
+    let some = !of.is_empty() && of.len() < before;
+    Ok(some.then_some(left))
+}
+
+/// What a call that stops `takes` of boxes `names` did: each by its number, and the boxes with the takes that won't come.
+fn canceled_did(project: &Arc<Project>, names: &[String], takes: &[(String, String)]) -> Result<Did, Error> {
+    if takes.is_empty() {
+        let of = history::listing(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        return Ok(Did { output: format!("Nothing of {of} is being rendered, and nothing waits."), said: format!("Nothing of {of} was being rendered"), ..Did::default() });
+    }
+    let stopped: Vec<Job> = rows(project)?.into_iter().filter(|job| takes.iter().any(|(take, _)| *take == job.id)).collect();
+    let mut boxes: Vec<&str> = stopped.iter().map(|job| job.asset.as_str()).collect();
+    boxes.dedup();
+    let made = makes(&project.folder, &Started { jobs: takes.to_vec(), ..Started::default() })?;
+    Ok(Did { output: format!("Stopped: {}.", stopped.iter().map(take_of).collect::<Vec<_>>().join(", ")), said: format!("Stopped rendering {}", history::listing(&boxes)), made, ..Did::default() })
 }
 
 /// The takes a render of `names` would make now, `n` new ones each, box by box, those boxes' names by id, and what there is to know of it:

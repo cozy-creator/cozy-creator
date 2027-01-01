@@ -62,7 +62,7 @@ pub(super) fn settle(project: &Project) {
         return;
     }
     let Ok(walk) = project.folder.walk_now() else { return holds.clear() };
-    let mut going: std::collections::BTreeSet<String> = walk.walk.works.values().filter(|work| work.goes_on()).map(|work| name_key(&work.name)).collect();
+    let mut going: std::collections::BTreeSet<String> = walk.walk.works.values().filter(|work| !work.rests).map(|work| name_key(&work.name)).collect();
     going.extend(walk.pending.values().filter(|pending| pending.version.turn.is_some()).map(|pending| name_key(&pending.asset)));
     going.extend(walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| take.chat.is_some()).map(|take| name_key(&take.asset)));
     holds.retain(|chat, _| going.contains(chat));

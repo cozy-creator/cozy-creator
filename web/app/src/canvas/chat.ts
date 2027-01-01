@@ -59,6 +59,8 @@ export interface Turn {
   failure?: ErrorBody
   /** Why the chat stopped working on the project here. */
   ended?: string
+  /** Takes of its own renders that its person stopped. */
+  stopped?: string[]
   run?: number
   /** Being answered, or waiting to be. */
   live?: boolean
@@ -101,6 +103,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
         cut: typeof cut === "string" ? cut : undefined,
         failure: version.failure ?? undefined,
         ended: version.ended || undefined,
+        stopped: version.stopped,
         run: version.run ?? undefined,
       },
     })
