@@ -24,8 +24,6 @@ pub(crate) const FLAGSHIP_MARK: &str = "block.layers.0.mhc_phi_fused_attn.video.
 /// A weight of each transformer as its maker names it.
 const STREAMS: &str = "block.layers.0.mhc_phi_fused_attn";
 const FLAGSHIP: &str = "block.layers.0.mhc_attn.proj.weight";
-/// Experts of a head.
-const EXPERTS: u64 = 256;
 
 const KINDS: [&str; 3] = ["video", "audio", "text"];
 
@@ -44,7 +42,9 @@ pub(crate) fn split(set: &mut SourceSet) -> bool {
         }
         if group.tensors.contains_key(FLAGSHIP) {
             let outer: Vec<String> = group.tensors.keys().filter_map(|k| Some(k.strip_suffix("mlp.gate_up_proj.weight")?.to_owned())).collect();
-            group.tensors = std::mem::take(&mut group.tensors).into_iter().flat_map(|(key, tensor)| flagship(&key, tensor, &outer)).collect();
+            let of = |end: &str, axis: usize| group.tensors.iter().find(|(key, _)| key.ends_with(end)).and_then(|(_, t)| t.shape.get(axis).copied()).unwrap_or(1);
+            let heads = (of(".mlp.split_linear.weight", 0) / of(".moe_mlp.router.weight", 1)).max(1);
+            group.tensors = std::mem::take(&mut group.tensors).into_iter().flat_map(|(key, tensor)| flagship(&key, tensor, heads, &outer)).collect();
             continue;
         }
         let (Some(streams), Some(norm)) = (group.tensors.get(STREAMS), group.tensors.get("block.layers.0.attention.q_norm.weight")) else { continue };
@@ -93,11 +93,10 @@ fn one(key: &str, t: Tensor, heads: u64, outer: &[String]) -> Vec<(String, Tenso
     }
 }
 
-fn flagship(key: &str, t: Tensor, outer: &[String]) -> Vec<(String, Tensor)> {
+fn flagship(key: &str, t: Tensor, heads: u64, outer: &[String]) -> Vec<(String, Tensor)> {
     if let Some((layer, of)) = key.split_once(".mlp.moe_mlp.") {
         let Some(layer) = layer.rsplit('.').next().and_then(|n| n.parse::<u64>().ok()) else { return vec![(key.to_owned(), t)] };
         let of = of.strip_suffix(".weight").unwrap_or(of);
-        let heads = t.shape[0] / EXPERTS;
         let own = |head| -> Vec<(String, Tensor)> {
             let (part, at) = (rows(&t, head, heads), format!("block.heads.{}", layer * heads + head));
             match of {
