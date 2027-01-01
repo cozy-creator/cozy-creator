@@ -138,7 +138,7 @@ function Said({ turns, talk, name, busy, gone, onGoOn }: { turns: Turn[]; talk: 
               {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.{again(turn)}</p>}
               {turn.failure && <Failed name={name} failure={turn.failure}>{again(turn)}</Failed>}
               {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
-              {turn.ended && turn === turns.at(-1) && !stopped && turn.calls?.some((call) => call.own) && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
+              {turn.ended && turn === turns.at(-1) && !stopped && (!turn.stopped?.length || turn.calls?.some((call) => call.own)) && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
             </Fragment>
           )
         })}
