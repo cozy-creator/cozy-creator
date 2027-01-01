@@ -1088,6 +1088,9 @@ struct PendingExternalPartialYield {
 struct OrdinalShrinkState {
     old_cap: u64,
     awaiting: bool,
+    /// True once `WireCommand::SetVramCap(target)` was written to this GPU's live permanent worker,
+    /// so rollback on mid-shrink failure/standalone takeover restores `old_cap` on the worker.
+    sent_to_worker: bool,
     actual_vram_bytes: Option<u64>,
     failed: bool,
 }
@@ -1520,10 +1523,18 @@ pub(crate) struct NodeScheduler {
     /// to exit.
     pending_worker_teardown: Arc<AtomicBool>,
     #[cfg(test)]
-    stuck_probe: Mutex<Option<Arc<dyn Fn() -> Vec<platform::contain::Stuck> + Send + Sync>>>,
+    stuck_probe: Arc<Mutex<Option<Arc<dyn Fn() -> Vec<platform::contain::Stuck> + Send + Sync>>>>,
     #[cfg(test)]
-    birth_state_probe: Mutex<
-        Option<Arc<dyn Fn(&platform::process::Birth) -> io::Result<platform::process::State> + Send + Sync>>,
+    birth_state_probe: Arc<
+        Mutex<
+            Option<
+                Arc<
+                    dyn Fn(&platform::process::Birth) -> io::Result<platform::process::State>
+                        + Send
+                        + Sync,
+                >,
+            >,
+        >,
     >,
     stopped: Arc<AtomicBool>,
     reactor_thread: Mutex<Option<JoinHandle<()>>>,
@@ -1620,6 +1631,22 @@ impl NodeScheduler {
         let unproven_worker_births = Arc::new(Mutex::new(Vec::new()));
         let stuck_gpu_pids = Arc::new(Mutex::new(BTreeSet::new()));
         let pending_worker_teardown = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let stuck_probe: Arc<
+            Mutex<Option<Arc<dyn Fn() -> Vec<platform::contain::Stuck> + Send + Sync>>>,
+        > = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let birth_state_probe: Arc<
+            Mutex<
+                Option<
+                    Arc<
+                        dyn Fn(&platform::process::Birth) -> io::Result<platform::process::State>
+                            + Send
+                            + Sync,
+                    >,
+                >,
+            >,
+        > = Arc::new(Mutex::new(None));
         remove_checkpoint_files(wal_path.as_deref().and_then(Path::parent));
 
         let mut reactor = Reactor {
@@ -1686,6 +1713,11 @@ impl NodeScheduler {
             reap_threads: Vec::new(),
             arbiter_client: Arc::clone(&arbiter_client),
             unproven_worker_births: Arc::clone(&unproven_worker_births),
+            stuck_gpu_pids: Arc::clone(&stuck_gpu_pids),
+            #[cfg(test)]
+            stuck_probe: Arc::clone(&stuck_probe),
+            #[cfg(test)]
+            birth_state_probe: Arc::clone(&birth_state_probe),
             pending_worker_teardown: Arc::clone(&pending_worker_teardown),
             ended_for_ram: None,
         };
@@ -1730,9 +1762,9 @@ impl NodeScheduler {
             stuck_gpu_pids,
             pending_worker_teardown,
             #[cfg(test)]
-            stuck_probe: Mutex::new(None),
+            stuck_probe,
             #[cfg(test)]
-            birth_state_probe: Mutex::new(None),
+            birth_state_probe,
             stopped,
             reactor_thread: Mutex::new(Some(handle)),
         }))
@@ -2938,6 +2970,22 @@ struct Reactor {
     arbiter_client: Arc<Mutex<Option<Arc<ArbiterClient>>>>,
     /// Persistent or standalone GPU worker births whose termination did not yet prove OS exit.
     unproven_worker_births: Arc<Mutex<Vec<platform::process::Birth>>>,
+    /// PIDs of GPU worker processes currently reported stuck via `Pool::lose`.
+    stuck_gpu_pids: Arc<Mutex<BTreeSet<u32>>>,
+    #[cfg(test)]
+    stuck_probe: Arc<Mutex<Option<Arc<dyn Fn() -> Vec<platform::contain::Stuck> + Send + Sync>>>>,
+    #[cfg(test)]
+    birth_state_probe: Arc<
+        Mutex<
+            Option<
+                Arc<
+                    dyn Fn(&platform::process::Birth) -> io::Result<platform::process::State>
+                        + Send
+                        + Sync,
+                >,
+            >,
+        >,
+    >,
     /// Mirrors `NodeScheduler::pending_worker_teardown` for reactor disconnect/logging paths.
     pending_worker_teardown: Arc<AtomicBool>,
     /// The worker ended last for want of the computer's RAM. It took 3 s until 16 GB were free, so no other one ends before it's
@@ -3483,6 +3531,68 @@ impl Reactor {
     /// the standalone process still holds VRAM. Ordinals with a spawning/retrying worker or a
     /// failed `send_wire` also go into `failed`. Ordinals with no worker, no standalone worker,
     /// and not spawning are immediately idle at `0` bytes.
+    /// True when any retired/crashed GPU worker process is still being reaped in `reap_threads`
+    /// or has not yet proven OS exit in `unproven_worker_births` (failing closed so `ShrinkVram`
+    /// never confirms `actual = 0` while a dying worker process may still hold GPU VRAM).
+    fn has_pending_or_unproven_worker_reaps(&mut self) -> bool {
+        let mut k = 0;
+        while k < self.reap_threads.len() {
+            if self.reap_threads[k].is_finished() {
+                let _ = self.reap_threads.swap_remove(k).join();
+            } else {
+                k += 1;
+            }
+        }
+        if !self.reap_threads.is_empty() {
+            return true;
+        }
+        let mut births = self
+            .unproven_worker_births
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        let probe = self
+            .birth_state_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        births.retain(|birth| {
+            #[cfg(test)]
+            if let Some(ref p) = probe {
+                return !matches!(p(birth), Ok(platform::process::State::Gone));
+            }
+            !matches!(birth.state(), Ok(platform::process::State::Gone))
+        });
+        if !births.is_empty() {
+            return true;
+        }
+        drop(births);
+        if self
+            .stuck_gpu_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return false;
+        }
+        #[cfg(test)]
+        let stuck = self
+            .stuck_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or_else(platform::contain::stuck);
+        #[cfg(not(test))]
+        let stuck = platform::contain::stuck();
+        let mut gpu_pids = self
+            .stuck_gpu_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gpu_pids.retain(|pid| stuck.iter().any(|s| s.pid == *pid));
+        !gpu_pids.is_empty()
+    }
+
     fn send_set_vram_cap_to_ordinals(
         &mut self,
         ordinals: &[u32],
@@ -3535,6 +3645,7 @@ impl Reactor {
                 || self.workers.contains_key(&gpu)
                 || self.unread.iter().any(|(g, _, _, _)| g == &gpu)
                 || self.core.gpus.get(&gpu).is_some_and(|r| r.spawning)
+                || (for_shrink && self.has_pending_or_unproven_worker_reaps())
             {
                 failed.insert(ord);
             }
@@ -3596,7 +3707,7 @@ impl Reactor {
                     .gpu_for_ordinal(ord)
                     .is_some_and(|g| self.has_active_standalone_worker_on_gpu(&g));
                 if st.failed || standalone_active {
-                    failed_or_unshrunk.push((ord, st.old_cap, None));
+                    failed_or_unshrunk.push((ord, st.old_cap, None, st.sent_to_worker));
                     continue;
                 }
                 let actual = st.actual_vram_bytes.unwrap_or(0);
@@ -3617,15 +3728,20 @@ impl Reactor {
                     );
                     by_committed_cap.entry(actual).or_default().push(ord);
                 } else {
-                    failed_or_unshrunk.push((ord, st.old_cap, Some(actual)));
+                    failed_or_unshrunk.push((ord, st.old_cap, Some(actual), st.sent_to_worker));
                 }
             }
-            for (ord, old_cap, actual) in &failed_or_unshrunk {
-                // Restore both the scheduler's cached cap and (when a live worker responded to
-                // the rejected tight target) the worker's own runtime/varena cap back to `old_cap`,
+            for (ord, old_cap, actual, sent_to_worker) in &failed_or_unshrunk {
+                // Restore both the scheduler's cached cap and (when a live worker received the
+                // rejected tight target) the worker's own runtime/varena cap back to `old_cap`,
                 // and omit the GPU from `VramShrunk` so the external arbiter escalates cleanly to
                 // `Yield` without leaving the worker clamped to the unachievable target.
-                if actual.is_some()
+                let has_live_worker = self
+                    .gpu_for_ordinal(*ord)
+                    .and_then(|g| self.workers.get(&g))
+                    .is_some_and(|w| w.client.is_some());
+                if has_live_worker
+                    && (*sent_to_worker || actual.is_some())
                     && *old_cap != u64::MAX
                     && *old_cap != pending.target_vram_cap_bytes
                 {
@@ -4396,6 +4512,7 @@ impl Reactor {
                 InboxMsg::ExternalLeaseGranted(mut lease) => {
                     self.upgrade_in_flight = false;
                     self.lease_acquire_in_flight = None;
+                    self.pending_vram_shrinks.clear();
                     if lease.requested_ideal_gpus == 0 {
                         lease.requested_ideal_gpus = self
                             .last_requested_ideal_gpus
@@ -4559,14 +4676,14 @@ impl Reactor {
                         }
                         PartialYieldPlan::Partial { draining_ordinals } => {
                             self.external_partial_yield_reply_pending = true;
-                            let drain_set: BTreeSet<u32> = draining_ordinals.iter().copied().collect();
-                            self.prune_pending_vram_shrink_ordinals(&drain_set);
-                            self.check_pending_vram_shrinks();
                             self.apply_event(CoreEvent::ExternalLeasePartialYieldRequested {
                                 lease_id: lease_id.clone(),
                                 gpu_indices: draining_ordinals.clone(),
                                 reason,
                             });
+                            let drain_set: BTreeSet<u32> = draining_ordinals.iter().copied().collect();
+                            self.prune_pending_vram_shrink_ordinals(&drain_set);
+                            self.check_pending_vram_shrinks();
                             if self
                                 .core
                                 .are_ordinals_drained_for_partial_release(&draining_ordinals)
@@ -4627,8 +4744,20 @@ impl Reactor {
                         continue;
                     }
                     self.record_arbiter_gpu_uuids(&gpu_indices, &gpu_uuids);
-                    let added = self.resolve_arbiter_ordinals(&gpu_indices, &gpu_uuids);
+                    let existing_ordinals: BTreeSet<u32> = self
+                        .core
+                        .external_lease
+                        .as_ref()
+                        .map(|l| l.gpu_indices.iter().copied().collect())
+                        .unwrap_or_default();
+                    let added: Vec<u32> = self
+                        .resolve_arbiter_ordinals(&gpu_indices, &gpu_uuids)
+                        .into_iter()
+                        .filter(|ord| !existing_ordinals.contains(ord))
+                        .collect();
                     if !added.is_empty() {
+                        let added_set: BTreeSet<u32> = added.iter().copied().collect();
+                        self.prune_pending_vram_shrink_ordinals(&added_set);
                         if vram_cap_bytes > 0 {
                             let _ =
                                 self.send_set_vram_cap_to_ordinals(&added, vram_cap_bytes, false);
@@ -4711,6 +4840,7 @@ impl Reactor {
                             OrdinalShrinkState {
                                 old_cap,
                                 awaiting: is_awaiting,
+                                sent_to_worker: is_awaiting,
                                 actual_vram_bytes: if !is_awaiting && !is_failed {
                                     Some(0)
                                 } else {
@@ -19152,6 +19282,626 @@ mod tests {
             lease.vram_cap_for_gpu(1),
             94 * GIB,
             "GPU 1 spawned mid-shrink must stay at 94 GiB and never be falsely shrunk to 47 GiB"
+        );
+
+        done_tx.send(()).unwrap();
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// Regression for MUST-FIX #2: when a live `ShrinkVram(24 GiB)` sent `SetVramCap(24 GiB)` to
+    /// GPU 0's permanent worker and a standalone worker then starts on GPU 0 mid-shrink (marking
+    /// `st.failed = true`), `check_pending_vram_shrinks()` MUST push rollback `SetVramCap(94 GiB)`
+    /// back to GPU 0's still-live permanent worker so it is never left clamped at `24 GiB`.
+    #[cfg(unix)]
+    #[test]
+    fn mid_shrink_standalone_takeover_rolls_back_set_vram_cap_to_old_cap_on_live_permanent_worker() {
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-mid-shrink-standalone-rollback.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = MockSpawner::new();
+        spawner.defer_vram_cap_reply.lock().unwrap().insert(gpu_id(0));
+
+        let (live_tx, live_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let saw_vram_shrunk = Arc::new(AtomicBool::new(false));
+        let saw_vram_shrunk_srv = Arc::clone(&saw_vram_shrunk);
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Welcome {
+                    protocol_version: 1,
+                    server_version: "mock-arbiter/rollback".into(),
+                    heartbeat_interval_ms: 60_000,
+                    vram_share_bytes: None,
+                    gpus: vec![],
+                },
+            )
+            .unwrap();
+            let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                ClientMsg::AcquireLease { request_id, .. } => request_id,
+                other => panic!("expected AcquireLease, got {other:?}"),
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req_id,
+                    lease_id: "lease-rollback".into(),
+                    gpu_indices: vec![0],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            live_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::ShrinkVram {
+                    lease_id: "lease-rollback".into(),
+                    target_vram_cap_bytes: 24 * GIB,
+                    deadline_ms: 5_000,
+                    reason: "rollback_test".into(),
+                    gpu_indices: vec![0],
+                    gpu_uuids: vec![gpu_id(0).as_str().to_owned()],
+                },
+            )
+            .unwrap();
+
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            while done_rx.try_recv().is_err() {
+                match read_frame::<_, ClientMsg>(&mut stream) {
+                    Ok(Some(ClientMsg::VramShrunk { .. })) => {
+                        saw_vram_shrunk_srv.store(true, Ordering::Release);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let sched = NodeScheduler::boot_arbiter_managed(
+            vec![GpuDeviceInfo {
+                gpu: gpu_id(0),
+                ordinal: 0,
+                total_vram_bytes: 96 * GIB,
+            }],
+            PairwiseTopology::SingleGpu,
+            Arc::new(HostRamBudget::new(256 * GIB)),
+            Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        )
+        .expect("boot 1-GPU arbiter-managed scheduler");
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach arbiter");
+
+        let f0 = submit_arbiter_gang(&sched, 975, 1, "run-rollback-init", "m0", false)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(f0.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+        live_tx.send(()).unwrap();
+
+        // Wait until ShrinkVram(24 GiB) sent SetVramCap(24 GiB) to GPU 0 and is awaiting reply.
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.pending_vram_shrink_count() == 1
+                && spawner
+                    .vram_cap_cmds_seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(g, lim, _)| *g == gpu_id(0) && *lim == 24 * GIB)
+        }));
+
+        // Start a standalone worker (`ExclusiveLease`) on GPU 0 while shrink is awaiting reply:
+        // must fail the shrink AND push rollback `SetVramCap(94 GiB)` back to GPU 0's live worker!
+        let (lease_tx, lease_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(976),
+                priority: Priority::Normal,
+                model_key: "standalone-mid-shrink".into(),
+                allowed_widths: vec![1],
+                preferred_gpus: vec![gpu_id(0)],
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                uses_standalone_worker: true,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                uses_standalone_worker: true,
+                ..JobMeta::default()
+            },
+            JobAction::ExclusiveLease { reply: lease_tx },
+        );
+        let standalone_lease = lease_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        sched.caught_up();
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let caps: Vec<u64> = spawner
+                    .vram_cap_cmds_seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(g, _, _)| *g == gpu_id(0))
+                    .map(|(_, lim, _)| *lim)
+                    .collect();
+                sched.pending_vram_shrink_count() == 0 && caps == vec![24 * GIB, 94 * GIB]
+            }),
+            "expected rollback SetVramCap(94 GiB) on GPU 0, seen={:?}",
+            *spawner.vram_cap_cmds_seen.lock().unwrap()
+        );
+        assert_eq!(
+            sched.active_external_lease().unwrap().vram_cap_for_gpu(0),
+            94 * GIB
+        );
+        assert!(
+            !saw_vram_shrunk.load(Ordering::Acquire),
+            "must never confirm VramShrunk when standalone worker starts mid-shrink"
+        );
+
+        drop(standalone_lease);
+        done_tx.send(()).unwrap();
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// Regression for MUST-FIX #4: `ShrinkVram` MUST fail closed (NOT confirm `VramShrunk` with
+    /// `actual = 0`) while a faulted/exited GPU's previous worker process is still being reaped in
+    /// `reap_threads` OR still tracked in `unproven_worker_births` (`State::Alive`).
+    #[cfg(unix)]
+    #[test]
+    fn shrink_vram_fails_closed_while_reap_thread_or_unproven_worker_birth_is_active() {
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-reap-unproven-shrink.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = MockSpawner::new();
+        let ((reap_started_tx, reap_started_rx), (unblock_reap_tx, unblock_reap_rx)) =
+            (mpsc::channel(), mpsc::channel());
+        spawner.reap_hooks.lock().unwrap().insert(
+            (gpu_id(1), 1),
+            Box::new(move || {
+                let _ = reap_started_tx.send(());
+                let _ = unblock_reap_rx.recv_timeout(Duration::from_secs(5));
+                true
+            }),
+        );
+
+        let (phase1_tx, phase1_rx) = mpsc::channel::<()>();
+        let (phase1_done_tx, phase1_done_rx) = mpsc::channel::<()>();
+        let (phase2_tx, phase2_rx) = mpsc::channel::<()>();
+        let (phase2_done_tx, phase2_done_rx) = mpsc::channel::<()>();
+        let (phase3_tx, phase3_rx) = mpsc::channel::<()>();
+        let (phase3_done_tx, phase3_done_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Welcome {
+                    protocol_version: 1,
+                    server_version: "mock-arbiter/reap-fail-closed".into(),
+                    heartbeat_interval_ms: 60_000,
+                    vram_share_bytes: None,
+                    gpus: vec![],
+                },
+            )
+            .unwrap();
+            let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                ClientMsg::AcquireLease { request_id, .. } => request_id,
+                other => panic!("expected AcquireLease, got {other:?}"),
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req_id,
+                    lease_id: "lease-reap-fc".into(),
+                    gpu_indices: vec![0, 1],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            // Phase 1: GPU 1 worker is blocked inside `reap_threads` -> ShrinkVram([0, 1], 47 GiB)
+            // must confirm ONLY [0], NEVER GPU 1!
+            phase1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::ShrinkVram {
+                    lease_id: "lease-reap-fc".into(),
+                    target_vram_cap_bytes: 47 * GIB,
+                    deadline_ms: 5_000,
+                    reason: "reap_in_flight".into(),
+                    gpu_indices: vec![0, 1],
+                    gpu_uuids: vec![
+                        gpu_id(0).as_str().to_owned(),
+                        gpu_id(1).as_str().to_owned(),
+                    ],
+                },
+            )
+            .unwrap();
+            let shrunk1 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    other => break other,
+                }
+            };
+            assert_eq!(
+                shrunk1,
+                ClientMsg::VramShrunk {
+                    lease_id: "lease-reap-fc".into(),
+                    vram_cap_bytes: 47 * GIB,
+                    gpu_indices: vec![0],
+                    gpu_uuids: vec![gpu_id(0).as_str().to_owned()],
+                }
+            );
+            phase1_done_tx.send(()).unwrap();
+
+            // Phase 2: reap finished, but an unproven worker birth is still alive -> ShrinkVram([0, 1], 36 GiB)
+            // must confirm ONLY [0], NEVER GPU 1!
+            phase2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::ShrinkVram {
+                    lease_id: "lease-reap-fc".into(),
+                    target_vram_cap_bytes: 36 * GIB,
+                    deadline_ms: 5_000,
+                    reason: "unproven_birth_alive".into(),
+                    gpu_indices: vec![0, 1],
+                    gpu_uuids: vec![
+                        gpu_id(0).as_str().to_owned(),
+                        gpu_id(1).as_str().to_owned(),
+                    ],
+                },
+            )
+            .unwrap();
+            let shrunk2 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    other => break other,
+                }
+            };
+            assert_eq!(
+                shrunk2,
+                ClientMsg::VramShrunk {
+                    lease_id: "lease-reap-fc".into(),
+                    vram_cap_bytes: 36 * GIB,
+                    gpu_indices: vec![0],
+                    gpu_uuids: vec![gpu_id(0).as_str().to_owned()],
+                }
+            );
+            phase2_done_tx.send(()).unwrap();
+
+            // Phase 3: unproven birth confirmed Gone -> ShrinkVram([1], 36 GiB) now confirms [1]!
+            phase3_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::ShrinkVram {
+                    lease_id: "lease-reap-fc".into(),
+                    target_vram_cap_bytes: 36 * GIB,
+                    deadline_ms: 5_000,
+                    reason: "unproven_birth_gone".into(),
+                    gpu_indices: vec![1],
+                    gpu_uuids: vec![gpu_id(1).as_str().to_owned()],
+                },
+            )
+            .unwrap();
+            let shrunk3 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    other => break other,
+                }
+            };
+            assert_eq!(
+                shrunk3,
+                ClientMsg::VramShrunk {
+                    lease_id: "lease-reap-fc".into(),
+                    vram_cap_bytes: 36 * GIB,
+                    gpu_indices: vec![1],
+                    gpu_uuids: vec![gpu_id(1).as_str().to_owned()],
+                }
+            );
+            phase3_done_tx.send(()).unwrap();
+
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let gpus = (0..2u32)
+            .map(|i| GpuDeviceInfo {
+                gpu: gpu_id(i),
+                ordinal: i,
+                total_vram_bytes: 96 * GIB,
+            })
+            .collect();
+        let sched = NodeScheduler::boot_arbiter_managed(
+            gpus,
+            PairwiseTopology::NvSwitchFull,
+            Arc::new(HostRamBudget::new(256 * GIB)),
+            Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        )
+        .expect("boot 2-GPU arbiter-managed scheduler");
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach arbiter");
+
+        let f_init = submit_arbiter_gang(&sched, 980, 2, "run-reap-init", "m2", false)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_init.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+
+        // Make GPU 1's respawn fail non-retryably so GPU 1 has NO live/spawning worker while its
+        // incarnation 1 process is still blocked inside `reap_threads`.
+        spawner
+            .fail_spawns_nonretryable
+            .lock()
+            .unwrap()
+            .entry(gpu_id(1))
+            .or_default()
+            .push_back("deterministic_init_failure".into());
+        spawner.drop_worker_stream(&gpu_id(1), 1);
+        reap_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("GPU 1 inc=1 reap thread must be active");
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.gpu_occupancy()[1].out_of_service
+        }));
+
+        phase1_tx.send(()).unwrap();
+        phase1_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sched.active_external_lease().unwrap().vram_cap_for_gpu(0), 47 * GIB);
+        assert_eq!(
+            sched.active_external_lease().unwrap().vram_cap_for_gpu(1),
+            94 * GIB,
+            "GPU 1 must NOT confirm VramShrunk while its old worker is still in reap_threads"
+        );
+
+        // Unblock reap thread, wait for it to finish, then install an unproven worker birth (Alive).
+        let birth_gone = Arc::new(AtomicBool::new(false));
+        let birth_flag = Arc::clone(&birth_gone);
+        sched.set_birth_state_probe_for_test(Some(Arc::new(move |_| {
+            if birth_flag.load(Ordering::Acquire) {
+                Ok(platform::process::State::Gone)
+            } else {
+                Ok(platform::process::State::Live)
+            }
+        })));
+        sched.record_unproven_worker_exit(platform::process::Birth {
+            pid: 999_991,
+            boot_id: "test-boot".into(),
+            start_ticks: 1,
+        });
+        unblock_reap_tx.send(()).unwrap();
+        sched.caught_up();
+
+        phase2_tx.send(()).unwrap();
+        phase2_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sched.active_external_lease().unwrap().vram_cap_for_gpu(0), 36 * GIB);
+        assert_eq!(
+            sched.active_external_lease().unwrap().vram_cap_for_gpu(1),
+            94 * GIB,
+            "GPU 1 must NOT confirm VramShrunk while an unproven worker birth is still Alive"
+        );
+
+        // Mark unproven birth Gone -> ShrinkVram([1], 36 GiB) now succeeds cleanly!
+        birth_gone.store(true, Ordering::Release);
+        phase3_tx.send(()).unwrap();
+        phase3_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sched.active_external_lease().unwrap().vram_cap_for_gpu(1), 36 * GIB);
+
+        done_tx.send(()).unwrap();
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// Regression for MUST-FIX #5: in `BeginExternalPartialYield`, `CoreEvent::ExternalLeasePartialYieldRequested`
+    /// MUST be applied strictly BEFORE `check_pending_vram_shrinks()` (which emits
+    /// `CoreEvent::ExternalLeaseVramCapUpdated` -> `Core::pump_all`), guaranteeing that
+    /// `draining_ordinals` are already marked in `external_lease_yielding_gpus` before `pump_all`
+    /// runs so no waiting job can ever dispatch onto a draining GPU.
+    #[cfg(unix)]
+    #[test]
+    fn partial_yield_mid_shrink_applies_partial_yield_event_before_vram_cap_update_pump() {
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-py-before-vram-cap-pump.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = MockSpawner::new();
+        spawner.defer_vram_cap_reply.lock().unwrap().insert(gpu_id(1));
+
+        let (live_tx, live_rx) = mpsc::channel::<()>();
+        let (shrink_armed_tx, shrink_armed_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Welcome {
+                    protocol_version: 1,
+                    server_version: "mock-arbiter/py-order".into(),
+                    heartbeat_interval_ms: 60_000,
+                    vram_share_bytes: None,
+                    gpus: vec![],
+                },
+            )
+            .unwrap();
+            let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                ClientMsg::AcquireLease { request_id, .. } => request_id,
+                other => panic!("expected AcquireLease, got {other:?}"),
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req_id,
+                    lease_id: "lease-py-order".into(),
+                    gpu_indices: vec![0, 1],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+
+            live_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::ShrinkVram {
+                    lease_id: "lease-py-order".into(),
+                    target_vram_cap_bytes: 47 * GIB,
+                    deadline_ms: 5_000,
+                    reason: "py_order_shrink".into(),
+                    gpu_indices: vec![0, 1],
+                    gpu_uuids: vec![
+                        gpu_id(0).as_str().to_owned(),
+                        gpu_id(1).as_str().to_owned(),
+                    ],
+                },
+            )
+            .unwrap();
+            shrink_armed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            write_frame(
+                &mut stream,
+                &ServerMsg::Yield {
+                    lease_id: "lease-py-order".into(),
+                    deadline_ms: 5_000,
+                    reason: "py_order_yield".into(),
+                    gpu_indices: vec![1],
+                    gpu_uuids: vec![gpu_id(1).as_str().to_owned()],
+                },
+            )
+            .unwrap();
+            let mut saw_shrunk = false;
+            let mut saw_partial = false;
+            while !(saw_shrunk && saw_partial) {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::VramShrunk {
+                        gpu_indices,
+                        vram_cap_bytes,
+                        ..
+                    } => {
+                        assert_eq!(gpu_indices, vec![0]);
+                        assert_eq!(vram_cap_bytes, 47 * GIB);
+                        saw_shrunk = true;
+                    }
+                    ClientMsg::PartialReleased {
+                        released_gpu_indices,
+                        ..
+                    } => {
+                        assert_eq!(released_gpu_indices, vec![1]);
+                        saw_partial = true;
+                    }
+                    other => panic!("unexpected msg: {other:?}"),
+                }
+            }
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let gpus = (0..2u32)
+            .map(|i| GpuDeviceInfo {
+                gpu: gpu_id(i),
+                ordinal: i,
+                total_vram_bytes: 96 * GIB,
+            })
+            .collect();
+        let sched = NodeScheduler::boot_arbiter_managed(
+            gpus,
+            PairwiseTopology::NvSwitchFull,
+            Arc::new(HostRamBudget::new(256 * GIB)),
+            Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        )
+        .expect("boot 2-GPU arbiter-managed scheduler");
+        let events_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_log_hook = Arc::clone(&events_log);
+        sched.before_each_event(move |ev| match ev {
+            CoreEvent::ExternalLeasePartialYieldRequested { gpu_indices, .. } => {
+                events_log_hook
+                    .lock()
+                    .unwrap()
+                    .push(format!("partial_yield:{gpu_indices:?}"));
+            }
+            CoreEvent::ExternalLeaseVramCapUpdated {
+                gpu_indices,
+                vram_cap_bytes,
+                ..
+            } => {
+                events_log_hook
+                    .lock()
+                    .unwrap()
+                    .push(format!("vram_cap:{gpu_indices:?}:{vram_cap_bytes}"));
+            }
+            _ => {}
+        });
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach arbiter");
+
+        let f_init = submit_arbiter_gang(&sched, 985, 2, "run-py-order", "m2", false)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_init.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+        live_tx.send(()).unwrap();
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.pending_vram_shrink_count() == 1
+                && spawner.vram_cap_cmds_seen.lock().unwrap().len() >= 2
+        }));
+        shrink_armed_tx.send(()).unwrap();
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched
+                .active_external_lease()
+                .is_some_and(|l| l.gpu_indices == vec![0] && l.vram_cap_for_gpu(0) == 47 * GIB)
+        }));
+        sched.caught_up();
+
+        // Inspect reactor CoreEvent order: `ExternalLeasePartialYieldRequested([1])` MUST strictly
+        // precede `ExternalLeaseVramCapUpdated([0], 47 GiB)` so GPU 1 is already yielding before pump_all!
+        let evs = events_log.lock().unwrap().clone();
+        let expected_cap = format!("vram_cap:[0]:{}", 47 * GIB);
+        let pos_py = evs
+            .iter()
+            .position(|e| e == "partial_yield:[1]")
+            .unwrap_or_else(|| panic!("ExternalLeasePartialYieldRequested([1]) missing: {evs:?}"));
+        let pos_cap = evs
+            .iter()
+            .position(|e| e == &expected_cap)
+            .unwrap_or_else(|| panic!("ExternalLeaseVramCapUpdated([0], 47 GiB) missing: {evs:?}"));
+        assert!(
+            pos_py < pos_cap,
+            "ExternalLeasePartialYieldRequested (pos={pos_py}) MUST precede ExternalLeaseVramCapUpdated (pos={pos_cap}): {evs:?}"
         );
 
         done_tx.send(()).unwrap();

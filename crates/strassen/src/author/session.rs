@@ -1044,6 +1044,21 @@ impl AuthorSession {
         self.spec.hw_budget.vram_cap_bytes.filter(|&c| c > 0)
     }
 
+    /// Authoritative live cap override from the attached [`LiveVramCapController`], if any
+    /// dynamic `SetVramCap` has been delivered on it.
+    #[inline]
+    pub fn live_vram_cap_override(&self) -> Option<Option<u64>> {
+        self.vram_cap_controller
+            .as_ref()
+            .and_then(|ctrl| ctrl.live_cap_override())
+    }
+
+    /// Reference to the attached [`LiveVramCapController`], if any.
+    #[inline]
+    pub fn vram_cap_controller(&self) -> Option<&Arc<crate::yield_gate::LiveVramCapController>> {
+        self.vram_cap_controller.as_ref()
+    }
+
     /// Lock-free check whether a live VRAM cap change awaits application or synchronization.
     #[inline]
     pub fn has_pending_live_vram_cap(&self) -> bool {
@@ -1072,8 +1087,12 @@ impl AuthorSession {
                 invalidated_graphs,
                 "applied live step-boundary VRAM cap update"
             );
-            ctrl.mark_applied(pending.cap_bytes, actual_vram_bytes, pending.cap_seq);
-            self.last_synced_vram_cap_epoch = ctrl.committed_epoch();
+            let (_, committed_epoch) = ctrl.mark_applied_with_epoch(
+                pending.cap_bytes,
+                actual_vram_bytes,
+                pending.cap_seq,
+            );
+            self.last_synced_vram_cap_epoch = committed_epoch;
             return true;
         }
         if let Some((epoch, committed_cap)) = ctrl.committed_cap()
@@ -1086,12 +1105,16 @@ impl AuthorSession {
                 .engine()
                 .expected_vram_budget_bytes(committed_cap);
             let cur_engine_budget = self.backend.engine().vram_budget_bytes();
-            let usable_stale = expected_engine_budget > 0
-                && self.spec.hw_budget.usable_vram_bytes != expected_engine_budget;
+            // On CUDA, `usable_vram_bytes` is honestly strictly less than `expected_engine_budget`
+            // by safety slack / workspace reserve, so only treat `usable_vram_bytes` as stale when
+            // it exceeds the new ceiling (or when `cur_engine_budget` / `cur_spec_cap` / `cur_oom_cap`
+            // itself is out of date).
+            let usable_exceeds_budget = expected_engine_budget > 0
+                && self.spec.hw_budget.usable_vram_bytes > expected_engine_budget;
             let needs_apply = cur_spec_cap != committed_cap
                 || cur_oom_cap != committed_cap
                 || cur_engine_budget != expected_engine_budget
-                || usable_stale;
+                || usable_exceeds_budget;
             if needs_apply {
                 let (actual_vram_bytes, invalidated_graphs) =
                     self.apply_live_vram_cap(committed_cap);
@@ -1128,10 +1151,10 @@ impl AuthorSession {
         let prev_usable = self.spec.hw_budget.usable_vram_bytes;
         self.spec.hw_budget.vram_cap_bytes = normalized;
 
-        if prev_cap != normalized
+        let regime_changed = prev_cap != normalized
             || prev_engine_budget != expected_engine_budget
-            || (expected_engine_budget > 0 && prev_usable != expected_engine_budget)
-        {
+            || (expected_engine_budget > 0 && prev_usable > expected_engine_budget);
+        if regime_changed {
             let _ = self.plan_cache.clear();
             self.forget_fits();
             self.ways.clear();
@@ -1169,10 +1192,11 @@ impl AuthorSession {
             local_held
         };
 
-        // Update `usable_vram_bytes` so `ExpandVram` genuinely widens `effective_cap_bytes()` when
-        // a job started under a tighter cap.
+        // Update `usable_vram_bytes` when the cap/budget regime actually changed so `ExpandVram`
+        // widens `effective_cap_bytes()` without clobbering a stricter CUDA safety-slack reserve
+        // on no-op syncs.
         let eng_budget = self.backend.engine().vram_budget_bytes();
-        if eng_budget > 0 {
+        if eng_budget > 0 && (regime_changed || self.spec.hw_budget.usable_vram_bytes == 0) {
             self.spec.hw_budget.usable_vram_bytes = eng_budget;
         }
 
@@ -1244,9 +1268,22 @@ impl AuthorSession {
                     let _ = mgr.trim_fast();
                 }
             }
+            if let Some(ctrl) = self.vram_cap_controller.as_ref()
+                && let Some((epoch, current)) = ctrl.committed_cap()
+                && current == normalized
+            {
+                self.last_synced_vram_cap_epoch = epoch;
+            }
             let actual = (mgr.total_accounted_bytes() as u64)
                 .max(varena::nvml_process_used_bytes(dev, std::process::id()).unwrap_or(0));
             return (actual, invalidated_graphs);
+        }
+
+        if let Some(ctrl) = self.vram_cap_controller.as_ref()
+            && let Some((epoch, current)) = ctrl.committed_cap()
+            && current == normalized
+        {
+            self.last_synced_vram_cap_epoch = epoch;
         }
 
         let actual = self
@@ -4884,5 +4921,99 @@ mod tests {
         assert_eq!(klein.spec.hw_budget.vram_cap_bytes, Some(94 * GIB));
         assert_eq!(klein.spec.hw_budget.usable_vram_bytes, 94 * GIB);
         assert!(!klein.has_pending_live_vram_cap());
+    }
+
+    /// Regression for MUST-FIX #6 & SHOULD-FIX #3:
+    /// - When `spec.hw_budget.usable_vram_bytes` is honestly strictly less than
+    ///   `expected_engine_budget` (as on CUDA due to safety slack / workspace reserve),
+    ///   synchronizing to the same committed cap epoch MUST be a no-op with zero redundant
+    ///   CUDA graph invalidations and zero `plan_cache` wipes.
+    /// - Direct `apply_live_vram_cap` advances `last_synced_vram_cap_epoch` when matching the
+    ///   controller's committed cap.
+    /// - Out-of-order stale `mark_applied_with_epoch(..., cap_seq < last_applied_seq)` never
+    ///   clobbers `current_cap`.
+    #[test]
+    fn cuda_safety_slack_usable_vram_does_not_trigger_redundant_invalidation_on_live_cap_sync() {
+        use crate::yield_gate::LiveVramCapController;
+
+        const MIB: u64 = 1 << 20;
+        const DIM: usize = 64;
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        let w_data = vec![0.01f32; DIM * DIM];
+        store
+            .insert_f32("model", "blocks.0.proj.weight", [DIM, DIM], &w_data)
+            .unwrap();
+        let state = [("x", TensorDesc::contiguous([DIM, DIM], crate::DType::F32))];
+        let g = Net::record(&state, &store, |net, xs| {
+            let row = net.slice(xs[0], 0, 0, 1)?;
+            net.block(0, "blocks", |b| b.linear("proj", row, DIM))
+        })
+        .unwrap();
+
+        let engine = Engine::cpu_with_vram_budget(SmArch::Sm120, 64 * MIB);
+        let controller = LiveVramCapController::new_arc();
+        let spec = RequestSpec::new(
+            1,
+            OperationId::new("test", "cuda_slack_sync"),
+            HardwareBudget {
+                usable_vram_bytes: 64 * MIB,
+                vram_cap_bytes: Some(64 * MIB),
+                steps: 4,
+            },
+        );
+        let mut session = AuthorSession::new(Arc::clone(&engine), spec)
+            .with_vram_cap_controller(Arc::clone(&controller));
+        session.rebind_weights(Arc::clone(&store));
+
+        // Shrink to 32 MiB via controller (seq=1), then populate plan_cache under 32 MiB.
+        controller.request_cap(Some(32 * MIB), 1);
+        assert!(session.apply_pending_live_vram_cap());
+        let x_bytes: Vec<u8> = vec![1.0f32; DIM * DIM]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let inputs = BTreeMap::from([(g.inputs[0], x_bytes)]);
+        let _ = session.execute_graph(&g, &inputs).unwrap();
+        assert!(session.plan_cache.len() >= 1);
+        let invalidations_before = session.backend().stats().cuda_graph_invalidations;
+
+        // Model CUDA's `mgr.usable_capacity_bytes() < expected_engine_budget` (4 MiB safety slack)
+        // and advance controller epoch at the SAME committed cap (seq=2).
+        session.spec.hw_budget.usable_vram_bytes = 28 * MIB;
+        let (_, ep2) = controller.mark_applied_with_epoch(Some(32 * MIB), 4 * MIB, 2);
+        assert!(ep2 > 1);
+        assert!(session.has_pending_live_vram_cap());
+
+        // Sibling epoch sync MUST see no cap/budget mismatch -> zero invalidations, plan_cache intact!
+        assert!(
+            !session.apply_pending_live_vram_cap(),
+            "CUDA safety slack below expected_engine_budget must not trigger redundant re-apply"
+        );
+        assert_eq!(
+            session.backend().stats().cuda_graph_invalidations,
+            invalidations_before
+        );
+        assert!(
+            session.plan_cache.len() >= 1,
+            "plan_cache must remain intact on no-op CUDA safety-slack sync"
+        );
+        assert_eq!(session.spec.hw_budget.usable_vram_bytes, 28 * MIB);
+        assert!(!session.has_pending_live_vram_cap());
+
+        // Out-of-order stale `mark_applied_with_epoch` (seq=1 < last_applied_seq=2) must NOT
+        // clobber `current_cap` back to 64 MiB.
+        let (_, ep_stale) = controller.mark_applied_with_epoch(Some(64 * MIB), 4 * MIB, 1);
+        assert_eq!(ep_stale, ep2);
+        assert_eq!(controller.current_cap(), Some(32 * MIB));
+
+        // Direct `apply_live_vram_cap(Some(32 MiB))` after a new same-cap epoch preserves
+        // `plan_cache` AND advances `last_synced_vram_cap_epoch`.
+        let (_, ep3) = controller.mark_applied_with_epoch(Some(32 * MIB), 4 * MIB, 3);
+        assert!(ep3 > ep2);
+        let _ = session.apply_live_vram_cap(Some(32 * MIB));
+        assert!(session.plan_cache.len() >= 1);
+        assert_eq!(session.spec.hw_budget.usable_vram_bytes, 28 * MIB);
+        assert!(!session.has_pending_live_vram_cap());
     }
 }

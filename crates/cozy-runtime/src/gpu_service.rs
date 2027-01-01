@@ -6305,8 +6305,12 @@ impl Pool {
             .native_executor
             .as_ref()
             .is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
-        let mut standalone_external_vram_cap =
-            grant.as_ref().and_then(|g| g.external_vram_cap_bytes);
+        let mut standalone_external_vram_cap = grant.as_ref().and_then(|g| {
+            g.gang_gpus
+                .first()
+                .and_then(|gpu| g.external_vram_cap_for_gpu(gpu))
+                .or(g.external_vram_cap_bytes)
+        });
         if let Some(ref g) = grant {
             // Inform `NodeScheduler` that this GPU grant is executing inside a standalone worker
             // process so live `ShrinkVram` never falsely confirms `VramShrunk` from an idle
@@ -6333,7 +6337,7 @@ impl Pool {
                 if self.is_permanent_gpu_active(gpu) {
                     let required_vram = if uses_custom_gpu {
                         incoming_bytes
-                    } else if g.external_vram_cap_bytes.is_some() {
+                    } else if standalone_external_vram_cap.is_some() {
                         // Under an external arbiter lease, `g.vram_budget_bytes` holds the lease
                         // ceiling `C`, not the child's minimum floor; use the child's real
                         // per-rank floor so a parked parent holding `U` bytes admits any child
@@ -6358,7 +6362,7 @@ impl Pool {
                         gpu,
                         start,
                         required_vram,
-                        g.external_vram_cap_bytes,
+                        standalone_external_vram_cap,
                         &overlays,
                     );
                     standalone_external_vram_cap = child_cap;

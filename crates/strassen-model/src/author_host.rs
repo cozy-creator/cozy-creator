@@ -1814,7 +1814,37 @@ impl HostAuthorSession {
         let adapter_switched = self.sync_env_loras(env)?;
 
         let engine = Arc::clone(env.engine());
-        let vram_cap_bytes = resolve_vram_cap(env);
+        // Drain any live ShrinkVram/ExpandVram committed before `run_request_configured` and
+        // reconcile `vram_cap_bytes` + `HardwareBudget` against the live controller so stale
+        // `InvokeMeta` / `WeightSlots` values from before setup never clobber a live cap change.
+        if self.core.vram_cap_controller().is_some() {
+            let _ = self.core.apply_pending_live_vram_cap();
+        }
+        let live_cap_override = self
+            .core
+            .vram_cap_controller()
+            .and_then(|ctrl| ctrl.live_cap_override());
+        // Respect any explicit per-stage cap strictly tighter than `InvokeMeta.vram_cap_bytes`
+        // (e.g., a sub-stage resource override), while never letting a stale pre-shrink or
+        // pre-expand `InvokeMeta` value clobber a committed `LiveVramCapController` cap.
+        let stage_tighter_cap = match (
+            env.invoke_meta().vram_cap_bytes.filter(|&b| b > 0),
+            env.weights()
+                .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+                .map(|v| *v)
+                .filter(|&b| b > 0),
+        ) {
+            (Some(meta), Some(res)) if res < meta => Some(res),
+            _ => None,
+        };
+        let vram_cap_bytes = match live_cap_override {
+            Some(live_cap) => match (live_cap, stage_tighter_cap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            },
+            None => resolve_vram_cap(env),
+        };
         let cancel_flag = Arc::clone(env.cancellation());
         let cancel_token = env.cancel_token();
         let child_dispatcher = env.child_dispatcher().cloned();
@@ -1838,7 +1868,13 @@ impl HostAuthorSession {
             .map(str::to_owned)
             .collect();
 
-        let budget = build_real_budget(env, &engine, vram_cap_bytes, steps_hint)?;
+        // When a live `SetVramCap` override is active, trust `engine.vram_budget_bytes()` +
+        // `live_cap` rather than a potentially pre-expand/pre-shrink `VRAM_BUDGET_BYTES_RESOURCE_KEY`.
+        let budget = if live_cap_override.is_some() {
+            build_budget_with_grant(&engine, None, vram_cap_bytes, steps_hint)?
+        } else {
+            build_real_budget(env, &engine, vram_cap_bytes, steps_hint)?
+        };
 
         let fallback_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
@@ -1873,14 +1909,37 @@ impl HostAuthorSession {
 
         let (res, req_meta, peak_plan_vram_bytes, executed_kernels, end_resident_pinned) = {
             let mut sess_guard = self.core.session.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = sess_guard.apply_pending_live_vram_cap();
+            let mut effective_cap = vram_cap_bytes;
+            let mut effective_spec = spec;
+            if let Some(live_cap) = sess_guard.live_vram_cap_override() {
+                let reconciled = match (live_cap, stage_tighter_cap) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                if reconciled != effective_cap
+                    || effective_spec.hw_budget.vram_cap_bytes != reconciled
+                {
+                    effective_cap = reconciled;
+                    if let Ok(rebuilt) =
+                        build_budget_with_grant(&engine, None, effective_cap, steps_hint)
+                    {
+                        effective_spec.hw_budget = rebuilt;
+                    } else {
+                        effective_spec.hw_budget.vram_cap_bytes = effective_cap;
+                    }
+                }
+            }
             {
                 let backend = sess_guard.backend_mut();
-                backend.config_mut().oom_limit_bytes = vram_cap_bytes;
+                backend.config_mut().oom_limit_bytes = effective_cap;
                 backend.set_process_group(process_group);
             }
             sess_guard.clear_peak_plan_vram_bytes();
             sess_guard.clear_executed_kernels();
-            sess_guard.set_request_spec(spec);
+            self.last_request_spec = effective_spec.clone();
+            sess_guard.set_request_spec(effective_spec);
             let signs = sess_guard.backend().engine().signs();
 
             let (text_encoder, sink) = env.text_encoder_and_sink_mut();
@@ -3639,5 +3698,102 @@ mod tests {
             .with_overflow(Overflow::Truncate);
         let req_trunc = build_text_encode_request(&spec_trunc, None, &artifacts).unwrap();
         assert!(!req_trunc.fail_on_overflow);
+    }
+
+    /// Regression for MUST-FIX #1: a live `ShrinkVram` or `ExpandVram` committed before
+    /// `HostAuthorSession::run_request_configured` (or still pending on `LiveVramCapController`)
+    /// must NOT be clobbered back to stale `InvokeMeta.vram_cap_bytes` / `WeightSlots` values.
+    #[test]
+    fn run_request_configured_reconciles_mid_setup_shrink_and_expand_over_stale_invoke_meta() {
+        const GIB: u64 = 1 << 30;
+        let engine = strassen::Engine::cpu_with_vram_budget(strassen::SmArch::Sm120, 96 * GIB);
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_f32("model", "proj.weight", [4, 4], &[1.0; 16])
+            .unwrap();
+
+        let ctrl = strassen::LiveVramCapController::new_arc();
+        let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+        harness
+            .weights
+            .insert_resource(VRAM_CAP_BYTES_RESOURCE_KEY, Arc::new(94 * GIB));
+        harness
+            .weights
+            .insert_resource(VRAM_BUDGET_BYTES_RESOURCE_KEY, Arc::new(94 * GIB));
+
+        let mut env = harness.env().with_invoke_meta(InvokeMeta {
+            vram_cap_bytes: Some(94 * GIB),
+            ..Default::default()
+        });
+        let mut host = HostAuthorSession::open_inner(&env, store, false).unwrap();
+        host.set_vram_cap_controller(Some(Arc::clone(&ctrl)));
+
+        // 1. Mid-setup ShrinkVram(47 GiB) committed before `run_request_configured` while `env`
+        //    still holds stale `94 GiB` in `InvokeMeta` and `WeightSlots`.
+        ctrl.request_cap(Some(47 * GIB), 1);
+        assert!(host.apply_pending_live_vram_cap());
+        assert_eq!(host.applied_vram_cap_bytes(), Some(47 * GIB));
+        assert_eq!(engine.vram_budget_bytes(), 47 * GIB);
+
+        let res1 = host
+            .run_request(&mut env, 1, |req| {
+                Box::pin(async move {
+                    let x = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
+                    let y = req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await?;
+                    req.readback(&y).await
+                })
+            })
+            .unwrap();
+        assert_eq!(res1.to_f32().unwrap(), vec![4.0; 4]);
+        assert_eq!(
+            host.applied_vram_cap_bytes(),
+            Some(47 * GIB),
+            "stale 94 GiB InvokeMeta must not clobber committed 47 GiB ShrinkVram"
+        );
+        assert_eq!(engine.vram_budget_bytes(), 47 * GIB);
+        assert_eq!(
+            host.core.session.lock().unwrap().backend().oom_limit_bytes(),
+            Some(47 * GIB)
+        );
+        assert_eq!(host.last_request_spec.hw_budget.vram_cap_bytes, Some(47 * GIB));
+        assert_eq!(host.last_request_spec.hw_budget.usable_vram_bytes, 47 * GIB);
+
+        // 2. Mid-setup ExpandVram(94 GiB) pending/committed while a new `env` still carries stale
+        //    `47 GiB` in `InvokeMeta` and `WeightSlots`: must widen cleanly to `94 GiB`.
+        let mut harness2 = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+        harness2
+            .weights
+            .insert_resource(VRAM_CAP_BYTES_RESOURCE_KEY, Arc::new(47 * GIB));
+        harness2
+            .weights
+            .insert_resource(VRAM_BUDGET_BYTES_RESOURCE_KEY, Arc::new(47 * GIB));
+        let mut env2 = harness2.env().with_invoke_meta(InvokeMeta {
+            vram_cap_bytes: Some(47 * GIB),
+            ..Default::default()
+        });
+
+        ctrl.request_cap(Some(94 * GIB), 2);
+        let res2 = host
+            .run_request(&mut env2, 1, |req| {
+                Box::pin(async move {
+                    let x = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
+                    let y = req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await?;
+                    req.readback(&y).await
+                })
+            })
+            .unwrap();
+        assert_eq!(res2.to_f32().unwrap(), vec![4.0; 4]);
+        assert_eq!(
+            host.applied_vram_cap_bytes(),
+            Some(94 * GIB),
+            "stale 47 GiB InvokeMeta must not block pending 94 GiB ExpandVram"
+        );
+        assert_eq!(engine.vram_budget_bytes(), 94 * GIB);
+        assert_eq!(
+            host.core.session.lock().unwrap().backend().oom_limit_bytes(),
+            Some(94 * GIB)
+        );
+        assert_eq!(host.last_request_spec.hw_budget.vram_cap_bytes, Some(94 * GIB));
+        assert_eq!(host.last_request_spec.hw_budget.usable_vram_bytes, 94 * GIB);
     }
 }

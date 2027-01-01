@@ -930,6 +930,12 @@ impl ExecHostCore {
         sess.applied_vram_cap_bytes()
     }
 
+    /// Attached live VRAM cap controller on the underlying session, if any.
+    pub(crate) fn vram_cap_controller(&self) -> Option<Arc<strassen::LiveVramCapController>> {
+        let sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.vram_cap_controller().cloned()
+    }
+
     /// Deterministically reclaim idle pinned weights, arena/scratch buffers and cached prefix
     /// tensors, returning the exact freed-byte breakdown.
     pub(crate) fn reclaim_idle(&mut self, target_bytes: usize) -> IdleReclaimReport {

@@ -981,6 +981,7 @@ impl<T> WarmRunnerCache<T> {
     }
 
     /// Last live software VRAM cap recorded on the idle warm runner in this slot, if any.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal", test)), allow(dead_code))]
     pub(crate) fn applied_vram_cap(&self) -> Option<Option<u64>> {
         match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
             WarmSlot::Warm(entry) => entry.applied_vram_cap,
@@ -989,6 +990,7 @@ impl<T> WarmRunnerCache<T> {
     }
 
     /// Record the software VRAM cap currently applied on an idle warm runner in this slot.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal", test)), allow(dead_code))]
     pub(crate) fn set_applied_vram_cap(&self, cap_bytes: Option<u64>) {
         let normalized = cap_bytes.filter(|&c| c > 0);
         if let WarmSlot::Warm(entry) = &mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()) {

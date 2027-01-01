@@ -33,13 +33,18 @@ pub type VramCapAppliedCallback = Arc<dyn Fn(Option<u64>, u64, u64) + Send + Syn
 struct LiveVramCapState {
     pending: Option<PendingVramCap>,
     current_cap: Option<u64>,
+    last_requested_cap: Option<u64>,
+    /// Optional static upper ceiling (e.g. CLI `--vram-cap` and/or non-lease
+    /// `machine.gpu_memory_limit`). Every incoming `request_cap` is clamped to
+    /// `<= static_cap_ceiling` so dynamic `SetVramCap` updates can never widen past it.
+    static_cap_ceiling: Option<u64>,
     highest_requested_seq: u64,
     last_applied_seq: u64,
     has_requested: bool,
     on_applied: Option<VramCapAppliedCallback>,
 }
 
-/// Lock-free-fast-path live VRAM cap coordinator shared between `cozy-runtime` IPC and
+/// Lock-free-fast-path live VRAM cap coordinator shared between `gpu-worker` IPC and
 /// `strassen::author::AuthorSession`.
 ///
 /// Checking [`Self::has_pending`] on every step or CUDA Graph replay performs only read-only
@@ -79,6 +84,8 @@ impl LiveVramCapController {
             state: Mutex::new(LiveVramCapState {
                 pending: None,
                 current_cap: None,
+                last_requested_cap: None,
+                static_cap_ceiling: None,
                 highest_requested_seq: 0,
                 last_applied_seq: 0,
                 has_requested: false,
@@ -105,18 +112,50 @@ impl LiveVramCapController {
         self.committed_epoch.load(Ordering::Acquire)
     }
 
+    /// Configure a static upper ceiling (e.g. CLI `--vram-cap` and/or non-lease
+    /// `machine.gpu_memory_limit`) that dynamic [`Self::request_cap`] calls must never exceed.
+    pub fn set_static_cap_ceiling(&self, ceiling_bytes: Option<u64>) {
+        let ceil = ceiling_bytes.filter(|&c| c > 0);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.static_cap_ceiling = ceil;
+        if let Some(c) = ceil {
+            if let Some(ref mut p) = st.pending {
+                p.cap_bytes = Some(p.cap_bytes.map_or(c, |v| v.min(c)));
+            }
+            if st.has_requested {
+                st.last_requested_cap = Some(st.last_requested_cap.map_or(c, |v| v.min(c)));
+            }
+            if let Some(cur) = st.current_cap {
+                st.current_cap = Some(cur.min(c));
+            }
+        }
+    }
+
+    /// Current static upper ceiling configured on this controller, if any.
+    pub fn static_cap_ceiling(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .static_cap_ceiling
+    }
+
     /// Enqueue a new target live VRAM cap (`None` clears the software cap), superseding any older
-    /// unapplied request.
+    /// unapplied request and clamping against any configured [`Self::set_static_cap_ceiling`].
     pub fn request_cap(&self, cap_bytes: Option<u64>, cap_seq: u64) {
-        let normalized = cap_bytes.filter(|&c| c > 0);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if cap_seq > 0 && st.highest_requested_seq > cap_seq {
             return;
         }
+        let normalized = match (cap_bytes.filter(|&c| c > 0), st.static_cap_ceiling) {
+            (Some(cap), Some(ceil)) => Some(cap.min(ceil)),
+            (Some(cap), None) => Some(cap),
+            (None, ceil) => ceil,
+        };
         if cap_seq > st.highest_requested_seq {
             st.highest_requested_seq = cap_seq;
         }
         st.has_requested = true;
+        st.last_requested_cap = normalized;
         st.pending = Some(PendingVramCap {
             cap_bytes: normalized,
             cap_seq,
@@ -139,24 +178,49 @@ impl LiveVramCapController {
     }
 
     /// Record completion of a claimed [`PendingVramCap`] and fire any installed `on_applied`
+    /// callback strictly off-lock. Guards `current_cap` against stale out-of-order `cap_seq`
+    /// updates and returns `(notified_via_callback, committed_epoch)`.
+    pub fn mark_applied_with_epoch(
+        &self,
+        cap_bytes: Option<u64>,
+        actual_vram_bytes: u64,
+        cap_seq: u64,
+    ) -> (bool, u64) {
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        let (cb, epoch, effective_cap) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let clamped = match (normalized, st.static_cap_ceiling) {
+                (Some(cap), Some(ceil)) => Some(cap.min(ceil)),
+                (Some(cap), None) => Some(cap),
+                (None, ceil) => ceil,
+            };
+            let epoch = if cap_seq == 0 || cap_seq >= st.last_applied_seq {
+                st.current_cap = clamped;
+                if cap_seq > st.last_applied_seq {
+                    st.last_applied_seq = cap_seq;
+                }
+                self.committed_epoch
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1)
+            } else {
+                self.committed_epoch.load(Ordering::Acquire)
+            };
+            (st.on_applied.clone(), epoch, clamped)
+        };
+        if let Some(cb) = cb {
+            cb(effective_cap, actual_vram_bytes, cap_seq);
+            (true, epoch)
+        } else {
+            (false, epoch)
+        }
+    }
+
+    /// Record completion of a claimed [`PendingVramCap`] and fire any installed `on_applied`
     /// callback strictly off-lock. Returns `true` if a callback handled notification, or `false`
     /// when no callback was installed.
     pub fn mark_applied(&self, cap_bytes: Option<u64>, actual_vram_bytes: u64, cap_seq: u64) -> bool {
-        let cb = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.current_cap = cap_bytes.filter(|&c| c > 0);
-            if cap_seq > st.last_applied_seq {
-                st.last_applied_seq = cap_seq;
-            }
-            self.committed_epoch.fetch_add(1, Ordering::Release);
-            st.on_applied.clone()
-        };
-        if let Some(cb) = cb {
-            cb(cap_bytes.filter(|&c| c > 0), actual_vram_bytes, cap_seq);
-            true
-        } else {
-            false
-        }
+        self.mark_applied_with_epoch(cap_bytes, actual_vram_bytes, cap_seq)
+            .0
     }
 
     /// Install or clear the callback notified whenever a live VRAM cap change is committed.
@@ -202,7 +266,7 @@ impl LiveVramCapController {
         }
         Some(match st.pending {
             Some(p) => p.cap_bytes,
-            None => st.current_cap,
+            None => st.last_requested_cap,
         })
     }
 }
