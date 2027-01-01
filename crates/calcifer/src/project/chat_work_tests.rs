@@ -2882,22 +2882,33 @@ fn a_shot_says_how_it_follows() {
     });
 }
 
-/// Each kind of change that the clip guide shows is what its example asks for, by the word and the model that stand there.
+/// Each example of the clip guide, written just as it stands there, is taken and runs what its row says.
 #[test]
-fn the_clip_guides_examples_ask_for_what_they_say() {
-    use ::api::workflow::{Mentioned, Workflows};
-    let h3 = Workflows::builtin("minimax-h3").unwrap();
-    let rows = include_str!("clip_guide.md").lines().filter(|line| line.contains("`<")).map(|line| line.split(" | ").last().unwrap());
-    let asks: Vec<String> = rows.map(|example| {
-        let words: Vec<Mentioned> = super::graph::mentions(example.split('`').nth(1).unwrap()).into_iter().map(|inner| {
-            let (prefix, name) = inner.split_once(':').map_or((None, inner), |(prefix, name)| (Some(prefix), name));
-            Mentioned { prefix, name, kind: if name == "Street" { "video" } else { "image" } }
+fn the_clip_guides_examples_run_what_they_say() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        for (name, kind, tool) in [("Street", "video", "minimax-h3/generate"), ("Ana", "image", IMAGE)] {
+            make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": kind, "tool": tool, "fields": {"prompt": "A street in the rain."}})).await;
+        }
+        let rows = include_str!("clip_guide.md").lines().filter(|line| line.contains("`<")).map(|line| line.split(" | ").last().unwrap());
+        let asks: Vec<Value> = rows.enumerate().map(|(n, example)| {
+            let tool = example.split("The model is ").nth(1).map_or("minimax-h3", |rest| rest.split(',').next().unwrap());
+            let fields = if tool.ends_with("retake") { json!({"start_s": 3, "end_s": 5}) } else { json!({}) };
+            json!({"name": format!("Change_{n}"), "kind": "video", "tool": tool, "prompt": example.split('`').nth(1).unwrap(), "fields": fields})
         }).collect();
-        let named = example.split("The model is minimax-h3/").nth(1).map(|rest| rest.split(',').next().unwrap());
-        let runs = h3.runs("video", named, &words, None).unwrap().unwrap();
-        format!("{} {}", runs.function, runs.flow.map_or(Value::Null, |(flow, _)| flow.workflow.sets.get("edit").cloned().unwrap_or_default()))
-    }).collect();
-    assert_eq!(asks, [r#"edit "character_swap""#, r#"edit "motion_transfer""#, r#"edit "style_transfer""#, "edit null", "retake null", "upscale null"]);
+        let did = chat.does("Change the clip", &asks.iter().map(|ask| ("write_box", ask.clone())).collect::<Vec<_>>()).await;
+        assert!(did.iter().all(|did| !did.failed), "{did:?}");
+        let doc = Doc::load(&chat.project.folder).unwrap();
+        let runs: Vec<String> = (0..asks.len()).map(|n| {
+            let asset = &doc.assets[doc.find(&format!("Change_{n}")).unwrap()];
+            format!("{} {}", asset.tool.as_deref().unwrap(), asset.inputs.get("edit").unwrap_or(&Value::Null))
+        }).collect();
+        assert_eq!(runs, [r#"minimax-h3/edit "character_swap""#, r#"minimax-h3/edit "motion_transfer""#, r#"minimax-h3/edit "style_transfer""#, "minimax-h3/edit null", "minimax-h3/retake null", "minimax-h3/upscale null"]);
+        // The word may stand beside its own function too, as the assistant writes it.
+        let did = chat.does("Again", &[("write_box", json!({"name": "Swapped", "kind": "video", "tool": "minimax-h3/edit", "prompt": "<Swap:Street> <Ana> takes the place of the man."})), ("write_box", json!({"name": "Not_that", "kind": "video", "tool": "minimax-h3/generate", "prompt": "<Swap:Street> <Ana> takes the place of the man."}))]).await;
+        assert!(!did[0].failed && did[1].failed, "{did:?}");
+        chat.api.down().await.unwrap();
+    });
 }
 
 /// Between two asks of a message its machine keeps the GPU, and for nothing else: neither while it waits for its person, nor once it's through.
