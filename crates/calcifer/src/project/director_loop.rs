@@ -1064,8 +1064,6 @@ pub(super) fn persist_watch_frame(
     png_bytes: &[u8],
 ) -> Result<(String, PathBuf), Error> {
     let dir = watch_cache_dir(folder)?;
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
     let source_hex = source_video_sha256
         .strip_prefix("sha256:")
         .unwrap_or(source_video_sha256);

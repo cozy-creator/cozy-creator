@@ -130,9 +130,9 @@ pub(super) async fn pull_one(api: &Api, project: &Project, hub: &str, file: fold
     crate::events::project_settled(&project.folder.dir);
     let store = project.folder.dir.join(folder::FILES);
     let row = api.calcifer.listed("local", Some(&project.located()), OperationKind::Import, name, file.length);
-    let fetched = match std::fs::create_dir_all(&store) {
+    let fetched = match crate::private_io::place(&store) {
         Ok(()) => fetch(project, &endpoint, file, &row).await.map_err(|e| failed(e).into_message()),
-        Err(e) => Err(format!("{}: {e}", store.display())),
+        Err(e) => Err(e.into_message()),
     };
     // Its move ended: a transition waiting on it looks again.
     drop(held);

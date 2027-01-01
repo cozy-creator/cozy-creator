@@ -19,6 +19,7 @@
 //! 14. The power goes in the middle of its last save: the project opens with every save before it, and says what happened (Linux).
 //! 15. A project full of pictures is encrypted while their thumbnails are drawn: all of them end up in its store, and only there.
 //! 16. A project with runs, pieces of a film and a cut is encrypted: nothing of its words or its media lies outside its store on this computer.
+//! 17. A project is encrypted while a large picture of it is cropped: nothing of the crop lies outside its store.
 use serde_json::{Value, json};
 
 use crate::harness::{
@@ -297,6 +298,29 @@ fn encrypted_with_its_pieces(config: &HarnessConfig, runner: &CozyRunner) -> Res
     let left: Vec<_> = [(home.path(), view.as_path()), (&scratch.path, store.as_path())].into_iter().flat_map(|(root, but)| files_below(root, &[but]))
         .filter(|file| std::fs::read(file).is_ok_and(|bytes| wanted.iter().any(|piece| piece.find(&bytes).is_some()))).collect();
     if !left.is_empty() { return Err(failed(format!("{} files outside the project's store have something of it", left.len()))); }
+
+/// A large picture's crop outlasts the encryption of its project: it's kept nowhere, or in the project's store.
+async fn encrypted_while_cropped(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
+    let failed = |why: String| JourneyError::Assertion(why);
+    let mut scratch = ScratchProject::allocate("j1_crop", runner.env().clone(), config.keep_on_failure)?;
+    let (at, pass) = (scratch.path.to_string_lossy().into_owned(), scratch.write_support_file("pass.txt", &random_hex(16))?.to_string_lossy().into_owned());
+    let made = runner.run_json("new, unencrypted, for a crop", &["new", &at, "--unencrypted", "--no-open", "--json"], &scratch.support_dir)?;
+    let (id, picture) = (made["id"].as_str().unwrap_or_default(), scratch.support_dir.join("large.png"));
+    let drawn = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=14000x14000,noise=alls=20:allf=t", "-compression_level", "1", "-frames:v", "1"]).arg(&picture).status()?;
+    if !drawn.success() { return Err(failed("ffmpeg made no picture".into())); }
+    runner.run_ok_stdin("bring in a large picture", &["apply", "-f", "-", "--json"], &scratch.path, &format!("large:\n  kind: image\n  takes:\n    - file: {}\n", picture.display()))?;
+    let (url, token) = calcifer(runner)?;
+    let client = reqwest::Client::builder().build().map_err(|e| failed(e.to_string()))?;
+    let crop = tokio::spawn(client.post(format!("{url}/v1/projects/{id}/assets/large/crop")).bearer_auth(token).json(&json!({"x": 0.0, "y": 0.0, "w": 0.99, "h": 0.99})).send());
+    // It's under way once it's been sent.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    if crop.is_finished() { return Err(failed("the crop was over before the encryption: this proves nothing".into())); }
+    runner.run_json("encrypt it", &["vault", "encrypt", "--passphrase-file", &pass, "--json"], &scratch.path)?;
+    let outlasted = !crop.is_finished();
+    let answer = crop.await.map_err(|e| failed(e.to_string()))?.map_err(|e| failed(e.to_string()))?.status();
+    let found = pictures_outside(&scratch.path)?;
+    if !found.is_empty() { return Err(failed(format!("{} pictures lie outside the project's store", found.len()))); }
+    eprintln!("    the crop outlasted the encryption: {outlasted}, and was answered {answer}");
     scratch.mark_succeeded();
     Ok(())
 }
@@ -304,6 +328,7 @@ fn encrypted_with_its_pieces(config: &HarnessConfig, runner: &CozyRunner) -> Res
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
     encrypted_among_thumbnails(config, runner).await?;
     encrypted_with_its_pieces(config, runner)?;
+    encrypted_while_cropped(config, runner).await?;
     let mut scratch = ScratchProject::allocate("j1_vault", runner.env().clone(), config.keep_on_failure)?;
     let proj_str = scratch.path.to_string_lossy().into_owned();
     let pass1_text = format!("cozy-j1-pass1-{}", random_hex(8));

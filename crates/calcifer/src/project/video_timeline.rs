@@ -829,7 +829,6 @@ pub(super) fn extract_frame_ref(
         let digest = folder::hash(&cached)?;
         return Ok((digest, cached));
     }
-    std::fs::create_dir_all(&cache_dir).map_err(bad)?;
     let png_bytes = extract_single_frame_png(video_path, frame_idx).map_err(bad)?;
     let mut temp = tempfile::NamedTempFile::new_in(&cache_dir).map_err(bad)?;
     std::io::Write::write_all(&mut temp, &png_bytes).map_err(bad)?;
@@ -895,7 +894,6 @@ pub(super) fn materialize_shot_audio_slice(
 
     let scope = crate::private_io::of_path(&folder.dir)?;
     let cache_dir = crate::private_io::clips(scope.as_ref())?;
-    std::fs::create_dir_all(&cache_dir).map_err(bad)?;
     let sha_hex = clip.sha256.strip_prefix("sha256:").unwrap_or(&clip.sha256);
     let start_ms = (src_start_s * 1000.0).round() as u64;
     let end_ms = (src_end_s * 1000.0).round() as u64;
@@ -979,7 +977,6 @@ pub(super) fn materialize_edit_plate(
     let of = assembly.edit_plates.get(shot_id).ok_or_else(|| bad(format!("Shot `{shot_id}` edits no source.")))?;
     let scope = crate::private_io::of_path(&folder.dir)?;
     let dir = crate::private_io::clips(scope.as_ref())?;
-    std::fs::create_dir_all(&dir).map_err(bad)?;
     let source = of.sha256.strip_prefix("sha256:").unwrap_or(&of.sha256);
     let file = dir.join(format!("{source}-{}-{}-plate-{}.mp4", of.source_start, of.source_end, assembly.fps.as_f64()));
     // Whole under its name, or not there; another shot may have cut the same meanwhile.

@@ -275,7 +275,7 @@ impl Walk {
                     cut.extend(one.kept(&dir)?.map(|kept| (one.at, kept)));
                 }
                 for one in whom.iter().filter(|one| !cut.contains_key(&one.at)) {
-                    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(one.unfound(&dir), "")).map_err(|why| cannot(name, why.to_string()))?;
+                    std::fs::write(one.unfound(&dir), "").map_err(|why| cannot(name, why.to_string()))?;
                 }
                 drop(taking);
                 Ok::<_, Error>(())
@@ -304,7 +304,7 @@ pub(super) fn keep_found<'a>(name: &str, run: &Run, dir: &Path, whom: impl Fn(us
 
 /// `file` as `dir/<name>`, with its own ending, whole or not at all.
 pub(super) fn keep_cutout(dir: &Path, name: &str, file: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    crate::private_io::place(dir).map_err(|e| std::io::Error::other(e.into_message()))?;
     let mut whole = tempfile::NamedTempFile::new_in(dir)?;
     std::io::copy(&mut std::fs::File::open(file)?, &mut whole)?;
     let ending = file.extension().and_then(|ending| ending.to_str()).filter(|ending| ["png", "webp", "jpg"].contains(ending)).unwrap_or("png");

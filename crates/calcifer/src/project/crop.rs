@@ -252,8 +252,6 @@ pub(super) async fn crop_asset(
         resolve_source_image(&project.folder, &doc, &lock, &stand, i, asked.version, asked.upscale.as_deref())
             .map_err(Refusal)?;
 
-    let files_dir = project.folder.dir.join(folder::FILES);
-
     // Probe header first on the blocking pool: refuse >200 MP bombs immediately before touching
     // ffmpeg, and determine whether the format likely needs Calcifer's pinned ffmpeg binary.
     let root_for_probe = project.root.clone();
@@ -296,10 +294,9 @@ pub(super) async fn crop_asset(
 
     let root_for_crop = project.root.clone();
     let source_for_crop = source_path.clone();
-    let files_dir_for_crop = files_dir.clone();
-    let staged = tokio::task::spawn_blocking(move || {
+    let cropped = tokio::task::spawn_blocking(move || {
         vault::require_path(&root_for_crop)?;
-        crop_image_to_temp(&source_for_crop, &files_dir_for_crop, rect, ffmpeg_bin.as_deref())
+        crop_image(&source_for_crop, rect, ffmpeg_bin.as_deref())
     })
     .await
     .map_err(|e| {
@@ -311,9 +308,13 @@ pub(super) async fn crop_asset(
     })?
     .map_err(Refusal)?;
 
-    vault::require_path(&project.root).map_err(Refusal)?;
-    let (response, stored_path) =
-        persist_cropped_staged(&project.folder, &canonical_name, staged).map_err(Refusal)?;
+    // Cut in memory, so a change of the project's storage needn't wait for it, and written only where the project is now.
+    let access = vault::admit_work(&project).await.map_err(Refusal)?;
+    let (response, stored_path) = crate::store::blocking(|| {
+        let _read = access.here();
+        persist_cropped(&project.folder, &canonical_name, cropped)
+    })
+    .map_err(Refusal)?;
 
     if let Some(path) = stored_path {
         thumbs::landed(path, &response.sha256, "image", 0.0, false);
@@ -330,13 +331,13 @@ pub(super) async fn crop_asset(
     Ok(Json(response))
 }
 
-struct StagedCrop {
-    temp: tempfile::NamedTempFile,
-    sha256: String,
-    width: u32,
-    height: u32,
+pub(super) struct Cropped {
+    /// Lossless WebP.
+    pub(super) bytes: Vec<u8>,
+    pub(super) width: u32,
+    pub(super) height: u32,
     /// The share of its pixels that are fully transparent.
-    transparent: f64,
+    pub(super) transparent: f64,
 }
 
 fn map_media_error(err: MediaError) -> Error {
@@ -351,20 +352,18 @@ fn map_media_error(err: MediaError) -> Error {
 }
 
 /// Decodes `source_path` via `strassen-media` (enforcing the 200 MP header limit and preserving
-/// EXIF orientation), crops to `rect`, encodes lossless WebP via `strassen-media::encode_webp_rgba`,
-/// and stages the output inside `files_dir` (staying inside encrypted project mounts).
-fn crop_image_to_temp(
+/// EXIF orientation), crops to `rect`, and encodes lossless WebP via `strassen-media::encode_webp_rgba`. Writes nothing.
+fn crop_image(
     source_path: &FsPath,
-    files_dir: &FsPath,
     rect: CropRect,
     ffmpeg_bin: Option<&FsPath>,
-) -> Result<StagedCrop, Error> {
+) -> Result<Cropped, Error> {
     let (src_w, src_h, rgba) =
         decode_image_file_with_ffmpeg(source_path, PixelLayout::Rgba, ffmpeg_bin)
             .map_err(map_media_error)?;
     let (px_x, px_y, px_w, px_h) = compute_crop_rect(src_w, src_h, rect)?;
     let cropped = crop_rgba(&rgba, src_w, src_h, px_x, px_y, px_w, px_h);
-    let encoded = encode_webp_rgba(&cropped, px_w, px_h).map_err(|why| {
+    let bytes = encode_webp_rgba(&cropped, px_w, px_h).map_err(|why| {
         Error::new(
             Kind::Validation,
             "crop_encode_failed",
@@ -373,68 +372,33 @@ fn crop_image_to_temp(
     })?;
     let clear = cropped.as_chunks::<4>().0.iter().filter(|px| px[3] == 0).count();
     let transparent = clear as f64 / (f64::from(px_w) * f64::from(px_h));
-    stage_webp_bytes(files_dir, &encoded, px_w, px_h, transparent)
+    Ok(Cropped { bytes, width: px_w, height: px_h, transparent })
 }
 
-fn stage_webp_bytes(
-    files_dir: &FsPath,
-    bytes: &[u8],
-    width: u32,
-    height: u32,
-    transparent: f64,
-) -> Result<StagedCrop, Error> {
-    std::fs::create_dir_all(files_dir).map_err(|e| {
-        Error::new(
-            Kind::Unavailable,
-            "crop_io",
-            format!("Cozy couldn't prepare the project's files folder: {e}."),
-        )
-    })?;
+/// `bytes` in a file of their own in `files_dir`, for `Folder::take_staged`, and their digest.
+fn stage_webp_bytes(files_dir: &FsPath, bytes: &[u8]) -> Result<(tempfile::NamedTempFile, String), Error> {
+    let failed = |what: &str, e: std::io::Error| Error::new(Kind::Unavailable, "crop_io", format!("Cozy couldn't {what}: {e}."));
+    crate::private_io::place(files_dir)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".crop-")
         .suffix(".webp")
         .tempfile_in(files_dir)
-        .map_err(|e| {
-            Error::new(
-                Kind::Unavailable,
-                "crop_io",
-                format!("Cozy couldn't save the cropped image: {e}."),
-            )
-        })?;
-    temp.write_all(bytes).map_err(|e| {
-        Error::new(
-            Kind::Unavailable,
-            "crop_io",
-            format!("Cozy couldn't write the cropped image: {e}."),
-        )
-    })?;
-    temp.flush().map_err(|e| {
-        Error::new(
-            Kind::Unavailable,
-            "crop_io",
-            format!("Cozy couldn't flush the cropped image: {e}."),
-        )
-    })?;
-    let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
-    Ok(StagedCrop {
-        temp,
-        sha256,
-        width,
-        height,
-        transparent,
-    })
+        .map_err(|e| failed("save the cropped image", e))?;
+    temp.write_all(bytes).and_then(|()| temp.flush()).map_err(|e| failed("write the cropped image", e))?;
+    Ok((temp, format!("sha256:{}", hex::encode(Sha256::digest(bytes)))))
 }
 
-/// Moves `staged` into `files/<hex>.webp`, appends it as a new non-destructive version on
+/// Writes `cropped` to `files/<hex>.webp`, appends it as a new non-destructive version on
 /// `canonical_name` (promoting any unnumbered constant `pin` to `v1` first), records Undo history,
 /// updates the standing/selected version to the new version, and commits via `folder.act` (which
 /// also emits `project_changed` SSE updates).
-fn persist_cropped_staged(
+pub(super) fn persist_cropped(
     folder: &folder::Folder,
     canonical_name: &str,
-    staged: StagedCrop,
+    cropped: Cropped,
 ) -> Result<(CropAssetResponse, Option<PathBuf>), Error> {
-    let mut kept = crate::store::blocking(|| folder.take_staged(staged.temp, staged.sha256))
+    let (temp, sha256) = stage_webp_bytes(&folder.dir.join(folder::FILES), &cropped.bytes)?;
+    let mut kept = crate::store::blocking(|| folder.take_staged(temp, sha256))
         .map_err(|why| {
             Error::new(
                 Kind::Validation,
@@ -443,9 +407,9 @@ fn persist_cropped_staged(
             )
         })?;
     // All there is to measure of a picture: nothing reads the file again, or writes to the project once more, to find it out.
-    kept.file.width = u64::from(staged.width);
-    kept.file.height = u64::from(staged.height);
-    kept.file.alpha = staged.transparent;
+    kept.file.width = u64::from(cropped.width);
+    kept.file.height = u64::from(cropped.height);
+    kept.file.alpha = cropped.transparent;
 
     let response = folder.act(|| {
         let doc = Doc::load(folder)?;
@@ -513,8 +477,8 @@ fn persist_cropped_staged(
 
         let answer = CropAssetResponse {
             version: number,
-            width: staged.width,
-            height: staged.height,
+            width: cropped.width,
+            height: cropped.height,
             sha256: kept.file.sha256.clone(),
         };
         super::keyed::answering(StatusCode::OK, &answer);
@@ -759,13 +723,12 @@ mod tests {
                 w: 0.5,
                 h: 0.5,
             };
-            let staged = crop_image_to_temp(&src_path, dir.path(), rect, None)
+            let cropped = crop_image(&src_path, rect, None)
                 .expect("strassen-media should crop lossless WebP directly");
-            assert_eq!(staged.width, 20);
-            assert_eq!(staged.height, 16);
+            assert_eq!(cropped.width, 20);
+            assert_eq!(cropped.height, 16);
 
-            let out_bytes = std::fs::read(staged.temp.path()).unwrap();
-            let (decoded, out_w, out_h) = decode_webp_lossless_rgba(&out_bytes).unwrap();
+                        let (decoded, out_w, out_h) = decode_webp_lossless_rgba(&cropped.bytes).unwrap();
             assert_eq!((out_w, out_h), (20, 16));
             let expected = crop_rgba(&src_rgba, src_w, src_h, 10, 8, 20, 16);
             assert_eq!(
@@ -774,7 +737,7 @@ mod tests {
             );
 
             // Verify VP8L header alpha_is_used flag reflects source transparency accurately.
-            let (_, _, header_alpha) = tools::image_header_info(staged.temp.path()).unwrap();
+            let (_, _, header_alpha) = tools::image_header_info(cropped.temp.path()).unwrap();
             assert_eq!(header_alpha, with_alpha);
         }
     }
@@ -802,9 +765,8 @@ mod tests {
         let bomb_path = dir.path().join("bomb.webp");
         std::fs::write(&bomb_path, &bomb).unwrap();
 
-        let err = crop_image_to_temp(
+        let err = crop_image(
             &bomb_path,
-            dir.path(),
             CropRect {
                 x: 0.0,
                 y: 0.0,
@@ -859,9 +821,8 @@ mod tests {
         let rot6_path = dir.path().join("rot6.jpg");
         std::fs::write(&rot6_path, &rot6).unwrap();
 
-        let staged = crop_image_to_temp(
+        let cropped = crop_image(
             &rot6_path,
-            dir.path(),
             CropRect {
                 x: 0.5,
                 y: 0.0,
@@ -871,9 +832,8 @@ mod tests {
             None,
         )
         .expect("EXIF-rotated JPEG crop should succeed");
-        assert_eq!((staged.width, staged.height), (4, 16));
-        let out_bytes = std::fs::read(staged.temp.path()).unwrap();
-        let (rgba, w, h) = decode_webp_lossless_rgba(&out_bytes).unwrap();
+        assert_eq!((cropped.width, cropped.height), (4, 16));
+                let (rgba, w, h) = decode_webp_lossless_rgba(&cropped.bytes).unwrap();
         assert_eq!((w, h), (4, 16));
         let center = (8 * 4 + 2) * 4;
         assert!(
@@ -889,8 +849,8 @@ mod tests {
         let files_dir = folder.dir.join(folder::FILES);
         let src_rgba = make_pattern_rgba(32, 24, true);
         let src_webp = encode_webp_rgba(&src_rgba, 32, 24).unwrap();
-        let v1_staged = stage_webp_bytes(&files_dir, &src_webp, 32, 24, 0.0).unwrap();
-        let mut v1_kept = folder.take_staged(v1_staged.temp, v1_staged.sha256).unwrap();
+        let (temp, sha256) = stage_webp_bytes(&folder.dir.join(folder::FILES), &src_webp).unwrap();
+        let mut v1_kept = folder.take_staged(temp, sha256).unwrap();
         v1_kept.file.width = 32;
         v1_kept.file.height = 24;
         v1_kept.file.shape_only = true;
@@ -924,9 +884,8 @@ mod tests {
             resolve_source_image(&folder, &doc, &lock, &stand, idx, None, None).unwrap();
         assert_eq!(resolved_sha, v1_kept.file.sha256);
 
-        let v2_staged = crop_image_to_temp(
+        let v2_cropped = crop_image(
             &resolved_path,
-            &files_dir,
             CropRect {
                 x: 0.25,
                 y: 0.25,
@@ -936,7 +895,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (v2_resp, _) = persist_cropped_staged(&folder, "hero", v2_staged).unwrap();
+        let (v2_resp, _) = persist_cropped(&folder, "hero", v2_cropped).unwrap();
         assert_eq!(v2_resp.version, 2);
         assert_eq!(v2_resp.width, 16);
         assert_eq!(v2_resp.height, 12);
@@ -981,9 +940,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v1_again_sha, v1_kept.file.sha256);
-        let v3_staged = crop_image_to_temp(
+        let v3_cropped = crop_image(
             &v1_again_path,
-            &files_dir,
             CropRect {
                 x: 0.0,
                 y: 0.0,
@@ -993,7 +951,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (v3_resp, _) = persist_cropped_staged(&folder, "hero", v3_staged).unwrap();
+        let (v3_resp, _) = persist_cropped(&folder, "hero", v3_cropped).unwrap();
         assert_eq!(v3_resp.version, 3);
         assert_eq!(v3_resp.width, 16);
         assert_eq!(v3_resp.height, 24);
@@ -1005,8 +963,8 @@ mod tests {
         // An upscale of v1 is cut from its own file, by its id.
         let take = held_after_v3.versions[0].id.clone();
         let large = encode_webp_rgba(&make_pattern_rgba(64, 48, true), 64, 48).unwrap();
-        let staged = stage_webp_bytes(&files_dir, &large, 64, 48, 0.0).unwrap();
-        let kept = folder.take_staged(staged.temp, staged.sha256).unwrap();
+        let (temp, sha256) = stage_webp_bytes(&files_dir, &large).unwrap();
+        let kept = folder.take_staged(temp, sha256).unwrap();
         folder.update_lock(|lock| {
             let row = lock.files.entry(kept.file.sha256.clone()).or_default();
             (row.sha256, row.path, row.here) = (kept.file.sha256.clone(), kept.file.path.clone(), true);

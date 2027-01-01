@@ -184,7 +184,7 @@ fn encode(ffmpeg: &crate::tools::Ffmpeg, source: &Path, range: Range, fps: f64, 
             format!("{}: {e}", dir.display()),
         )
     };
-    fs::create_dir_all(dir).map_err(failed)?;
+    crate::private_io::place(dir)?;
     sweep(dir);
     let suffix = clip.extension().map_or_else(String::new, |extension| format!(".{}", extension.to_string_lossy()));
     let part = tempfile::Builder::new()

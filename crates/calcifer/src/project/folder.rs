@@ -4097,13 +4097,12 @@ impl Folder {
             return Err(Some("it isn't an uploaded file's sha256:<hex>, a file in this project, or an http(s) link".into()));
         }
         let files_dir = self.dir.join(FILES);
-        let temp = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::NamedTempFile> {
-            std::fs::create_dir_all(&files_dir)?;
-            tempfile::Builder::new().prefix(".import-").suffix(".part").tempfile_in(&files_dir)
+        let temp = tokio::task::spawn_blocking(move || -> Result<tempfile::NamedTempFile, String> {
+            crate::private_io::place(&files_dir).map_err(|e| e.into_message())?;
+            tempfile::Builder::new().prefix(".import-").suffix(".part").tempfile_in(&files_dir).map_err(|e| e.to_string())
         })
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())??;
         let fetched = tokio::select! {
             fetched = fetch_url_to_file(source, temp, told) => fetched?,
             // What came goes with its file under way (`NamedTempFile`).
@@ -4157,7 +4156,7 @@ impl Folder {
             return Ok(false);
         }
         let dir = self.dir.join(FILES);
-        std::fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
+        crate::private_io::place(&dir)?;
         if let Ok(meta) = std::fs::symlink_metadata(&at) {
             if meta.file_type().is_symlink() {
                 let _ = std::fs::remove_file(&at);
@@ -4190,7 +4189,7 @@ impl Folder {
             return Ok(false);
         }
         let dir = self.dir.join(FILES);
-        std::fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
+        crate::private_io::place(&dir)?;
         let part = dir.join(format!(".{}.part", at.file_name().expect("a name").to_string_lossy()));
         let _ = std::fs::remove_file(&part);
         let placed = write(&part).and_then(|()| {
