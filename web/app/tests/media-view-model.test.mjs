@@ -292,7 +292,10 @@ describe("deriveMediaState: all MediaPrimaryState variants", () => {
       ui: { here: true },
     })
     const vmStream = derive(streaming)
-    assert.deepEqual(vmStream.primary, { kind: "glimpse", glimpse: g, failed: false, open: true })
+    // It plays by itself, and has a player once a part of a longer one can be watched.
+    assert.deepEqual(vmStream.primary, { kind: "glimpse", glimpse: g, failed: false, open: false })
+    const partly = derive({ ...streaming, run: { number: 7, video_progress: { fps: 24, resumed_at: 0, completed_frames: 328, segments: [] } } })
+    assert.deepEqual(partly.primary, { kind: "glimpse", glimpse: g, failed: false, open: true })
     assert.ok(vmStream.classNames.split(" ").includes("glimpsed"))
     assert.equal(vmStream.showFullShimmer, false)
     assert.equal(vmStream.showLatentPreview, false)

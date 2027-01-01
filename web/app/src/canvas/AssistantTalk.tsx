@@ -9,16 +9,16 @@ import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { type AssistantNow, assistantQuery, boxesOf, lookingAt, shownFor, whatItDid } from "./assistant"
-import { useNodesValue } from "./board/context"
+import { useBoard } from "./board/context"
 import { LET_GO, type LetGo } from "./carry"
 import { branch, endOf, lineOf, moving, type Turn, turnsOf, wentOn } from "./chat"
 import { Asks } from "./ChatWork"
 import { useCanvasStore, useElement } from "./context"
-import { type LookedAt, lookedAt } from "./lookedAt"
+import { lookedAt } from "./lookedAt"
 import { isGone, MadeCard } from "./MadeCard"
 import { MentionText } from "./MentionText"
 import { type NodeRecord, QUIET_RENDER } from "./state"
-import { Asked, CUT, Failed, type Talk, useAtEnd, useTalk, Waits } from "./Talk"
+import { Asked, CUT, Failed, OpenAsks, type Talk, useAtEnd, useTalk, Waits } from "./Talk"
 import { NOT_RESPONDING, useTakeNow } from "./TakeProgress"
 import { usePastedRanges } from "./usePastedRanges"
 import "./AssistantTalk.css"
@@ -41,19 +41,6 @@ function useOf<T extends string | boolean>(names: readonly string[], read: () =>
     return () => { for (const stop of stops) stop() }
   }, [store, all])
   return useSyncExternalStore(subscribe, read)
-}
-
-/** What its person has before them, until they take it off; what they look at next is told again. */
-function useLookedAt(): { looked: LookedAt | null; takeOff(): void } {
-  const store = useCanvasStore()
-  const focused = useSignal(store.focusedName)
-  const selected = useNodesValue((nodes) => nodes.filter((node) => node.selected && node.type === "element").map((node) => node.data.name).join("\n"))
-  const names = useMemo(() => (focused ? [focused] : selected ? selected.split("\n") : []), [focused, selected])
-  const said = useOf(names, () => JSON.stringify(lookedAt(store, focused, names)))
-  const [off, setOff] = useState<string>()
-  useEffect(() => { if (off !== said) setOff(undefined) }, [off, said])
-  const looked = useMemo(() => JSON.parse(said) as LookedAt | null, [said])
-  return { looked: off === said ? null : looked, takeOff: () => setOff(said) }
 }
 
 /** Whether it has been so for a second: with its model loaded, each answer passes through these steps in no time. */
@@ -135,6 +122,8 @@ function Said({ turns, talk, name, busy, onGoOn }: { turns: Turn[]; talk: Talk; 
     return Boolean(held) && isGone(held!, take, store.draftStateOf(of).drafts)
   }))
   const goOn = (from: string) => <button type="button" className="tb canvas-control" disabled={busy} onClick={() => onGoOn(from)}>{saying === from ? "Waiting…" : "Go on"}</button>
+  // With no answer, it can be sent once more, or goes on from where it was at work.
+  const again = (turn: Turn) => turn === last && !work && (wentOn(turn) ? goOn(turn.after!) : <button type="button" className="tb canvas-control" disabled={busy} onClick={() => void store.tellAgain(turn)}>Send again</button>)
   return (
     <section className="chat-turn" data-turn={first!.id} data-writing={goesOn || undefined}>
       {first!.asked && (first!.asked.text.trim() || first!.asked.files?.length) ? <Asked name={name} asked={first!.asked} /> : null}
@@ -147,9 +136,10 @@ function Said({ turns, talk, name, busy, onGoOn }: { turns: Turn[]; talk: Talk; 
               {words && <Markdown text={words} />}
               {turn.calls?.flatMap((call) => shown.get(call) ?? []).map((card) => <MadeCard key={`${card.box} ${card.take}`} {...card} ended={ended} />)}
               {asks && <Asks key={`${turn.id} ${asks.call}`} name={name} answer={turn.id} asks={asks} saying={saying === turn.id} changed={view.ui.asksAgain === asks.call} />}
-              {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
+              <OpenAsks name={name} view={view} turn={turn} saying={saying} />
               {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
-              {turn.failure && <Failed name={name} failure={turn.failure} />}
+              {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.{again(turn)}</p>}
+              {turn.failure && <Failed name={name} failure={turn.failure}>{again(turn)}</Failed>}
               {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
               {turn.ended && turn === turns.at(-1) && !stopped && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
             </Fragment>
@@ -164,11 +154,11 @@ function Said({ turns, talk, name, busy, onGoOn }: { turns: Turn[]; talk: Talk; 
   )
 }
 
-/** What's said next, with what's before its person's eyes. Apart from the talk above it: a letter typed draws none of that again. */
+/** What's said next; what's before its person's eyes is told with it. Apart from the talk above it: a letter typed draws none of that again. */
 function Foot({ now, talk, field, onSend }: { now: AssistantNow | undefined; talk: Talk; field(): HTMLElement | null | undefined; onSend(): void }) {
   const store = useCanvasStore()
   const { text } = useSignal(store.toAssistant)
-  const { looked, takeOff } = useLookedAt()
+  const board = useBoard()
   const { name, live, work, saying } = talk
   const waits = Boolean(work?.asks) && saying !== work?.answer
   const busy = Boolean(live || work || saying)
@@ -183,18 +173,11 @@ function Foot({ now, talk, field, onSend }: { now: AssistantNow | undefined; tal
   const send = () => {
     if (!ready) return
     onSend()
-    store.tellAssistant(looked?.at)
+    store.tellAssistant(lookedAt(store, board.getNodes().flatMap((node) => (node.selected && node.type === "element" ? [node.data.name] : []))))
     field()?.focus({ preventScroll: true })
   }
   return (
     <div className="assistant-foot">
-      {looked && (
-        <p className="assistant-looked">
-          {looked.icon && <Icon name={looked.icon} />}
-          <span>{looked.words}</span>
-          <button type="button" aria-label={`Don't tell the assistant about ${looked.words}`} title="Don't tell the assistant about it" onClick={takeOff}><Icon name="close" /></button>
-        </p>
-      )}
       <div className="chat-composer">
         <div className="chat-write" {...containerProps}>
           <MentionText
@@ -258,7 +241,7 @@ export function AssistantTalk({ project }: { project: string }) {
   const talk = useTalk(name, view, said)
   const { live, work, sum, saying } = talk
   const telling = useSignal(store.telling)
-  const busy = Boolean(live || work || saying)
+  const busy = Boolean(live || work || saying || telling.length)
   const { list, atEnd, onScroll } = useAtEnd([said, talk.words, talk.thinking, work, sum, line, telling, now?.cannot])
 
   const inLine = moving(line)
@@ -311,7 +294,6 @@ export function AssistantTalk({ project }: { project: string }) {
       }}
     >
       <div className="chat-said" ref={list} role="log" aria-label="Conversation with the assistant" tabIndex={0} onScroll={onScroll}>
-        {!said.length && !line.length && !telling.length && <p className="chat-empty">Say what you want to make, or what to change. The assistant writes it up, renders it and goes on from there with you.</p>}
         {messages.map((turns) => <Said key={turns[0]!.id} turns={turns} talk={talk} name={name} busy={busy} onGoOn={goOn} />)}
         {line.length > 0 && (
           <ul className="chat-line" aria-label="Messages in line">

@@ -20,6 +20,13 @@ export function stemName(fileName: string): string {
   return asName(fileName.replace(/(.)\.[^.]*$/, "$1").toLowerCase())
 }
 
+/** A name as people read it on a Timeline: `Losing_control` is `Losing control`, and `shot_the_door` is `the door`. Its box is still called by its name. */
+export function readable(name: string): string {
+  const words = name.replace(/_+/g, " ").trim()
+  const rest = words.replace(/^shot /i, "")
+  return /\p{Alphabetic}/u.test(rest) ? rest : words
+}
+
 export function nameKey(name: string): string {
   return name.replace(/[_-]/g, " ").split(/\s+/).filter(Boolean).join(" ").toLowerCase()
 }

@@ -603,6 +603,8 @@ button.focus-ref-card:focus-visible {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  /* Heads are at the top. */
+  object-position: top;
   display: block;
 }
 .focus-ref-thumb > img.focus-ref-wave {

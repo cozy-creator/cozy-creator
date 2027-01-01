@@ -33,6 +33,8 @@ import type {
   DirectorStopped,
   DirectorThread,
   Draft,
+  DraftPatch,
+  DraftPatched,
   Drafts,
   Ended,
   ErrorBody,
@@ -188,6 +190,12 @@ export interface NodeTakeSnapshot {
   inferred_params?: Record<string, JsonValue> | null
   selected_references?: string[]
   omitted_references?: string[]
+  /** All that its function was asked with. A take from before that was kept has none. */
+  request?: Record<string, JsonValue> | null
+  /** The prompt as its model read it. None where that isn't known, as for a take that came by a sync, without its run. */
+  prompt_read?: string | null
+  /** What it went on from, where that was asked beside its fields. */
+  pickup?: JsonValue
   error?: ErrorBody | null
   execution_ms?: number
   warnings?: string[]
@@ -296,8 +304,10 @@ export interface Hooks {
 
 const project = (id: string) => `/v1/projects/${encodeURIComponent(id)}`
 const asset = (id: string, name: string) => `${project(id)}/assets/${encodeURIComponent(name)}`
-/** The key `patchAsset` of `body` goes under, as `action`. */
-export const saveKey = (id: string, name: string, body: AssetPatch, action: string) => keyOf("PATCH", asset(id, name), JSON.stringify(body), undefined, action)!
+const draftOf = (id: string, name: string, draft: string) => `/v1/projects/${encodeURIComponent(id)}/assets/${encodeURIComponent(name)}/drafts/${encodeURIComponent(draft)}`
+/** The key `patchAsset` or `patchDraft` of `body` goes under, as `action`. */
+export const saveKey = (id: string, name: string, draft: string | null, body: AssetPatch, action: string) =>
+  (draft === null ? keyOf("PATCH", asset(id, name), JSON.stringify(body), undefined, action) : keyOf("PATCH", draftOf(id, name, draft), JSON.stringify(body), undefined, action))!
 /** A file's thumbnail and preview path, one spelling for one file (Calcifer reads either): one URL, so one cache entry and one asking. */
 const fileOf = (sha256: string) => sha256.replace(/^sha256:/i, "").toLowerCase()
 const vaultOperation = (id: string, operation: string) => `/v1/projects/${encodeURIComponent(id)}/vault/operations/${operation}`
@@ -718,7 +728,7 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned" | "join">,
+    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned" | "join" | "draft">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
@@ -856,8 +866,8 @@ export class Client {
   }
 
   /** What a render of `names` on this computer alone would do poorly, a line a tool. */
-  fit(id: string, names: string[], made?: With): Promise<Fit> {
-    return this.write("POST", `${project(id)}/fit`, { names, with: made })
+  fit(id: string, names: string[], made?: With, draft?: string): Promise<Fit> {
+    return this.write("POST", `${project(id)}/fit`, { names, with: made, draft })
   }
 
   /** A tool dropped on the canvas. */
@@ -874,6 +884,11 @@ export class Client {
   /** The fields it names, over whatever they hold: the rest stay as anyone left them. */
   patchAsset(id: string, name: string, body: AssetPatch, write: Write = {}): Promise<AssetPatched> {
     return this.write("PATCH", asset(id, name), body, undefined, write)
+  }
+
+  /** The same of one draft of the box, whichever it says. `active` opens it: the box says this one from now. */
+  patchDraft(id: string, name: string, draft: string, body: DraftPatch, write: Write = {}): Promise<DraftPatched> {
+    return this.write("PATCH", draftOf(id, name, draft), body, undefined, write)
   }
 
   deleteAsset(id: string, name: string, write: Write = {}): Promise<AssetDeleted> {

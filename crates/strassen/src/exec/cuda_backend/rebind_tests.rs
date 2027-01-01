@@ -33,9 +33,7 @@ fn scalar_projection() -> impl Fn(&mut LiveExecBackend) -> f32 {
     let budget = HardwareBudget {
         usable_vram_bytes: 64 << 20,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
     let inputs = BTreeMap::from([(graph.inputs[0], 1.0_f32.to_le_bytes().to_vec())]);

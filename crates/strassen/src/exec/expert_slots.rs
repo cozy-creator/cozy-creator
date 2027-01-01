@@ -789,9 +789,7 @@ pub(crate) mod tests {
         HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         }
     }
 
@@ -846,6 +844,7 @@ pub(crate) mod tests {
             up_proj: "ffn_up_exps".into(),
             down_proj: "ffn_down_exps".into(),
             packed_experts: true,
+            pick_bias: None,
         };
         Moe {
             experts: EXPERTS,

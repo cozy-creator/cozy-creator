@@ -78,6 +78,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::shard_sequence" => (OpTag::ShardSequence, ANY),
         "cuda_backend::gather_sequence" => (OpTag::GatherSequence, ANY),
         "cuda_backend::moe" => (OpTag::Moe, DENSE),
+        "cuda_backend::int8_moe" => (OpTag::Moe, BF16),
         "cuda_backend::embedding" => (OpTag::Embedding, ANY),
         "cuda_backend::gather_rows" => (OpTag::GatherRows, ANY),
         "cuda_backend::argmax" => (OpTag::Argmax, DENSE),
@@ -1507,9 +1508,10 @@ fn check_operands(
             shared,
             in_features,
             hidden,
-            router,
+            act,
             router_weight,
             router_bias,
+            pick_bias,
             expert_weights,
             packed_experts,
             shared_weights,
@@ -1540,9 +1542,28 @@ fn check_operands(
             )?;
             ensure(has_workspace, || "moe needs a workspace".to_owned())?;
             check_weight_any_dense(router_weight, experts * dim)?;
-            if let Some(rb) = router_bias {
-                check_weight_any_dense(rb, *experts)?;
+            for bias in router_bias.iter().chain(pick_bias) {
+                check_weight_any_dense(bias, *experts)?;
             }
+            let ggml = packed_experts.as_ref().is_some_and(|pe| pe.up_proj.encoding.is_ggml());
+            let int8 = packed_experts.as_ref().filter(|pe| pe.is_int8());
+            ensure(pick_bias.is_none() || ggml || int8.is_some(), || "a bias for the choice of experts needs them in 8 bits or fewer".to_owned())?;
+            ensure(int8.is_some() == (*act == crate::exec::graph::FfnAct::SwiGlu7), || format!("{act:?} and these experts have no kernel together"))?;
+            if let Some(pe) = int8 {
+                let parts = [(pe.gate_proj.as_ref(), *hidden, dim), (Some(&pe.up_proj), *hidden, dim), (Some(&pe.down_proj), dim, *hidden)];
+                for (weight, rows, cols) in parts {
+                    let weight = weight.ok_or("the activation needs a gate")?;
+                    let bytes = weight.encoding.quant_layout(&[*experts, rows, cols]).map(|l| l.bytes);
+                    ensure(bytes == Some(weight.bytes) && cols % 256 == 0 && rows % 128 == 0, || {
+                        format!("experts '{}' of {} B aren't [{experts}, {rows}, {cols}] with rows in 128 and columns in 256", weight.key, weight.bytes)
+                    })?;
+                }
+                let picks = matches!(experts, 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 288 | 384 | 512 | 576);
+                return ensure(picks && shared_weights.is_empty(), || format!("{experts} experts and {shared} shared ones have no kernel in 8 bits"));
+            }
+            // The biases are widened where the sum goes later.
+            let biased = router_bias.is_some() || pick_bias.is_some();
+            ensure(!(ggml && biased) || numel(ins[0])? >= *experts as u64, || "fewer numbers in the moe's input than experts".to_owned())?;
             if let Some(pe) = packed_experts {
                 let check_packed_mat = |w: &WeightRef, rows_per_exp: usize, cols: usize| {
                     let total_rows = experts
@@ -1567,7 +1588,6 @@ fn check_operands(
                 check_weight(&ew.up_proj, ins[0].dtype, hidden * dim)?;
                 check_weight(&ew.down_proj, ins[0].dtype, dim * hidden)?;
             }
-            let _ = router;
             Ok(())
         }
         OpKind::Cast { target } => {
@@ -2769,9 +2789,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         // The real workspace queries need a GPU; any resolved size exercises binding.
         compile_plan_ladder_prepared(graph, target, &budget, |_, _| Ok(1 << 20))
@@ -3726,9 +3744,7 @@ mod tests {
         let zero_ws_budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let zero_plan =
             compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &zero_ws_budget, |_, _| Ok(0))
@@ -3804,9 +3820,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
 

@@ -9,10 +9,12 @@ mod actions;
 mod apply;
 mod assets;
 mod assistant;
+pub(crate) mod auto;
 mod canvas;
 mod copies;
 mod chat;
 mod chat_fit;
+mod chat_hold;
 mod check_files;
 pub(crate) use assistant::answers_with;
 pub(crate) use check_files::put_right;
@@ -53,6 +55,8 @@ mod plain_tests;
 mod rewrite_tests;
 #[cfg(test)]
 pub(crate) mod files_room_tests;
+#[cfg(test)]
+mod auto_tests;
 #[cfg(test)]
 mod called_models_tests;
 #[cfg(test)]
@@ -351,6 +355,8 @@ pub(crate) struct Project {
     /// What's done for its chats, by whom it's for: an answer's calls (`chat_work`) or summary (`chat_fit`), a message in line (`chat_line`).
     /// Whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
+    /// The machine that keeps a GPU for each chat's next ask, by the chat's name key (`chat_hold`).
+    holds: Mutex<HashMap<String, (String, crate::Hold)>>,
     /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
     director_active: Mutex<HashMap<String, director_chat::ActiveDirector>>,
     /// Video node `box_id`s with an active Autonomous Director Loop in flight (`cl-1848`).
@@ -497,6 +503,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/upscale", post(upscales::pick))
         .route("/v1/projects/{id}/assets/{name}/upscales/{upscale}", delete(upscales::discard).post(upscales::bring_back))
         .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).patch(draft_takes::patch).delete(draft_takes::delete))
+        .route("/v1/projects/{id}/assets/{name}/drafts/{draft}/plan", post(vlm_routes::plan_draft).delete(vlm_routes::cancel_plan))
         .route("/v1/projects/{id}/files/{file}", get(file))
         .route("/v1/projects/{id}/cuts/{cut}", get(cut))
         .route("/v1/projects/{id}/nodes", get(nodes::read))
@@ -808,6 +815,7 @@ impl Projects {
                     making_up: Mutex::default(),
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
+                    holds: Mutex::default(),
                     director_active: Mutex::default(),
                     director_loop_active: Mutex::default(),
                     director_asks: Mutex::default(),
@@ -3034,7 +3042,7 @@ async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked)
             let queue = queue(&project, &folder.walk_now().map_err(Refusal)?);
             let busy = *project.walking.lock().expect("walking lock");
             let warning = format!("{}. The render that's going keeps the text it started with, and Cozy can't start a new one until the project reads again.", inner(&error.message));
-            return Ok(Json(ProjectState { covered: None, id, code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads: vec![], seq: folder.seq(), queue, missing: vec![], orphans: vec![], busy, absent: 0, run_files: 0, cuts: vec![], warnings: vec![ProjectWarning::of_project(warning)], notes: vec![], next: vec![], board: board_of(&project), unsent: vec![], machines: chosen(&api, &project.folder).unwrap_or_default(), appearance: project.folder.appearance() }));
+            return Ok(Json(ProjectState { covered: None, id, code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads: vec![], seq: folder.seq(), queue, missing: vec![], orphans: vec![], busy, absent: 0, deleted_files: vec![], run_files: 0, cuts: vec![], warnings: vec![ProjectWarning::of_project(warning)], notes: vec![], next: vec![], board: board_of(&project), unsent: vec![], machines: chosen(&api, &project.folder).unwrap_or_default(), appearance: project.folder.appearance() }));
         }
     };
     // What a reader now holds is what any change from here is told against.
@@ -4164,6 +4172,7 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         let has_lock_row = back.assets.contains_key(&from_key)
             || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
             || !lock.walk.works.is_empty()
+            || !lock.walk.open.is_empty()
             || !lock.walk.sums.is_empty()
             || !lock.walk.messages.is_empty();
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
@@ -4305,7 +4314,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
             ask.sent.insert(name_key(to));
         }
     }
-    for work in lock.walk.works.values_mut() {
+    for work in lock.walk.works.values_mut().chain(lock.walk.open.iter_mut().map(|open| &mut open.work)) {
         work.renamed(from, to);
     }
     lock.walk.sums.values_mut().filter(|sum| name_key(&sum.name) == key).for_each(|sum| to.clone_into(&mut sum.name));
@@ -4896,7 +4905,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         how.with.map(|with| with(&ask)).transpose()?;
         // A chat asked on from an answer does no more of what that one called for.
         for next in ask.takes.iter().filter_map(|take| take.chat.as_ref()) {
-            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, "the person wrote instead", "")).transpose()?;
+            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, chat_work::WROTE.0, chat_work::WROTE.1)).transpose()?;
         }
         project.folder.keep_snapshot(&digest, &snapshot)?;
         let canceled: Vec<&Take> = {
@@ -6084,6 +6093,18 @@ impl Asking {
     fn asked(folder: &Folder, ask: &str) -> Option<Self> {
         let lock = folder.lock().ok()?;
         let written = folder.asked(lock.walk.asks.iter().find(|held| held.id == ask)?).ok()?;
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let stand = doc.stand(&lock);
+        Some(Self { doc, lock, stand })
+    }
+
+    /// `folder` as render `ask` was asked with it, but for box `name`, which is on Auto, as if it named what `plan` chose.
+    fn routed(folder: &Folder, ask: &str, name: &str, plan: &crate::router::AutoRoutePlan) -> Option<Self> {
+        let lock = folder.lock().ok()?;
+        let mut written = folder.asked(lock.walk.asks.iter().find(|held| held.id == ask)?).ok()?;
+        let at = written.find(name)?;
+        let chosen = plan.params.iter().map(|(field, value)| (field.clone(), value.clone())).chain(plan.made());
+        chosen.chain([("tool".to_owned(), plan.tool.clone().into())]).for_each(|(field, value)| written.boxes[at].set(&field, value));
         let doc = Doc::of(folder, &written, &lock).ok()?;
         let stand = doc.stand(&lock);
         Some(Self { doc, lock, stand })
@@ -7343,10 +7364,11 @@ impl Walk {
                     let target = ask.goes(&job.key);
                     let reading = walker.readings.get(&ask.digest)?;
                     let asset = reading.doc.assets.get(job.node)?;
-                    let (with, made) = (reading.doc.target(job.node), asset.made.clone());
-                    if api::calcifer::tool::is_auto(&with) {
-                        return None;
-                    }
+                    let (with, made) = match reading.doc.target(job.node) {
+                        // Which model makes it is asked at its turn. From then on it's planned as any other.
+                        with if api::calcifer::tool::is_auto(&with) => walker.routes.get(&job.key).map(|plan| (plan.tool.clone(), plan.made()))?,
+                        with => (with, asset.made.clone()),
+                    };
                     Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id), priority, rewriter: rewriter_of(take, asset, &by_settings) })
                 })
                 .filter(|unsent| {
@@ -7594,7 +7616,17 @@ impl Walk {
                 }
                 continue;
             };
-            walker.waiting.remove(&unsent.key);
+            let silent = walker.waiting.remove(&unsent.key);
+            // It waited with a model that was chosen without Qwen4. Now that something can run, Qwen4 is asked first, at its turn.
+            if (silent || walker.unable.get(&unsent.key).is_some_and(|held| held.asks.is_none())) && walker.routes.get(&unsent.key).is_some_and(|plan| plan.unasked) {
+                walker.routes.remove(&unsent.key);
+                walker.quotables.remove(&unsent.key);
+                walker.unable.remove(&unsent.key);
+                walker.placed.remove(&unsent.key);
+                walker.starts.remove(&unsent.key);
+                rooms = true;
+                continue;
+            }
             let goes_here = well_placed(&api, &placement.offers, &chosen, None, "", now).machine.is_local();
             if goes_here {
                 let ask = walk.walk.asks.iter().find(|ask| ask.id == unsent.ask);
@@ -7743,7 +7775,11 @@ impl Walk {
                 let going = if unsent.ready { &mut walker.quoting } else { &mut walker.foreseeing };
                 going.insert(unsent.key.clone());
             }
-            let asking = read.entry(unsent.ask.clone()).or_insert_with(|| Asking::asked(self.folder(), &unsent.ask).map(Arc::new)).clone();
+            let route = self.project.walker.lock().expect("walker lock").routes.get(&unsent.key).cloned();
+            let asking = match route {
+                Some(plan) => Asking::routed(self.folder(), &unsent.ask, &unsent.asset, &plan).map(Arc::new),
+                None => read.entry(unsent.ask.clone()).or_insert_with(|| Asking::asked(self.folder(), &unsent.ask).map(Arc::new)).clone(),
+            };
             work.push(async move {
                 let (key, hub, with) = (&unsent.key, &unsent.target.hub, &unsent.with);
                 let asked = asking.as_deref().map(|asking| (asking, unsent.asset.as_str()));
@@ -8179,6 +8215,11 @@ impl Walk {
                     };
                 }
             }
+            let held = acts.iter().filter_map(|act| match act {
+                Act::Held { id } => Some(&*walker.graph.jobs[*id].asset),
+                _ => None,
+            });
+            chat_hold::let_go(&self.project, waits.iter().map(|(_, asset)| &**asset).chain(held));
             // What none of its machines can run was said before this one was asked for (cl-1676).
             waits.iter().flat_map(|(key, asset)| walker.held_back(key).into_iter().filter(move |(job, _)| job.key != *key).map(move |(job, line)| Told::Warning {
                 message: format!("{asset} waits for {}: {line} {}", job.asset, elsewhere(&job.asset)),
@@ -8761,80 +8802,10 @@ impl Walk {
                         format!("{name}: write a prompt before rendering with cozy/auto."),
                     )
                 })?;
-                // It looks at the pictures as it chooses, so they have to be here first.
-                for read in &standing.reads {
-                    let of = &doc.assets[read.asset].name;
-                    for sha256 in read.files.values() {
-                        let Some(file) = lock.files.get(sha256).filter(|file| file.media() == Some("image")) else { continue };
-                        match self.reach(file, &[]).await {
-                            Reach::Fetch => self.fetching(&key, &name, of, sha256, &file.machine, Some(&member)).await?,
-                            Reach::Gone if folder::main_of(&read.files) == Some(sha256) => {
-                                return Err(cannot(&name, format!("<{of}>'s picture was only on {}, and Cozy can't get it from there", file.machine)));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                let api = self.host.api();
-                let backend = crate::vlm::VlmBackend::resolve(&api, Some(&self.project.id))?;
-                let (mentions, image_targets) = vlm_routes::collect_rewrite_context(
-                    self.folder(),
-                    doc,
-                    lock,
-                    stand,
-                    &original_prompt,
-                    true,
-                )?;
-                let images = vlm_routes::load_vlm_images(&backend, image_targets).await?;
-                let user_params = vlm_routes::user_params_of(&raw_inputs);
-                let route_input = crate::router::RouteInput {
-                    node_kind: asset.kind.clone(),
-                    original_prompt: original_prompt.clone(),
-                    mentions,
-                    user_params,
-                    images,
-                };
-                let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
                 let chosen = self.project.walker.lock().expect("walker lock").routes.get(&key).cloned();
-                let plan = match chosen {
-                    Some(plan) => plan,
-                    None => {
-                        member.leave();
-                        let routed = crate::router::route_with_api(&api, &backend, &self.project.id, &target.hub, route_input, false, self.may_download(&key, true), cancel).await;
-                        if let Err(why) = &routed && let Some(bytes) = crate::vlm::unagreed(why).filter(|_| !self.asks_nobody(&key)) {
-                            self.waits_for_word(&key, &name, bytes, &["Qwen4".to_owned()], true)?;
-                            self.project.walker.lock().expect("walker lock").again.insert(key.clone());
-                            return Ok(());
-                        }
-                        let plan = routed?;
-                        self.project.walker.lock().expect("walker lock").routes.insert(key.clone(), plan.clone());
-                        plan
-                    }
+                let Some(plan) = chosen else {
+                    return Box::pin(self.asks_auto(ask, doc, stand, lock, i, &key, &target, &member, original_prompt)).await;
                 };
-                // Say what Auto chose on the render log.
-                let mut picked_summary = plan.tool.clone();
-                if let Some(ckpt) = plan.provenance.checkpoint.as_deref() {
-                    picked_summary.push_str(&format!(" ({ckpt})"));
-                }
-                if !plan.provenance.loras.is_empty() {
-                    let lora_names: Vec<&str> = plan
-                        .provenance
-                        .loras
-                        .iter()
-                        .map(|l| l.model.as_str())
-                        .collect();
-                    picked_summary.push_str(&format!(" + LoRAs [{}]", lora_names.join(", ")));
-                }
-                self.say(Told::Said {
-                    message: format!("{name}: Auto routed to {picked_summary}."),
-                    name: Some(name.clone()),
-                });
-                for w in &plan.provenance.warnings {
-                    self.say(Told::Warning {
-                        message: format!("{name}: {w}"),
-                        name: Some(name.clone()),
-                    });
-                }
                 let routed_tool = plan.tool.clone();
                 auto_original_prompt = original_prompt;
                 auto_plan = Some(plan);
@@ -9086,7 +9057,7 @@ impl Walk {
                                 cancel,
                                 in_line: Some(in_line),
                                 box_label: Some(crate::enhance::BoxLabel {
-                                    box_id: asset.id.clone(),
+                                    box_id: self.folder().reading_boxes(|written| written.get(&name).map(|held| draft_takes::slot(held, next.take.as_ref().and_then(|take| Some(take.draft.as_ref()?.id.as_str())))))?.unwrap_or_else(|| asset.id.clone()),
                                     box_name: name.clone(),
                                     generation: None,
                                 }),
@@ -9109,13 +9080,16 @@ impl Walk {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
                                     if !pickup_adds_inferable && next.take.as_ref().is_none_or(|take| take.with.is_none()) {
-                                        let _ = vlm_routes::persist_enhanced_prompt(
-                                            self.folder(),
-                                            &name,
-                                            &model_key,
-                                            standing.basis.as_deref(),
-                                            ep.clone(),
-                                        );
+                                        let _ = match next.take.as_ref().and_then(|take| take.draft.as_ref()) {
+                                            Some(drafted) => draft_takes::keep_rewrite(self.folder(), &name, drafted, &model_key, standing.basis.as_deref(), ep.clone()),
+                                            None => vlm_routes::persist_enhanced_prompt(
+                                                self.folder(),
+                                                &name,
+                                                &model_key,
+                                                standing.basis.as_deref(),
+                                                ep.clone(),
+                                            ),
+                                        };
                                     }
                                     active_enhanced = Some(ep);
                                 }
@@ -10407,6 +10381,8 @@ impl Walk {
             crate::runs::goes::heard_on_in(&self.host.api().calcifer, Some(&self.project.id), callable, whole);
             submit.spec.payload = Some(crate::runs::bind::json_object(whole));
         }
+        // A chat's request has the whole conversation in it, which its turns hold already.
+        pending.version.request = called.as_ref().filter(|_| pending.version.turn.is_none()).map(|(_, whole)| whole.clone());
         if let Some(mut goes) = called.and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
             if let Some(divided) = divided_already(asset, &goes) { goes.divided(divided); }
             let (payload, files, _) = goes.go(false);
@@ -10591,11 +10567,18 @@ impl Walk {
         let landed = async {
             // Noted as sent, and no run of it was recorded: it never was.
             let Some(run) = self.host.sent(&key)? else { return { unsent = true; Ok(None) } };
-            let interval = self.folder().walk_now()?.pending.get(&key)
-                .is_some_and(|pending| pending.interval().is_some());
+            let walk = self.folder().walk_now()?;
+            let pending = walk.pending.get(&key);
+            let interval = pending.is_some_and(|pending| pending.interval().is_some());
+            // It may call functions, and be asked on with what they said.
+            let chat = pending.filter(|pending| pending.version.turn.as_ref().is_some_and(|turn| !turn.functions.is_empty())).map(|pending| name_key(&pending.asset));
             // A generated interval is intermediate footage. Only the locally assembled
             // movie may become a take or be used by a downstream request.
-            let ended = if interval { self.host.wait(&run.id).await? } else { self.host.ended(&run.id).await? };
+            let ended = match chat {
+                _ if interval => self.host.wait(&run.id).await?,
+                Some(chat) => chat_hold::ended(&self.host, &self.project, &chat, &run.id).await?,
+                None => self.host.ended(&run.id).await?,
+            };
             // Stopped by a person, it's as long as they wanted.
             if let Some(why) = ended.warnings.iter().find(|warning| warning.code == api::calcifer::goes::SHORT).filter(|_| !ended.cancel_requested) {
                 short = Some((why.message.clone(), ended.name.clone()));

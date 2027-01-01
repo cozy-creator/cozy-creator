@@ -22,6 +22,10 @@ export interface Step<S> {
   onCanvas?: boolean
   /** Whether optimistic undo/redo should touch existing asset fields (true for node-scoped steps, merge, reshape-with-width). */
   touchesAsset?: boolean
+  /** Done on this scope's page to another box too, or to that alone: Calcifer files it there, and what it lists of this scope says nothing of it. */
+  apart?: boolean
+  /** When the newest entry listed of its scope was made, as it was done. */
+  seen?: number
   words: string
   before: S
   /** What it showed after, once undone: Redo shows it again. */
@@ -210,7 +214,7 @@ export class PageHistory<S> {
             const step = this.steps.find((held) => held.edit === edit)
             if (step) {
               step.entry = entry.id
-              if (entry.scope) step.scope = entry.scope
+              if (entry.scope && !step.apart) step.scope = entry.scope
             }
           }
           // What this page asked, the history says now.
@@ -225,6 +229,7 @@ export class PageHistory<S> {
           (step, at) =>
             step.scope !== scope ||
             at >= lastInScope ||
+            step.apart ||
             step.entry !== undefined ||
             listed.has(step.edit) ||
             owed.has(step.edit),
@@ -247,6 +252,8 @@ export class PageHistory<S> {
   private drop(entry: HistoryEntry, scope: string) {
     const names = (target: Target) => target.entry === entry.id || Boolean(target.edit && entry.edits?.includes(target.edit))
     this.observed.delete(entry.id)
+    // It's listed elsewhere by now, as it came to change another box.
+    if (this.stepOf({ entry: entry.id, edit: entry.edits?.[0] })?.apart) return
     this.steps = this.steps.filter((step) => !names(step))
     const left = (this.redos.get(scope) ?? []).filter((target) => !names(target))
     if (left.length) this.redos.set(scope, left)
@@ -256,6 +263,7 @@ export class PageHistory<S> {
   /** This page did something new in `step.scope`: clears Redo ONLY for `step.scope`. */
   did(step: Step<S>) {
     if (this.retired) return
+    step.seen = this.entriesFor(step.scope)[0]?.at_ms
     this.steps.push(step)
     let count = 0
     for (let i = this.steps.length - 1; i >= 0; i--) {
@@ -355,7 +363,8 @@ export class PageHistory<S> {
     return Boolean(next && this.editsOf(next).includes(step.edit))
   }
 
-  /** What Undo takes now in `scope`: this page's newest in `scope`, while it isn't an entry yet, else what Calcifer's Undo for `scope` would. */
+  /** What Undo takes now in `scope`: this page's newest in `scope`, while it isn't an entry yet or another window's is newer, else what Calcifer's
+   *  Undo for `scope` would. */
   nextUndo(scope: string = this.activeScope): Next | undefined {
     const entries = this.entriesFor(scope)
     const undoHead = this.heads.get(scope)?.undo
@@ -364,9 +373,13 @@ export class PageHistory<S> {
     const own = [...this.steps].reverse().find((step) => (step.scope === scope || (scope === SCOPE_CANVAS && this.reachable(step))) && !this.isUndone({ edit: step.edit }))
     if (own && own.scope !== scope) return { target: { edit: own.edit, scope: own.scope }, words: own.words }
     const entry = own && entries.find((held) => held.edits?.includes(own.edit))
-    if (own && !entry) return { target: { edit: own.edit, scope }, words: own.words }
+    // A step that's filed elsewhere has no place among these entries: what somebody else did here since goes before it.
+    const since = own?.apart && top && top.at_ms > (own.seen ?? 0) && !this.stepOf({ entry: top.id })
+    if (own && !entry && !since) return { target: { edit: own.edit, scope }, words: own.words }
     const later = entry && top && this.stepOf({ entry: top.id }) && entries.indexOf(top) < entries.indexOf(entry)
-    const next = later ? entry : top
+    // What another window did to the box meanwhile, in another draft of it maybe, is that window's to take back.
+    const theirs = entry && top?.by.via === "page" && top.by.client !== entry.by.client
+    const next = later || theirs ? entry : top
     return next && { target: { entry: next.id, scope }, words: next.words, by: next.by }
   }
 

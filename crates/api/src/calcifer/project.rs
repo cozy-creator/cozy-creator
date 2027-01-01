@@ -647,6 +647,9 @@ pub struct WorkNow {
     /// It waits for a render they agreed to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renders: bool,
+    /// Its chat went on without a word on what it asks, which stays open and holds nothing up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
 }
 
 /// What a call of a chat's would do once its person agrees (`Function::asks`).
@@ -863,6 +866,9 @@ pub struct State {
     /// How many files the project names are not on this computer.
     #[serde(default)]
     pub absent: u64,
+    /// The files its chats were shown or looked at that were deleted for good since, by hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_files: Vec<String>,
     /// How many files `cozy run`s left here, that belong to no asset.
     #[serde(default)]
     pub run_files: u64,
@@ -1069,7 +1075,7 @@ pub struct CanvasPatched {
     pub kept: BTreeMap<String, Option<Card>>,
 }
 
-/// An Edit's `fields.timeline`: its tracks, each of clips. One for now, V1; a higher one takes priority, later.
+/// An Edit's `fields.timeline`: its tracks, each a row of clips, from the lowest. Where two have a clip, the higher one's is seen.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timeline {
     #[serde(default)]
@@ -1079,6 +1085,9 @@ pub struct Timeline {
 /// One track of an Edit's timeline: its clips in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Track {
+    /// The film's own row, whose sound the film has. Where none says so, it's the lowest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
     #[serde(default)]
     pub clips: Vec<Clip>,
 }
@@ -1093,7 +1102,8 @@ pub enum Framing {
     Fit,
 }
 
-/// A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
+/// A clip: an asset, and the part of it. Its place in the list is its place on the track, right behind the one before it, or later where it's
+/// put `at` a frame of its own. Points are frames at the Edit's rate.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Clip {
@@ -1111,6 +1121,12 @@ pub struct Clip {
     /// None: as its Edit's `framing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framing: Option<Framing>,
+    /// The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// On a version's clip: how many rows above the film's own it was, below it less than none. None: in the film's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<i32>,
     /// On a version's clip: the file it cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
@@ -1135,6 +1151,9 @@ pub struct TimelineNow {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TrackNow {
+    /// The film's own row, where that isn't the lowest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
     pub clips: Vec<ClipNow>,
 }
 
@@ -1950,6 +1969,18 @@ pub struct AutoRouteLora {
     pub strength: Option<f64>,
 }
 
+/// The model that would have suited a take better, where Auto took another: that one isn't on its computer, or has no room there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AutoBetter {
+    pub tool: String,
+    /// What a person reads of it: `MiniMax-H3-Image would suit this better and takes 57 GB.`
+    pub line: String,
+    /// Why it suits better, in the router's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+}
+
 /// Full routing provenance recorded on a take generated via `cozy/auto`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1968,6 +1999,8 @@ pub struct AutoRouteProvenance {
     pub negative_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub better: Option<AutoBetter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

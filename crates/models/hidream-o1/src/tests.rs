@@ -477,9 +477,7 @@ fn vision_tower_and_deepstack_forward_cpu() {
     let budget = HardwareBudget {
         usable_vram_bytes: 512 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 5.0,
     };
     let ladder = compile_plan_ladder(&vis_graph, backend.target(), &budget).unwrap();
     let pos_table = store.load_pos_embed_f32().unwrap();
@@ -683,9 +681,7 @@ fn hidream_author_warm_cache_oom_stepdown_and_plugin_cancellation() {
     let open_budget = HardwareBudget {
         usable_vram_bytes: 512 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 5.0,
     };
     let ladder = compile_plan_ladder(&graph, strassen::exec::ExecTarget::CpuRef, &open_budget)
         .unwrap();

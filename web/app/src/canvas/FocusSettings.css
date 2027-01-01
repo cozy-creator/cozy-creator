@@ -51,6 +51,9 @@
 .fs-model:first-child > .fs-row {
   border-top: 0;
 }
+.fs-model + .edit-face .edit-parameters > :first-child {
+  border-top: 0;
+}
 .fs-row > span:first-child {
   flex: none;
   color: var(--mute);
@@ -172,4 +175,10 @@
   .fs-rows {
     grid-template-columns: 1fr;
   }
+}
+.fs-part .mention-clip,
+.fs-part .clip-range {
+  display: block;
+  width: 100%;
+  margin: 0;
 }

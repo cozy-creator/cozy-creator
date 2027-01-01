@@ -552,6 +552,8 @@ pub fn schema(tools: &[Tool]) -> Value {
             "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
             "selected_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs included in the model invocation"},
             "omitted_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs omitted by the prompt enhancer"},
+            "request": {"type": "object", "readOnly": true, "description": "All that its function was asked with: the prompt as it was sent, each file by its hash, and every setting. A chat's answer has none, nor a take from before this was kept"},
+            "prompt_read": {"type": "string", "readOnly": true, "description": "The prompt as its model read it, the same as in its request or rewritten into the model's own form, without the frame its text encoder puts around every prompt. For one take by its number, with --full. Missing where that isn't known: its run isn't in this copy of the project, as after a sync, or it was made in several goes, whose words are in `shot`"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "shot": {"type": "object", "readOnly": true, "description": "The segments of a take made in several goes and their words, with --full"},
@@ -646,9 +648,9 @@ pub fn field_schema(field: &ToolField) -> Value {
         FieldType::Mapping => json!({"type": ["object", "null"]}),
         FieldType::Timeline => json!({
             "type": "object",
-            "properties": {"tracks": {"type": "array", "maxItems": 1, "items": {"type": "object", "properties": {"clips": {"type": "array", "items": {
+            "properties": {"tracks": {"type": "array", "items": {"type": "object", "properties": {"main": {"type": "boolean"}, "clips": {"type": "array", "items": {
                 "type": "object",
-                "properties": {"clip": {"type": "string", "pattern": MENTION}, "in": {"type": "integer", "minimum": 0}, "out": {"type": "integer", "minimum": 1}, "frames": {"type": "integer", "minimum": 1}, "framing": {"enum": ["fill", "fit"]}},
+                "properties": {"clip": {"type": "string", "pattern": MENTION}, "in": {"type": "integer", "minimum": 0}, "out": {"type": "integer", "minimum": 1}, "frames": {"type": "integer", "minimum": 1}, "framing": {"enum": ["fill", "fit"]}, "at": {"type": "integer", "minimum": 0}},
                 "required": ["clip"],
                 "additionalProperties": false,
             }}}, "additionalProperties": false}}},
@@ -932,7 +934,7 @@ pub fn words(field: &ToolField) -> String {
         FieldType::Group => "group".to_owned(),
         FieldType::Seed => "integer, default new each render".to_owned(),
         FieldType::Mapping => "mapping".to_owned(),
-        FieldType::Timeline => "one track of clips, each clip: <name>, with in and out frames for part of a video, or frames for a still".to_owned(),
+        FieldType::Timeline => "tracks of clips from the lowest, a higher one covering it, each clip: <name>, with in and out frames for part of a video, or frames for a still".to_owned(),
     };
     let label = (field.label.to_lowercase() != field.field.replace('_', " ")).then(|| field.label.to_lowercase());
     match (field.advanced, label) {

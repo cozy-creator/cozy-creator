@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use api::{
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
-    calcifer::project::{Read, Timeline, Track, Warning},
+    calcifer::project::{Read, Timeline, Warning},
     calcifer::tool::EDIT,
 };
 use serde_json::{Map, Value, json};
@@ -838,6 +838,15 @@ impl Doc {
         doc.inline();
         doc.decide();
         doc.resolve();
+        // The assistant is asked about boxes that aren't made yet, too: it waits for none of them.
+        if let Some(i) = doc.assets.iter().position(|asset| asset.id == super::assistant::ID) {
+            let there: Vec<usize> = doc.upstream[i].iter().copied().filter(|&j| {
+                let of = &doc.assets[j];
+                of.pin.is_some() || of.character().is_some() || lock.asset(&of.name).is_some_and(folder::Asset::has_succeeded)
+            }).collect();
+            doc.assets[i].reads.retain(|read| read.number.is_some() || there.contains(&read.asset));
+            doc.upstream[i] = there;
+        }
         Ok(doc)
     }
 
@@ -919,9 +928,6 @@ impl Doc {
         // `null` is no value, and takes back what defaults gave.
         inputs.retain(|_, value| !value.is_null());
         made.retain(|_, value| !value.is_null());
-        if tool.as_deref() == Some(EDIT) && inputs.get("tracks").and_then(Value::as_array).is_some_and(|tracks| tracks.len() > 1) {
-            self.warn(name, format!("{name}: an edit uses only one track for now, so Cozy left out the others."));
-        }
         let hollow = body.is_empty() || tool.as_deref().is_none_or(|tool| made_here(tool) && kind_made_here(tool).is_none());
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
@@ -1471,7 +1477,7 @@ impl Doc {
             flat.insert(REWRITER.to_owned(), json!(rewriter));
         }
         if let Some(tracks) = flat.remove("tracks") {
-            let timeline = Timeline { tracks: vec![Track { clips: super::tools::clips_of(&tracks) }] };
+            let timeline = Timeline { tracks: super::tools::tracks_of(super::tools::clips_of(&tracks)) };
             flat.insert("timeline".to_owned(), serde_json::to_value(timeline).expect("clips serialize"));
         }
         flat
@@ -2336,7 +2342,8 @@ pub(super) fn invalid(code: &str, message: String) -> Error {
 
 /// Whether `name` is one of a package's `tags`, in any case.
 fn is_tag(tags: &[String], name: &str) -> bool {
-    tags.iter().any(|tag| name_key(tag) == name_key(name))
+    // `<d>[German] Guten Tag.</d>`, a line that's spoken, as H3's own form has it.
+    name == "d" || tags.iter().any(|tag| name_key(tag) == name_key(name))
 }
 
 #[cfg(test)]

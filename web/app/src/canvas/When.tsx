@@ -4,7 +4,7 @@ import { optionWord } from "./controls"
 import "./When.css"
 
 /** Whether `when` holds while its field is `value`: truthy as Python reads it, or one of its values. */
-function holds(when: When, value: unknown): boolean {
+export function holds(when: When, value: unknown): boolean {
   if (when.values?.length) return when.values.some((one) => JSON.stringify(one) === JSON.stringify(value))
   if (Array.isArray(value)) return value.length > 0
   if (value !== null && typeof value === "object") return Object.keys(value).length > 0

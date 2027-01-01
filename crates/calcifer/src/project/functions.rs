@@ -538,13 +538,16 @@ pub(super) fn over(project: &Arc<Project>, started: &Started) -> Result<Option<D
             _ => format!("{} didn't render: {}", job.asset, why().unwrap_or_else(|| "it was never sent".into())),
         }
     };
-    let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).collect();
+    // What its person stops is a no, until they write again.
+    let refused: Vec<String> = jobs.iter().filter(|job| job.state == JobState::Canceled).map(|job| job.asset.clone()).collect();
+    let stop = (!refused.is_empty()).then(|| super::chat_work::STOP.to_owned());
+    let lines: Vec<String> = jobs.iter().map(said).chain(started.said.iter().cloned()).chain(stop).collect();
     let of = makes(folder, started)?;
     let mut made: Vec<&str> = jobs.iter().filter(|job| job.state == JobState::Done).map(|job| job.asset.as_str()).collect();
     made.dedup();
     Ok(Some(match made.is_empty() {
-        true => Did { made: of, ..Did::failed(lines.join("\n"), "Couldn't render") },
-        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), made: of, ..Did::default() },
+        true => Did { made: of, refused, ..Did::failed(lines.join("\n"), "Couldn't render") },
+        false => Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), made: of, refused, ..Did::default() },
     }))
 }
 
@@ -707,6 +710,11 @@ impl<'a> Args<'a> {
     fn count(&self, key: &str) -> Option<u32> {
         self.given.get(key).and_then(whole).and_then(|count| u32::try_from(count).ok())
     }
+}
+
+/// `Post office` as a box can be called.
+fn plain(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 
 /// `<shot_2>` as `shot_2`: a model often names a box as a prompt mentions it.
@@ -931,6 +939,10 @@ fn take_said(take: &Value) -> Value {
     if let Some(why) = take["error"]["message"].as_str() {
         said.insert("error".into(), why.into());
     }
+    if let Some(tool) = take["routed"]["tool"].as_str() {
+        let better = take["routed"]["better"]["line"].as_str().map_or_else(String::new, |line| format!(" {line}"));
+        said.insert("chosen_by_auto".into(), format!("{tool}.{better}").into());
+    }
     Value::Object(said)
 }
 
@@ -1083,6 +1095,50 @@ fn models_named(tool: &Tool, fields: &Map<String, Value>, held: Option<&Map<Stri
     Ok(())
 }
 
+/// `words` with `<Post office>` written `<Post_office>`, where that's what a box is called: models write a name as it's said, and one that names no box
+/// shows nobody.
+pub(super) fn spelled(words: &str, is_box: &dyn Fn(&str) -> bool) -> String {
+    let said = graph::bracketed(words).into_iter().filter_map(|inner| Some((inner, graph::as_said(inner)?)));
+    let boxes = said.filter(|(_, name)| graph::mention(name).is_some_and(|read| is_box(read.name)));
+    boxes.fold(words.to_owned(), |words, (inner, name)| words.replace(&format!("<{inner}>"), &format!("<{name}>")))
+}
+
+/// What's said of each of `pictures`, boxes' names, that stands in `words` as a plain word only: Qwen4 writes "Marta sits at the table", and a stranger does.
+pub(super) fn plainly_named<'a>(words: &str, pictures: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut bare = graph::bracketed(words).into_iter().filter(|inner| !matches!(*inner, "d" | "/d")).fold(words.to_owned(), |bare, inner| bare.replace(&format!("<{inner}>"), "<>"));
+    // What's said aloud may name anybody.
+    for (from, to) in [("<d>", "</d>"), ("\"", "\""), ("“", "”"), ("„", "“")] {
+        while let Some(at) = bare.find(from)
+            && let Some(long) = bare[at + from.len()..].find(to)
+        {
+            bare.replace_range(at..at + from.len() + long + to.len(), " … ");
+        }
+    }
+    let flat = |text: &str| format!(" {} ", text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" "));
+    let said = flat(&bare);
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let stands = |name: &str| bare.match_indices(name).any(|(at, _)| edge(bare[..at].chars().next_back()) && edge(bare[at + name.len()..].chars().next()));
+    let bracketed: Vec<String> = graph::bracketed(words).into_iter().filter_map(graph::mention).map(|read| name_key(read.name)).collect();
+    // `the post office` is Post_office, unless `<Morning_post_office>` is there, which is made from it.
+    let spoken = |name: &str| flat(name).trim().contains(' ') && said.contains(&flat(name)) && !bracketed.iter().any(|held| flat(held).contains(&flat(name)));
+    let left: Vec<&str> = pictures.filter(|name| !bracketed.contains(&name_key(name)) && (stands(name) || spoken(name))).collect();
+    (!left.is_empty()).then(|| format!("{} named without < >, so the model doesn't get to see them and draws others. Whoever or whatever is in it, write as {}.", if left.len() == 1 { format!("{} is", left[0]) } else { format!("{} are", left.join(", ")) }, left.iter().map(|name| format!("<{name}>")).collect::<Vec<_>>().join(", ")))
+}
+
+/// The names in `words` that no box has, each once: nobody is left out without a word.
+pub(super) fn unfound<'a>(words: &'a str, is_box: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
+    let mut found: Vec<&str> = vec![];
+    for inner in graph::bracketed(words) {
+        let said = graph::as_said(inner);
+        let name = graph::mention(said.as_deref().unwrap_or(inner)).map(|read| read.name.to_owned());
+        // `<d>` is a line that's spoken.
+        if inner != "d" && !graph::counts(inner) && !found.contains(&inner) && name.is_some_and(|name| name_key(&name) != graph::SELF && !is_box(&name)) {
+            found.push(inner);
+        }
+    }
+    found
+}
+
 /// What's said of each `<…>` in `fields` that names none of `boxes`: it may be meant as it stands.
 fn unnamed<'a>(fields: Option<&Value>, boxes: impl Iterator<Item = &'a str>) -> String {
     let mut said = vec![];
@@ -1092,13 +1148,23 @@ fn unnamed<'a>(fields: Option<&Value>, boxes: impl Iterator<Item = &'a str>) -> 
     let mut notes = String::new();
     for written in told {
         let key = name_key(graph::mention(written).map_or(written, |read| read.name));
-        if key == graph::SELF || boxes.iter().any(|name| name_key(name) == key) {
+        if key == graph::SELF || matches!(written, "d" | "/d") || boxes.iter().any(|name| name_key(name) == key) {
             continue;
         }
         notes += &format!("\n<{written}> names no box.");
     }
     notes
 }
+
+/// Whether `given`, words for a box of `package`'s, are its full text and no other short one: they stand in the form that its model's guide asks for,
+/// and the `short` ones it has don't. Whichever function they come by, the short ones stay, with what they begin on and go on from.
+pub(super) fn is_full(package: &str, short: &str, given: &str) -> bool {
+    let in_form = |words: &str| ::api::guides::written_in_form(package, words);
+    !short.trim().is_empty() && !in_form(short) && in_form(given)
+}
+
+/// Said of it, after the box's name.
+pub(super) const ITS_PLACE: &str = "'s `prompt` stays short: what you gave for it is in its model's own form, so it's kept as its full text.";
 
 fn lines(said: &[Said]) -> String {
     said.iter().map(|said| if said.path.is_empty() { said.message.clone() } else { format!("{}: {}", said.path, said.message) }).collect::<Vec<_>>().join("\n")
@@ -1111,6 +1177,17 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let (old, new) = (args.words("old_string").unwrap_or_default(), args.words("new_string").unwrap_or_default());
     let read = at.project.folder.node_snapshot()?;
     let (mut name, _) = nodes::named(&read.written, named)?;
+    // A film's words are read below the name of each shot, which isn't part of them.
+    let below = |words: &str| words.split_once(":\n").and_then(|(shot, rest)| Some((read.written.get(shot.trim())?.name.clone(), rest.to_owned())));
+    let (old, new) = match below(old) {
+        Some((shot, rest)) if !timeline_plan::shots_with(&read.written, &name, &rest).is_empty() => {
+            let new = below(new).map_or_else(|| new.to_owned(), |(_, rest)| rest);
+            name = shot;
+            (rest, new)
+        }
+        _ => (old.to_owned(), new.to_owned()),
+    };
+    let (old, new) = (old.as_str(), new.as_str());
     // A film is read with its shots' words: it's in the one where the text stands that they change.
     let shots = timeline_plan::shots_with(&read.written, &name, old);
     match &shots[..] {
@@ -1209,6 +1286,21 @@ async fn for_full<'a>(at: &At<'_>, args: &Args<'a>, full: &str) -> Result<(Args<
 
 async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
+    let mut given = args.given.clone();
+    {
+        let read = folder.node_snapshot()?;
+        let is_box = |name: &str| read.written.get(name).is_some();
+        let right = |held: &mut Map<String, Value>, key: &str| {
+            if let Some(Value::String(words)) = held.get_mut(key) {
+                *words = spelled(words, &is_box);
+            }
+        };
+        ["prompt", "expanded"].into_iter().for_each(|key| right(&mut given, key));
+        if let Some(Value::Object(fields)) = given.get_mut("fields") {
+            right(fields, "prompt");
+        }
+    }
+    let args = &Args { of: args.of, given };
     let full = args.words("expanded").filter(|words| !words.trim().is_empty());
     let usual;
     let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
@@ -1253,9 +1345,10 @@ async fn usually<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String),
     }
     let read = at.project.folder.node_snapshot()?;
     let named = args.name("name")?;
-    // Of `<Ines.2>` it's her box that changes.
-    let held = read.written.get(named).or_else(|| read.written.get(graph::mention(named)?.name));
-    let name = held.map_or_else(|| named.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect(), |held| held.name.clone());
+    // Of `<Ines.2>` it's her box that changes. `Harbour.Night` is a name of its own, which never writes over Harbour (cl-1966).
+    let mentioned = || graph::mention(named).filter(|mention| mention.part.is_none()).and_then(|mention| read.written.get(mention.name));
+    let held = read.written.get(named).or_else(mentioned).or_else(|| read.written.get(&plain(named)));
+    let name = held.map_or_else(|| plain(named), |held| held.name.clone());
     given.insert("name".into(), name.into());
     let text = given.remove(TEXT);
     let its_text = text.is_some();
@@ -1356,7 +1449,11 @@ async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot, expanded: 
         node.insert("rev".into(), match at.by { By::Client(Some(rev)) => rev.to_owned(), _ => now }.into());
     }
     let id = held.map(|held| held.id.clone());
-    let unnamed = unnamed(args.given.get("fields"), read.written.boxes.iter().map(|held| held.name.as_str()).chain(id.is_none().then_some(name.as_str())));
+    let mut unnamed = unnamed(args.given.get("fields"), read.written.boxes.iter().map(|held| held.name.as_str()).chain(id.is_none().then_some(name.as_str())));
+    if let Some(words) = args.given.get("fields").and_then(|fields| fields.get("prompt")?.as_str()) {
+        let pictures = read.written.boxes.iter().filter(|held| name_key(&held.name) != name_key(&name) && nodes::view(held, &read.lock, folder).kind == "image");
+        unnamed.extend(plainly_named(words, pictures.map(|held| held.name.as_str())).map(|said| format!("\n{said}")));
+    }
     drop(read);
     let worked = apply::worked(at.api, at.project, &Apply { nodes: Map::from_iter([(name.clone(), Value::Object(node))]), ..Apply::default() }).await?;
     // The box it was worked out on, which its write holds for: a person may have changed it since `read`.

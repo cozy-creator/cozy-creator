@@ -18,3 +18,7 @@
 # `block_sparse_merge_pooled_kernel`, `block_sparse_merge_kernel`, `attention_int8_mma_kernel`,
 # `quantize_activations_kernel`, `attention_fp8_tcgen05_kernel`) now achieve 0B spills across all 8 SMs (`cr-414`).
 svdquant_gemm_kernel=4
+
+# CUB's radix sort as it comes with the CUDA toolkit, on sm_80 only (0B elsewhere): one of its kernels keeps 28B aside. `moe_gemm_int8_mma.cu`
+# sorts a mixture's picks with it (`cr-805`).
+DeviceRadixSortDownsweepKernel=28

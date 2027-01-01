@@ -740,14 +740,12 @@ fn allocate_arena_from_byte_lens(
     })
 }
 
-/// Hardware VRAM, cap, bandwidth, and compute-overlap hints driving lookahead residency planning.
+/// The room on the card that residency planning goes by.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HardwareBudget {
     pub usable_vram_bytes: u64,
     pub vram_cap_bytes: Option<u64>,
-    pub pcie_h2d_gbps: f64,
     pub steps: usize,
-    pub block_compute_ms_hint: f64,
 }
 
 impl HardwareBudget {
@@ -758,14 +756,6 @@ impl HardwareBudget {
             Some(cap) => self.usable_vram_bytes.min(cap),
             None => self.usable_vram_bytes,
         }
-    }
-
-    fn transfer_ms(&self, bytes: u64) -> f64 {
-        if bytes == 0 || self.pcie_h2d_gbps <= 0.0 || !self.pcie_h2d_gbps.is_finite() {
-            return 0.0;
-        }
-        // 1 GB/s = 1e9 B/s = 1e6 B/ms.
-        (bytes as f64) / (self.pcie_h2d_gbps * 1_000_000.0)
     }
 }
 
@@ -937,7 +927,6 @@ pub struct CompiledPlan {
     pub vmm_reservations: Vec<VmmReservation>,
     pub bytes_moved_per_step: u64,
     pub warm_request_bytes_moved: u64,
-    pub estimated_transfer_stall_ms: f64,
     pub peak_total_vram_bytes: u64,
     /// The graph's blocks that are copied in every step, in the order they run.
     pub streamed_blocks: Vec<usize>,
@@ -2288,15 +2277,13 @@ fn build_compiled_plan(
     ulysses_plan: &UlyssesGraphPlan,
     tiles: Option<&[RowTile]>,
 ) -> Result<CompiledPlan, PlanError> {
-    let num_blocks = graph.blocks.len();
     let mut streamed_blocks = staying_order(blocks).split_off(resident_blocks);
     streamed_blocks.sort_unstable();
     let steps = hw_budget.steps.max(1) as u64;
     let tile_multiplier = tiles.map_or(1u64, |t| t.len().max(1) as u64);
 
-    // 1. Compute exact memory-movement and uncovered transfer stall metrics.
+    // 1. Count the bytes moved.
     let mut bytes_moved_per_step: u64 = 0;
-    let mut estimated_transfer_stall_ms: f64 = 0.0;
 
     for &idx in &streamed_blocks {
         let block_moved = checked_mul_u64(
@@ -2309,23 +2296,6 @@ fn build_compiled_plan(
             block_moved,
             "streamed block bytes per step",
         )?;
-        let xfer_ms = hw_budget.transfer_ms(block_moved);
-        let overlap_ms = match mode {
-            ResidencyMode::FullResident => xfer_ms,
-            ResidencyMode::PartialResidentPin { .. } => {
-                // The card computes the blocks between two streamed ones while the next is copied.
-                hw_budget.block_compute_ms_hint.max(0.0) * num_blocks as f64 / streamed_blocks.len() as f64
-            }
-            ResidencyMode::FullDoubleBuffered { .. } => {
-                if idx == 0 {
-                    0.0 // Cold start for block 0 on step 0.
-                } else {
-                    hw_budget.block_compute_ms_hint.max(0.0)
-                }
-            }
-            ResidencyMode::SingleSlot | ResidencyMode::ActivationStriped { .. } => 0.0,
-        };
-        estimated_transfer_stall_ms += (xfer_ms - overlap_ms).max(0.0);
     }
 
     // Account for any explicit WeightH2D ops declared directly in the graph.
@@ -2362,7 +2332,6 @@ fn build_compiled_plan(
             tile_io_bytes,
             "bytes moved per step + tiled IO",
         )?;
-        estimated_transfer_stall_ms += hw_budget.transfer_ms(tile_io_bytes);
     }
 
     let warm_request_bytes_moved = checked_mul_u64(
@@ -2514,7 +2483,6 @@ fn build_compiled_plan(
         vmm_reservations,
         bytes_moved_per_step,
         warm_request_bytes_moved,
-        estimated_transfer_stall_ms,
         peak_total_vram_bytes,
         streamed_blocks,
         ring_slots,
@@ -2632,7 +2600,7 @@ fn emit_two_stream_schedule(
     }
 
     let mut explicit_slots: BTreeMap<SlotId, ExplicitSlotState> = BTreeMap::new();
-    let mut active_streamed_block: Option<(BlockId, SlotRef, EventId, usize)> = None;
+    let mut active_streamed_block: Option<(BlockId, SlotRef, EventId)> = None;
 
     for (node_idx, node) in graph.nodes.iter().enumerate() {
         let choice = &arena.kernel_choices[node_idx];
@@ -2724,13 +2692,38 @@ fn emit_two_stream_schedule(
             }
             OpKind::BlockEnter(block_id) => {
                 if let Some(plan) = streamed_blocks.get(block_id) {
+                    // Copied into the slot of one before. The thread that launches the card's work waits here until that has left it, so
+                    // all that the card can compute meanwhile is launched already.
+                    if let Some(left) = plan.at.checked_sub(ring_slots).map(|at| &streamed_blocks[&graph.blocks[streamed[at]].id]) {
+                        let block = &graph.blocks[streamed[plan.at]];
+                        schedule.push(ScheduleOp::WaitCopyFree {
+                            stream: StreamKind::Copy,
+                            event: left.free_event,
+                            slot: left.slot_ref,
+                        });
+                        schedule.push(ScheduleOp::WeightH2D {
+                            stream: StreamKind::Copy,
+                            node_id: None,
+                            block: Some(block.id),
+                            weights: block.weights.clone(),
+                            inputs: graph.block_takes(streamed[plan.at]),
+                            slot: plan.slot_ref,
+                            bytes: copied_bytes(graph, streamed[plan.at]),
+                        });
+                        schedule.push(ScheduleOp::SignalCopyReady {
+                            stream: StreamKind::Copy,
+                            event: plan.ready_event,
+                            slot: plan.slot_ref,
+                        });
+                        last_copy_ready_event = Some(plan.ready_event);
+                    }
                     schedule.push(ScheduleOp::WaitCopyReady {
                         stream: StreamKind::Compute,
                         event: plan.ready_event,
                         slot: plan.slot_ref,
                     });
                     active_streamed_block =
-                        Some((*block_id, plan.slot_ref, plan.free_event, plan.at));
+                        Some((*block_id, plan.slot_ref, plan.free_event));
                 }
                 schedule.push(ScheduleOp::ComputeNode {
                     stream: StreamKind::Compute,
@@ -2752,7 +2745,7 @@ fn emit_two_stream_schedule(
                     workspace_slice: None,
                     weight_slot: None,
                 });
-                if let Some((active_id, slot_ref, free_ev, at)) = active_streamed_block {
+                if let Some((active_id, slot_ref, free_ev)) = active_streamed_block {
                     if active_id == *block_id {
                         schedule.push(ScheduleOp::SignalCopyFree {
                             stream: StreamKind::Compute,
@@ -2760,32 +2753,6 @@ fn emit_two_stream_schedule(
                             slot: slot_ref,
                         });
                         active_streamed_block = None;
-
-                        // The slot is free for the streamed block that is next to use it.
-                        if let Some(&next) = streamed.get(at + ring_slots) {
-                            let next_block = &graph.blocks[next];
-                            let next_plan = &streamed_blocks[&next_block.id];
-                            schedule.push(ScheduleOp::WaitCopyFree {
-                                stream: StreamKind::Copy,
-                                event: free_ev,
-                                slot: slot_ref,
-                            });
-                            schedule.push(ScheduleOp::WeightH2D {
-                                stream: StreamKind::Copy,
-                                node_id: None,
-                                block: Some(next_block.id),
-                                weights: next_block.weights.clone(),
-                                inputs: graph.block_takes(next),
-                                slot: next_plan.slot_ref,
-                                bytes: copied_bytes(graph, next),
-                            });
-                            schedule.push(ScheduleOp::SignalCopyReady {
-                                stream: StreamKind::Copy,
-                                event: next_plan.ready_event,
-                                slot: next_plan.slot_ref,
-                            });
-                            last_copy_ready_event = Some(next_plan.ready_event);
-                        }
                     }
                 }
             }
@@ -2828,7 +2795,7 @@ fn emit_two_stream_schedule(
                 let weight_slot = if let Some(slot_id) = matched_explicit_slot {
                     explicit_slots.get(&slot_id).map(|s| s.slot_ref)
                 } else if !node_weights.is_empty() {
-                    active_streamed_block.map(|(_, slot_ref, _, _)| slot_ref)
+                    active_streamed_block.map(|(_, slot_ref, _)| slot_ref)
                 } else {
                     None
                 };
@@ -3336,9 +3303,7 @@ mod host_ram_tier_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let [arena, .., outputs] = resident_step_bytes(&g, &ladder).unwrap();
@@ -3353,9 +3318,7 @@ mod host_ram_tier_tests {
         let mk_budget = |usable: u64, cap: Option<u64>| HardwareBudget {
             usable_vram_bytes: usable,
             vram_cap_bytes: cap,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
 
         // Zero cap, zero FFN working set, or rows < 128 always return 1.

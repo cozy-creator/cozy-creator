@@ -275,6 +275,66 @@ async fn undo_of_closing_a_draft_covers_none_of_its_words() {
     }
 }
 
+/// What was written in a draft is undone in that one, whichever is open by then, and the box goes on saying what it does. What was changed there since stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_goes_back_in_the_draft_that_was_written_in() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "a red fox", "aspect_ratio": "1:1" } })).await;
+    page.put("Performer", "a", 1, true, "a red fox").await;
+    page.put("Performer", "b", 2, false, "a lighthouse").await;
+    let state = || {
+        let drafts = project.folder.reading_boxes(|written| list(written.get("Performer").unwrap())).unwrap();
+        let of = |fields: &Map<String, Value>| [&fields["prompt"], fields.get("aspect_ratio").unwrap_or(&Value::Null)].map(|said| said.as_str().unwrap_or("-").to_owned());
+        let closed = drafts.iter().find(|draft| !draft.active).unwrap();
+        (of(&says(&project, "Performer").1), closed.id.clone(), of(&closed.fields))
+    };
+    let is = |says: [&str; 2], id: &str, closed: [&str; 2]| (says.map(str::to_owned), id.to_owned(), closed.map(str::to_owned));
+    let last = async || {
+        let read: Value = page.http.get(format!("{}/history?limit=1", page.at)).send().await.unwrap().json().await.unwrap();
+        read["entries"][0]["id"].as_str().unwrap().to_owned()
+    };
+    let steps = async |way: &str, entry: &str| page.http.post(format!("{}/history/{way}", page.at)).json(&json!({ "entry": entry })).send().await.unwrap().status().as_u16();
+    let opens = async |id: &str| drop(page.patch(&format!("assets/Performer/drafts/{id}"), json!({ "active": true })).await);
+
+    // Written while it wasn't open. The other window goes there and back.
+    page.patch("assets/Performer/drafts/b", json!({ "fields": { "prompt": "a lighthouse at dusk", "aspect_ratio": "16:9" } })).await;
+    let closed = last().await;
+    opens("b").await;
+    opens("a").await;
+    assert_eq!(steps("undo", &closed).await, 200);
+    assert_eq!(state(), is(["a red fox", "1:1"], "b", ["a lighthouse", "-"]));
+    assert_eq!(steps("redo", &closed).await, 200);
+    assert_eq!(state(), is(["a red fox", "1:1"], "b", ["a lighthouse at dusk", "16:9"]));
+    // It's open by now: then its words are the box's.
+    opens("b").await;
+    assert_eq!(steps("undo", &closed).await, 200);
+    assert_eq!(state(), is(["a lighthouse", "-"], "a", ["a red fox", "1:1"]));
+    // And redone once it's closed again.
+    opens("a").await;
+    assert_eq!(steps("redo", &closed).await, 200);
+    assert_eq!(state(), is(["a red fox", "1:1"], "b", ["a lighthouse at dusk", "16:9"]));
+
+    // Written while it was open, undone once it's closed.
+    opens("b").await;
+    page.patch("assets/Performer", json!({ "fields": { "prompt": "a lighthouse in fog", "aspect_ratio": "4:3" } })).await;
+    let open = last().await;
+    opens("a").await;
+    assert_eq!(steps("undo", &open).await, 200);
+    assert_eq!(state(), is(["a red fox", "1:1"], "b", ["a lighthouse at dusk", "16:9"]));
+    assert_eq!(steps("redo", &open).await, 200);
+    assert_eq!(state(), is(["a red fox", "1:1"], "b", ["a lighthouse in fog", "4:3"]));
+
+    // Written anew since, it's refused, as one that's named goes back whole or not at all.
+    page.patch("assets/Performer/drafts/b", json!({ "fields": { "prompt": "two brass lamps" } })).await;
+    assert_eq!((steps("undo", &open).await, steps("undo", &closed).await), (409, 409));
+    assert_eq!(state(), is(["a red fox", "1:1"], "b", ["two brass lamps", "4:3"]));
+    page.delete("assets/Performer/drafts/b").await;
+    assert_eq!(steps("undo", &closed).await, 409);
+    assert_eq!(says(&project, "Performer").1, *picture("a red fox", "1:1").as_object().unwrap());
+}
+
 /// Several drafts of several boxes are one act and one Undo, or none if one is refused. What a person was writing stays, open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn several_drafts_are_one_step() {
@@ -285,8 +345,8 @@ async fn several_drafts_are_one_step() {
     page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "Mine, half wr" } })).await;
     let one = |name: &str, words: &str, open| DraftWrite { name: name.into(), tool: Some("fixture/image".into()), fields: Map::from_iter([("prompt".into(), json!(words))]), from: Some("answer-1".into()), open, ..Default::default() };
     let by_chat = |writes: Vec<DraftWrite>| {
-        let project = project.clone();
-        async move { super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&project, &writes) }).await }
+        let (api, project) = (api.clone(), project.clone());
+        async move { super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&api, &project, &writes) }).await }
     };
 
     assert!(by_chat(vec![one("Ferry", "A ferry", true), one("Nowhere", "x", false)]).await.is_err());
@@ -306,6 +366,29 @@ async fn several_drafts_are_one_step() {
     assert_eq!(says(&project, "Performer").1["prompt"], "Mine, half wr");
 }
 
+/// A chat writes a draft while the person has another one open and has typed on in it, or writes that one itself. Undo of its step takes back what it wrote,
+/// and leaves what they typed, also where they closed theirs meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_of_a_chats_draft_keeps_what_was_typed_in_the_open_one() {
+    for (writes, closes) in [("b", false), ("b", true), ("a", false), ("a", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let page = Page::of(&api, &project.id).await;
+        page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "a red fox" } })).await;
+        page.put("Performer", "a", 1, true, "a red fox").await;
+        let typed = "a red fox at dusk, in the rain";
+        page.patch("assets/Performer", json!({ "fields": { "prompt": typed } })).await;
+        let write_one = DraftWrite { name: "Performer".into(), id: Some(writes.into()), tool: Some("fixture/image".into()), fields: Map::from_iter([("prompt".into(), json!("a lighthouse"))]), ..Default::default() };
+        super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&api, &project, &[write_one]) }).await.unwrap();
+        let read: Value = page.http.get(format!("{}/history?limit=1", page.at)).send().await.unwrap().json().await.unwrap();
+        if closes { page.patch("assets/Performer/drafts/a", json!({ "active": false })).await; }
+        page.post("history/undo", json!({ "entry": read["entries"][0]["id"] })).await;
+        let drafts = page.drafts("Performer").await.1;
+        let words = if closes { drafts.iter().find(|(id, ..)| id == "a").unwrap().2.clone() } else { says(&project, "Performer").1["prompt"].as_str().unwrap().to_owned() };
+        assert_eq!((words.as_str(), drafts.len()), (typed, 1), "wrote {writes}, closed: {closes}: {drafts:?}");
+    }
+}
+
 /// Undo of what the assistant wrote takes its drafts whole: with what they were rewritten to since. One that a person wrote on in stays, whole too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undo_takes_a_draft_whole_or_leaves_it() {
@@ -314,7 +397,7 @@ async fn undo_takes_a_draft_whole_or_leaves_it() {
     let page = Page::of(&api, &project.id).await;
     let one = |words: &str| DraftWrite { name: "Performer".into(), tool: Some("fixture/image".into()), fields: Map::from_iter([("prompt".into(), json!(words))]), ..Default::default() };
     let writes = [one("At night"), one("At noon")];
-    let ids = super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&project, &writes) }).await.unwrap();
+    let ids = super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&api, &project, &writes) }).await.unwrap();
     let put = async |id: &str, words: &str, more: Value| {
         let mut fields = json!({ "prompt": words });
         fields.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -338,7 +421,7 @@ async fn undo_mixes_no_open_draft_with_the_one_before() {
         let page = Page::of(&api, &project.id).await;
         page.patch("assets/Performer", json!({ "tool": "fixture/image", "fields": { "prompt": "Mine", "steps": 4 } })).await;
         let write_one = DraftWrite { name: "Performer".into(), tool: Some("fixture/image".into()), fields: Map::from_iter([("prompt".into(), json!("A ferry at night"))]), open: true, ..Default::default() };
-        super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&project, &[write_one]) }).await.unwrap();
+        super::super::history::as_chat("Assistant", "chat:1".into(), async { write(&api, &project, &[write_one]) }).await.unwrap();
         let chats = {
             let said: Value = page.http.get(format!("{}/history?limit=5", page.at)).send().await.unwrap().json().await.unwrap();
             said["entries"].as_array().unwrap().iter().find(|entry| entry["words"].as_str().unwrap().contains("draft")).unwrap_or_else(|| panic!("{said}"))["id"].clone()

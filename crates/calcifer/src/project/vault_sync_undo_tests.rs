@@ -373,6 +373,8 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
             written.stamp_vocab();
             lock.files.insert(photo.clone(), folder::File { path: format!("files/{hex}.jpg"), ext: ".jpg".into(), row: true, ..Default::default() });
         });
+        let lamp = write_media(&f.a, "png", b"a lamp");
+        edit(&f.a, |lock, _| drop(lock.files.insert(format!("sha256:{lamp}"), folder::File { path: format!("files/{lamp}.png"), ext: ".png".into(), row: true, ..Default::default() })));
         f.replicas().await;
         let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
         let here = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.jpg")).exists();
@@ -389,6 +391,9 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
             }
         };
         ok("POST", &a, "assets", json!({"name": "actor", "exact": true, "kind": "image", "fields": with})).await;
+        // A take that was made with it says so, and keeps nothing of it.
+        ok("POST", &a, "assets", json!({"name": "clip", "exact": true, "kind": "image"})).await;
+        a.0.folder.update_lock(|lock| lock.asset_mut("clip", "image").list(crate::project::deleted_tests::made_with(&photo))).unwrap();
         synced([&a, &b, &a]).await;
         if on_b != "nothing" {
             ok("POST", &b, "assets", json!({"name": "two", "exact": true, "kind": "image", "fields": with})).await;
@@ -413,6 +418,48 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
         // What the other computer has, it keeps.
         assert_eq!([here(&f.a), here(&f.b), here(&c)], [names, true, names], "on B: {on_b}");
     }
+}
+
+/// A chat names a picture whose box was deleted for good on A. It doesn't come back to A from B, nor reach a clone, and both say of it that it's gone.
+/// B says it too as soon as its own file is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chats_picture_deleted_for_good_stays_gone_after_a_sync() {
+    use crate::project::{now_ms, purge};
+    let f = Fixture::new().await;
+    let hex = write_media(&f.a, "png", b"a face");
+    let face = format!("sha256:{hex}");
+    edit(&f.a, |lock, written| {
+        written.stamp_vocab();
+        lock.files.insert(face.clone(), folder::File { path: format!("files/{hex}.png"), ext: ".png".into(), row: true, ..Default::default() });
+    });
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    for made in [json!({"name": "actor", "exact": true, "kind": "image"}), json!({"name": "chat", "exact": true, "kind": "text", "fields": {"text": "Words."}})] {
+        let (status, said) = ask("POST", &a, "assets", made).await;
+        assert_eq!(status, 201, "{said}");
+    }
+    a.0.folder.update_lock(|lock| {
+        lock.asset_mut("actor", "image").list(folder::Version { number: 1, files: [("image".to_owned(), face.clone())].into(), ..Default::default() });
+        let prompt = json!({"text": "Who is <actor>?", "references": [{"key": "actor", "type": "image", "file": face}]});
+        lock.asset_mut("chat", "text").list(folder::Version { number: 1, turn: Some(crate::project::chat::Turn { prompt, ..Default::default() }), ..Default::default() });
+    }).unwrap();
+    let at = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.png"));
+    let gone = |held: &folder::Folder| {
+        let lock = held.lock().unwrap();
+        held.gone(&lock, lock.assets.values().flat_map(folder::Asset::seen)).unwrap().contains(&face)
+    };
+    for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+    assert!(at(&f.a).exists() && at(&f.b).exists() && !gone(&a.0.folder) && !gone(&b.0.folder));
+
+    assert!(ask("DELETE", &a, "assets/actor", Value::Null).await.0 < 300);
+    purge::purge(&a.0.folder, now_ms() + purge::window_ms() + 1).unwrap();
+    for of in [&a, &b, &a] { f.sync_open(&of.1, &of.0).await.unwrap(); }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    assert!(!at(&f.a).exists() && !at(&c).exists());
+    assert!(gone(&a.0.folder) && gone(&folder::Folder::at(&c)));
+    if at(&f.b).exists() { std::fs::remove_file(at(&f.b)).unwrap(); }
+    assert!(gone(&folder::Folder::at(&f.b)));
 }
 
 /// An older entry asked for by its id takes no later edit with it: it goes back whole, or is refused until its turn.
@@ -843,6 +890,23 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
         assert!(field == "character" || changed["etag"] != same["etag"] && changed["was"] == same["etag"], "{case}: {changed}");
     }
     }
+}
+
+/// An Edit's draft with a timeline that isn't right can be put right while it's closed, and opened then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_timeline_in_a_draft_can_be_put_right() {
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| { written.added("cut", "cozy/edit", json!({"tracks": [{"clips": []}]}).as_object().unwrap()).unwrap(); });
+    let a = calcifer(&f, "ca", &f.a).await;
+    let wrong = json!({"tracks": [{"clips": [{"clip": "<a>", "gain": 0.3}]}]});
+    let right = json!({"tracks": [{"clips": [{"clip": "<a>"}]}]});
+    assert_eq!(ask("PUT", &a, "assets/cut/drafts/other", json!({"tool": "cozy/edit", "fields": {"timeline": wrong}})).await.0, 200);
+    let opens = async || ask("PATCH", &a, "assets/cut/drafts/other", json!({"active": true})).await;
+    assert_ne!(opens().await.0, 200);
+    let (status, said) = ask("PATCH", &a, "assets/cut/drafts/other", json!({"fields": {"timeline": right}})).await;
+    assert_eq!((status, &serde_json::from_str::<Value>(&said).unwrap()["fields"]["timeline"]), (200, &right));
+    let (status, said) = opens().await;
+    assert_eq!(status, 200, "{said}");
 }
 
 /// A save made on what a page read before the draft was there is that draft's all the same: what the box said then was another draft's.

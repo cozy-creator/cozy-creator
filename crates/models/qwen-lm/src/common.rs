@@ -337,6 +337,7 @@ pub(crate) fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, d: usize, c: &MoeConfig) ->
                 score: RouterScore::Softmax,
                 renorm: c.renorm,
                 combine: DType::F32,
+                ..Router::default()
             },
             keys: MoeKeys {
                 router: "ffn_gate_inp".to_owned(),
@@ -346,6 +347,7 @@ pub(crate) fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, d: usize, c: &MoeConfig) ->
                 up_proj: up_proj.to_owned(),
                 down_proj: down_proj.to_owned(),
                 packed_experts: packed,
+                pick_bias: None,
             },
         },
     )?;

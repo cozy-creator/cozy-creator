@@ -34,9 +34,7 @@ fn default_budget() -> HardwareBudget {
     HardwareBudget {
         usable_vram_bytes: 16 * 1024 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 5.0,
     }
 }
 
@@ -1053,9 +1051,7 @@ fn birefnet_full_graph_binds_cuda_plans_on_sm89_and_sm120() {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
             let ladder =

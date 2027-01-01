@@ -12,7 +12,7 @@ use super::{
 use super::vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault};
 use crate::{api::{Api, follow_tests::{accept_run, lose, say}}, store::RunJournal as _};
 
-const TOOL: &str = "qwen3/write";
+pub(super) const TOOL: &str = "qwen3/write";
 
 /// A project with a chat box, its composer holding `fields`' prompt.
 pub(super) async fn chat_in(root: &std::path::Path, fields: Value) -> (Arc<Api>, Arc<Project>) {

@@ -41,6 +41,9 @@ export interface FocusReferenceItem {
   clickable: boolean
 }
 
+/** Whether one of them is a sound, or a video, which may have one. */
+export const givesSound = (refs: readonly FocusReferenceItem[]) => refs.some(({ kind }) => kind === "video" || kind === "audio")
+
 /** Per-take provenance override used when viewing a landed (rendered or failed) take in Focus mode. */
 export interface TakeReferencesOverride {
   /** True while the take's persisted snapshot is loading or unavailable (returns `[]` rather than stale draft refs). */
@@ -110,6 +113,7 @@ const NON_REFERENCE_TAKE_KEYS = new Set<string>([
   "lora",
   "loras",
   "seed",
+  "pickup",
   "rewriter",
   "aspect_ratio",
   "megapixels",

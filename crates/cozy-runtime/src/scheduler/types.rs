@@ -331,6 +331,10 @@ pub enum Event {
         gpus: Vec<GpuDeviceInfo>,
         topology: PairwiseTopology,
         host_budget_limit_bytes: u64,
+        /// When true (`--gpu-arbiter-socket`), GPUs boot unleased with zero permanent workers
+        /// spawned until an external lease is granted.
+        #[serde(default)]
+        external_lease_required: bool,
     },
     WorkerRegistered {
         gpu: PhysicalGpuId,
@@ -380,6 +384,10 @@ pub enum Event {
         warm_models: Vec<String>,
     },
     SubmitJob(JobSpec),
+    /// More of `scope`'s interactive jobs come one after another: between two of them their GPU stays free of less urgent work, until
+    /// `HoldClosed`.
+    HoldOpened { hold: u64, scope: ScopeId },
+    HoldClosed { hold: u64 },
     /// The folder in memory that runs' files are kept in has room for `bytes`.
     FilesRoom { bytes: u64 },
     /// A run without a GPU keeps files of `bytes` in memory from now on.

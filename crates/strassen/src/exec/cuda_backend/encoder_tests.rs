@@ -125,7 +125,7 @@ fn every_plan_of_an_encoder_makes_the_same_bits_on_a_card() {
         eprintln!("[skip] every_plan_of_an_encoder_makes_the_same_bits_on_a_card: no CUDA GPU");
         return;
     };
-    let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+    let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, steps: 1 };
     for (quantized, norms, rows) in kinds() {
         let store = weights(quantized, norms);
         let graph = encoder(rows, &store);

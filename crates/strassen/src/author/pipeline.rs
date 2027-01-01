@@ -556,9 +556,7 @@ mod streaming_policy_tests {
             HardwareBudget {
                 usable_vram_bytes: 30 * gib,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 16.0,
                 steps: 1,
-                block_compute_ms_hint: 1.0,
             },
         )
         .with_streaming_block_threshold_bytes(6 * gib);

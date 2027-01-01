@@ -61,39 +61,6 @@
   border: 1px solid var(--line2);
   border-radius: var(--round2);
 }
-.assistant-looked {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: fit-content;
-  max-width: 100%;
-  margin: 0 0 7px 6px;
-  padding: 2px 4px 2px 10px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ember) 15%, var(--panel));
-  font-size: 0.9em;
-}
-.assistant-looked span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.assistant-looked .icon {
-  width: 13px;
-  height: 13px;
-}
-.assistant-looked button {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-}
-.assistant-looked button:hover {
-  background: var(--tint2);
-}
 .assistant-talk .chat-composer {
   padding: 5px 5px 5px 14px;
   border-radius: 24px;
@@ -114,9 +81,6 @@
 @container (height < 320px) {
   .assistant-foot {
     padding: 4px 8px 8px;
-  }
-  .assistant-looked {
-    margin-bottom: 4px;
   }
 }
 /* The round frame is the field's. */

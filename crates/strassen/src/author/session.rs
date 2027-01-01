@@ -4,7 +4,7 @@
 //! Ordinary model code NEVER constructs an `AuthorSession` or touches `CudaExecBackend` or
 //! `HardwareBudget` — workers own `AuthorSession` behind [`crate::author::Request`] and
 //! [`ComputeHost`], keyed strictly by structural [`GraphFingerprint`] + discrete quantized VRAM
-//! & bandwidth buckets + target under a bounded LRU plan cache.
+//! buckets + target under a bounded LRU plan cache.
 //!
 //! Strictly `#![forbid(unsafe_code)]`.
 
@@ -186,26 +186,14 @@ fn bucket_vram_bytes(bytes: u64) -> u64 {
     }
 }
 
-/// Quantize PCIe H2D bandwidth into coarse 8 GB/s tiers so small measurement drift (e.g.
-/// `0.000001` GB/s) maps to the exact same executable key (`cr-444` Standards #2, `cache.rs`).
-#[inline]
-fn bucket_pcie_gbps(gbps: f64) -> u32 {
-    if !gbps.is_finite() || gbps <= 0.0 {
-        0
-    } else {
-        (gbps.clamp(0.0, 1024.0) / 8.0).round() as u32
-    }
-}
-
 /// Structural executable cache key (`cr-434` §6, `cr-444` Standards #2): keyed strictly by
-/// recorded [`GraphFingerprint`], discrete quantized VRAM/bandwidth buckets, and execution target.
-/// Deliberately omits raw float bandwidth jitter, `steps`, and `block_compute_ms_hint`.
+/// recorded [`GraphFingerprint`], discrete quantized VRAM buckets, and execution target.
+/// Deliberately omits `steps`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ExecutableKey {
     fingerprint: GraphFingerprint,
     usable_vram_bucket: u64,
     vram_cap_bucket: Option<u64>,
-    pcie_bandwidth_tier: u32,
     streaming_threshold: Option<u64>,
     target: TargetInfo,
 }
@@ -221,7 +209,6 @@ impl ExecutableKey {
             fingerprint,
             usable_vram_bucket: bucket_vram_bytes(b.usable_vram_bytes),
             vram_cap_bucket: b.vram_cap_bytes.map(bucket_vram_bytes),
-            pcie_bandwidth_tier: bucket_pcie_gbps(b.pcie_h2d_gbps),
             streaming_threshold,
             target,
         }
@@ -2983,13 +2970,11 @@ mod tests {
         }
     }
 
-    fn make_spec(i: u64, bandwidth: f64, steps: usize) -> RequestSpec {
+    fn make_spec(i: u64, steps: usize) -> RequestSpec {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: bandwidth,
             steps,
-            block_compute_ms_hint: 1.0,
         };
         RequestSpec::new(i, OperationId::new("test", "advance"), budget)
     }
@@ -3000,7 +2985,7 @@ mod tests {
     fn a_step_counts_the_fewest_experts_before_the_models_first_and_after_it() {
         use crate::exec::expert_slots::tests::{graph, mixture};
         let store = mixture();
-        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 1));
         s.rebind_weights(Arc::clone(&store));
         let whole = graph(&store, 1);
         let first = s.step_bytes(&whole, None, u64::MAX).unwrap();
@@ -3064,7 +3049,7 @@ mod tests {
     fn keys_and_values_dont_take_the_second_slot() {
         static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (graph, kept, store) = blocks_that_read_kept_rows(6);
-        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2000));
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 2000));
         session.rebind_weights(store);
         let ram = varena::PinnedHostBudget::with_limit(48 << 20);
         ram.asks_idle(|_, _| _ = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -3097,7 +3082,7 @@ mod tests {
     fn both_ways_of_a_step_are_tried_whole_before_it_goes_finer() {
         let (graph, kept, store) = blocks_that_read_kept_rows(2);
         for ram_to_travel in [true, false] {
-            let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+            let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 1));
             session.rebind_weights(store.clone());
             let tensors = [(); 4].map(|()| session.backend_mut().import_tensor(kept.clone(), &vec![0; 4 << 20]).unwrap());
             let x = vec![0; 4 << 20];
@@ -3149,7 +3134,7 @@ mod tests {
         })
         .unwrap();
         let session = |limit: u64| {
-            let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+            let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 1));
             session.rebind_weights(store.clone());
             session.spec.hw_budget.usable_vram_bytes = limit;
             session.backend_mut().config_mut().oom_limit_bytes = Some(limit);
@@ -3196,7 +3181,7 @@ mod tests {
         let (graph, kept, store) = blocks_that_read_kept_rows(2);
         assert_eq!(graph.travels.len(), 4);
 
-        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 1));
         session.rebind_weights(store);
         let whole = session.plans_that_fit(&graph, StepsOwn::default()).unwrap().0;
         assert_eq!(whole.graph.nodes.len(), graph.nodes.len());
@@ -3244,7 +3229,7 @@ mod tests {
             })
             .unwrap()
         });
-        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 1));
         session.rebind_weights(store);
         let ladder = Arc::clone(&session.resolve_compiled(&graph).unwrap().0);
         let peaks = [ladder.ladder.peak(0), ladder.ladder.peak(ladder.ladder.last())];
@@ -3600,7 +3585,7 @@ mod tests {
             })
         })
         .unwrap();
-        let mut spec = make_spec(1, 25.0, 1);
+        let mut spec = make_spec(1, 1);
         spec.hw_budget.usable_vram_bytes = 1 << 30;
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
         session.rebind_weights(store);
@@ -3635,7 +3620,7 @@ mod tests {
     fn a_network_goes_in_parts_only_where_its_caller_says_so() {
         use crate::exec::parts::tests::{Size, graph};
         let (graph, store) = graph(crate::DType::F32, Size { channels: 64, frames: 9, rows: 64, wide: 32 });
-        let mut spec = make_spec(1, 25.0, 1);
+        let mut spec = make_spec(1, 1);
         spec.hw_budget.usable_vram_bytes = 1 << 30;
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
         session.rebind_weights(store);
@@ -3656,7 +3641,7 @@ mod tests {
     fn what_no_step_can_have_isnt_counted_as_room() {
         use crate::exec::parts::tests::{Size, graph};
         let (graph, store) = graph(crate::DType::F32, Size { channels: 4, frames: 5, rows: 256, wide: 128 });
-        let mut spec = make_spec(1, 25.0, 1);
+        let mut spec = make_spec(1, 1);
         spec.hw_budget.usable_vram_bytes = 1 << 30;
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
         session.rebind_weights(store);
@@ -3679,7 +3664,7 @@ mod tests {
         use crate::exec::parts::tests::{Size, graph};
         // Plans count whole pages of 2 MiB, so its values have to be larger than that.
         let (graph, store) = graph(crate::DType::F32, Size { channels: 4, frames: 5, rows: 256, wide: 128 });
-        let mut spec = make_spec(1, 25.0, 1);
+        let mut spec = make_spec(1, 1);
         spec.hw_budget.usable_vram_bytes = 1 << 30;
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
         session.rebind_weights(store);
@@ -3745,12 +3730,12 @@ mod tests {
     }
 
     #[test]
-    fn bandwidth_drift_and_step_changes_do_not_explode_plan_cache_and_lru_caps_entries() {
-        let run = |drift: f64| {
-            let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
+    fn step_changes_do_not_explode_plan_cache_and_lru_caps_entries() {
+        {
+            let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 2));
             s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
             for i in 1..=64 {
-                s.set_request_spec(make_spec(i, 25.0 + i as f64 * drift, (i as usize) + 1));
+                s.set_request_spec(make_spec(i, (i as usize) + 1));
                 let mut h = SessionRequestHost::new(&mut s);
                 with_request(&mut h, |r| {
                     let x = ready(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
@@ -3758,18 +3743,11 @@ mod tests {
                     ready(r.advance(&mut slot, &(), |ops, t, ()| ops.scale(t, 1.0))).unwrap();
                 });
             }
-            s.cached_plan_count()
-        };
-        let fixed = run(0.0);
-        let drift = run(0.000_001);
-        assert_eq!(fixed, 1);
-        assert_eq!(
-            drift, fixed,
-            "tiny bandwidth drift and varying steps must not create one retained plan per request"
-        );
+            assert_eq!(s.cached_plan_count(), 1, "varying steps must not create one retained plan per request");
+        }
 
         // Verify LRU entry bound caps distinct graphs strictly at `max_entries`.
-        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 1));
         s.set_plan_cache_limits(3, DEFAULT_PLAN_CACHE_MAX_BYTES);
         s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         for scale in [1.0_f32, 2.0, 3.0, 4.0, 5.0] {
@@ -3919,7 +3897,7 @@ mod tests {
 
     #[test]
     fn execute_bound_with_parent_clamps_start_tier_and_retries_after_locked_parent_drain() {
-        let mut parent = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        let mut parent = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 1));
         parent.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         let populate_parent_arena = |p: &mut AuthorSession| {
             let mut h = SessionRequestHost::new(p);
@@ -3940,7 +3918,7 @@ mod tests {
                 &vec![0u8; 256],
             )
             .unwrap();
-        let mut child = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(2, 25.0, 1));
+        let mut child = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(2, 1));
         child.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         {
             let parent_cap = parent.encoder_parent();
@@ -3994,7 +3972,7 @@ mod tests {
         use crate::DType;
         use crate::yield_gate::{StepYieldGate, YieldWaitOutcome};
 
-        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 2));
         let store = Arc::new(CheckpointWeightStore::new());
         let w_vals = vec![2.0_f32; 1024];
         let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -4063,7 +4041,7 @@ mod tests {
             DEFAULT_PLAN_CACHE_MAX_BYTES >= 128 * 1024 * 1024,
             "default plan cache byte cap must fit multi-phase DiT + VAE plans concurrently"
         );
-        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 8));
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 8));
         s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         let phases = [1.0_f32, 2.0, 3.0, 4.0]; // Dense DiT, Sparse DiT, Video VAE, Audio VAE
         for round in 0..2 {
@@ -4095,7 +4073,7 @@ mod tests {
         use crate::yield_gate::StepYieldGate;
 
         // 1. Single-GPU: Continue -> YieldNow -> last-step guard -> cancel precedence -> state handed over.
-        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 4));
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 4));
         s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         let gate = StepYieldGate::new_arc();
         let payload = b"cr497-compact-checkpoint-bytes";
@@ -4139,7 +4117,7 @@ mod tests {
 
         // 2. Resumed host exposes exact bytes via `Request::resume_checkpoint()` and
         //    cancellation takes strict precedence over `request_clean_yield()`.
-        let cancel_spec = make_spec(2, 25.0, 4);
+        let cancel_spec = make_spec(2, 4);
         let cancel_tok = cancel_spec.cancel_token();
         let mut s_res = AuthorSession::new(Engine::cpu(SmArch::Sm120), cancel_spec);
         s_res.rebind_weights(Arc::new(CheckpointWeightStore::new()));
@@ -4183,8 +4161,8 @@ mod tests {
         let g_r1 = StepYieldGate::new_arc();
         // Case A: rank 0 requests yield, follower does NOT -> BOTH agree YieldNow.
         g_r0.request_clean_yield();
-        let mut sr0 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(10, 25.0, 4));
-        let mut sr1 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(11, 25.0, 4));
+        let mut sr0 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(10, 4));
+        let mut sr1 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(11, 4));
         sr0.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         sr1.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         let dec0 = {
@@ -4242,7 +4220,7 @@ mod tests {
         let init_vals = [1.25_f32, -0.75, 0.5, 2.0];
 
         let expected = {
-            let mut s_full = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(20, 25.0, 5));
+            let mut s_full = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(20, 5));
             s_full.rebind_weights(Arc::new(CheckpointWeightStore::new()));
             let mut h = SessionRequestHost::new(&mut s_full);
             with_request(&mut h, |r| {
@@ -4258,7 +4236,7 @@ mod tests {
         let gate_s = StepYieldGate::new_arc();
         let gate_trigger = Arc::clone(&gate_s);
         let (paused_lat, next_step, total_steps) = {
-            let mut s_p1 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(21, 25.0, 5));
+            let mut s_p1 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(21, 5));
             s_p1.rebind_weights(Arc::new(CheckpointWeightStore::new()));
             let mut h = SessionRequestHost::new(&mut s_p1)
                 .with_yield_gate(Arc::clone(&gate_s))
@@ -4289,7 +4267,7 @@ mod tests {
         assert_eq!((next_step, total_steps), (2, 5));
 
         let resumed = {
-            let mut s_p2 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(22, 25.0, 5));
+            let mut s_p2 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(22, 5));
             s_p2.rebind_weights(Arc::new(CheckpointWeightStore::new()));
             let mut h = SessionRequestHost::new(&mut s_p2);
             with_request(&mut h, |r| {
@@ -4319,7 +4297,7 @@ mod tests {
         let init_a = [0.5_f32, 3.0];
 
         let (exp_v, exp_a) = {
-            let mut sf = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(23, 25.0, 4));
+            let mut sf = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(23, 4));
             sf.rebind_weights(Arc::new(CheckpointWeightStore::new()));
             let mut h = SessionRequestHost::new(&mut sf);
             with_request(&mut h, |r| {
@@ -4339,7 +4317,7 @@ mod tests {
         let gate_ms = StepYieldGate::new_arc();
         let gate_ms_trig = Arc::clone(&gate_ms);
         let (pv, pa, ms_next, ms_total) = {
-            let mut sp1 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(24, 25.0, 4));
+            let mut sp1 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(24, 4));
             sp1.rebind_weights(Arc::new(CheckpointWeightStore::new()));
             let mut h = SessionRequestHost::new(&mut sp1)
                 .with_yield_gate(Arc::clone(&gate_ms))
@@ -4381,7 +4359,7 @@ mod tests {
         .unwrap()
         .with_progress_stage(Some("denoising"));
         let (res_v, res_a) = {
-            let mut sp2 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(25, 25.0, 4));
+            let mut sp2 = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(25, 4));
             sp2.rebind_weights(Arc::new(CheckpointWeightStore::new()));
             let mut h = SessionRequestHost::new(&mut sp2);
             with_request(&mut h, |r| {
@@ -4411,7 +4389,7 @@ mod tests {
             crate::author::PredictionKind::Velocity,
         )
         .unwrap();
-        let mut s_refuse = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(26, 25.0, 4));
+        let mut s_refuse = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(26, 4));
         s_refuse.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         let mut h_refuse = SessionRequestHost::new(&mut s_refuse);
         with_request(&mut h_refuse, |r| {

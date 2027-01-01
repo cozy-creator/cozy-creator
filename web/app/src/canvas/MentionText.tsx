@@ -1,5 +1,6 @@
 import { type ClipboardEvent, type KeyboardEvent, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { useFocusLayer } from "./FocusFrame"
 import type { Tool, ToolField, Unused } from "../api/calcifer"
 import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
@@ -19,7 +20,7 @@ import { chipWords, isEditPlate, mentionsIn, slotDisplayLabel, slotFieldFor, wit
 import { paintTriggers, takesWords, typedIn, unpaint, useTriggers } from "./triggers"
 import { UNSUPPORTED, UnsupportedNote, usable } from "./Unsupported"
 import { isSelf, mentionFrom, NO_BARE_SELF } from "./versions"
-import { carried } from "./words"
+import { carried, selectedIn } from "./words"
 
 /** A character span `[start, end)` in what the box says as plain text (`read(box)`). */
 interface TextSpan {
@@ -652,9 +653,11 @@ export function MentionText({
       lastTextRef.current = current
       return
     }
-    // Typed in, and what it says moved under the caret (another's words merged in): the caret stays where it was in the words.
+    // Typed in, and what it says moved under the caret (another's words merged in): the caret stays where it was in the words, and what's selected
+    // stays selected. As a caret alone, what's typed next would stand beside the words it was to replace.
     const said = focused ? current : null
     const at = said === null ? null : caretIn(el)
+    const picked = said === null ? null : selectionOffsets(el)
     el.replaceChildren(...nodes)
     const after = read(el)
     lastTextRef.current = after
@@ -671,10 +674,12 @@ export function MentionText({
     }
     if (at !== null && said !== null) {
       const targetAt = typing ? at : carried(said, value, at)
-      caretAt(el, targetAt)
+      const still = picked && picked.anchor !== picked.focus ? (typing ? picked : selectedIn(said, value, picked)) : null
+      if (still) selectOffsets(el, still.anchor, still.focus)
+      else caretAt(el, targetAt)
       const selection = document.getSelection()
       caret.current = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null
-      lastSelectionRef.current = { anchor: targetAt, focus: targetAt }
+      lastSelectionRef.current = still ?? { anchor: targetAt, focus: targetAt }
       return
     }
     // What it pointed into is gone: a name dropped now goes at the end.
@@ -1691,6 +1696,9 @@ export function MentionText({
 function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string; asset: string; unused: Unused[]; pictures: boolean; onRange(old: string, now: string): void }) {
   const store = useCanvasStore()
   const said = store.mentionOf(name, asset)
+  // The line of the frame is the clip's that's changed; another's stands with the words.
+  const line = useFocusLayer()?.part
+  const part = isEditMention(name) ? line : undefined
   useElement(said?.name ?? baseOf(name))
   const shown = store.fileOf(name, asset)
   // Words go in as words (xs-204): no picture of them.
@@ -1701,11 +1709,12 @@ function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string
     const fps = shown.fps ?? FPS
     const frames = framesIn(shown, fps)
     const range = rangeOf(name)
-    return (
+    const clip = (
       <span className="mention-clip" title={name}>
         <ClipRange sha256={shown.sha256} frames={frames} fps={fps} from={range?.from ?? 0} to={range?.to ?? frames} width={240} label={baseOf(name)} onSet={(from, to) => onRange(name, ranged(rawBaseOf(name), from, to, frames))} />
       </span>
     )
+    return part ? createPortal(clip, part) : clip
   }
   if (!pictures) return null
   return (

@@ -9,7 +9,7 @@ import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, type Installing, useInstalling, useRewriter, useWaitsOn, waitingWords } from "../panels/machines/activity"
 import { rentingWords } from "../panels/machines/words"
 import { ordinal } from "../panels/format"
-import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
+import { attemptWords, byteProgress, bytesKind, partOf, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
 import { isRenderAsked, isRenderCanceling, type NodeRecord } from "./CanvasStore"
 import { lookupTool } from "./autoRoute"
@@ -230,7 +230,7 @@ function faceNow(seen: Seen): Face {
   // and its drawer say.
   if (waiting) return face("queued", waitFor(run.waiting))
   if (progress?.stage || progress?.total) {
-    const { words, count } = stageParts(progress, run.display_label || undefined)
+    const { words, count } = partOf(run) ? { words: `${partOf(run)},`, count: stageParts(progress).count } : stageParts(progress, run.display_label || undefined)
     // Paused, it waits for GPUs others have (cl-1707).
     const paused = phaseOf(progress.stage) === "paused"
     const phase = paused ? "queued" : bytesKind(progress) === "download" ? "download" : /install/i.test(progress.stage) ? "install" : "work"

@@ -268,9 +268,9 @@ impl User<'_> {
         Ok(listed["runs"].as_array().into_iter().flatten().map(|run| (text(run, "name"), state(run))).collect())
     }
 
-    /// Its own packages: `echo`, `spin` and `wrong`, and `paint`.
+    /// Its own packages: `echo`, `spin`, `long` and `wrong`, and `paint`.
     pub(super) fn packages(&self) -> Result<(), JourneyError> {
-        self.package(include_str!("echo.wat"), &[("echo", "input", "str"), ("spin", "input", "str"), ("wrong", "input", "{ asset = \"image\" }")])?;
+        self.package(include_str!("echo.wat"), &[("echo", "input", "str"), ("spin", "input", "str"), ("long", "input", "str"), ("wrong", "input", "{ asset = \"image\" }")])?;
         self.package(include_str!("paint.wat"), &[("paint", "image", "{ asset = \"image\" }")])
     }
 

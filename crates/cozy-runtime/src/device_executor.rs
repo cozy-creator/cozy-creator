@@ -1660,15 +1660,44 @@ impl DeviceExecutor {
         self.parts().end()
     }
 
+    /// Ends the executor gracefully: closes its IPC channel (sending EOF so the worker can tear
+    /// down CUDA contexts and exit cleanly), waits up to `grace` for self-exit, escalates to
+    /// `SIGKILL` if still alive, and reaps the full process group before returning.
+    ///
+    /// Returns `Ok(Ended)` ONLY when the OS proves the worker and its process group exited and
+    /// were reaped; returns `Err` (e.g. `Stuck` in uninterruptible kernel D-state) if exit cannot
+    /// be proven.
+    pub(crate) fn terminate_gracefully(mut self, grace: Duration) -> io::Result<Ended> {
+        self.parts().end_with_grace(Some(grace))
+    }
+
     /// Ends the executor while capturing the final stderr tail AFTER process exit and BEFORE any
     /// ephemeral log cleanup deletes `stderr.log` (`P1-1`).
-    pub(crate) fn terminate_with_stderr(mut self, from_offset: u64) -> (io::Result<Ended>, String) {
+    pub(crate) fn terminate_with_stderr(self, from_offset: u64) -> (io::Result<Ended>, String) {
+        self.terminate_with_stderr_inner(from_offset, None)
+    }
+
+    /// Gracefully ends the executor (IPC EOF -> bounded wait `grace` -> `SIGKILL` escalation ->
+    /// full group reap) while capturing the final stderr tail before ephemeral cleanup.
+    pub(crate) fn terminate_gracefully_with_stderr(
+        self,
+        from_offset: u64,
+        grace: Duration,
+    ) -> (io::Result<Ended>, String) {
+        self.terminate_with_stderr_inner(from_offset, Some(grace))
+    }
+
+    fn terminate_with_stderr_inner(
+        mut self,
+        from_offset: u64,
+        grace: Option<Duration>,
+    ) -> (io::Result<Ended>, String) {
         let root = self.root.clone();
         let log_from = self.log_from.max(from_offset);
         let call_log = self.call_log.clone();
         let mut ending = self.parts();
         let ephemeral = ending.ephemeral_root.take();
-        let ended = ending.end();
+        let ended = ending.end_with_grace(grace);
         let stderr_path = root.join("stderr.log");
         let stderr_tail = match &call_log {
             Some(log) if log.exists() => crate::process::tail_from(log, 0, crate::triage::MAX_STDERR),
@@ -1768,7 +1797,11 @@ struct Ending {
     ephemeral_root: Option<PathBuf>,
 }
 impl Ending {
-    fn end(mut self) -> io::Result<Ended> {
+    fn end(self) -> io::Result<Ended> {
+        self.end_with_grace(None)
+    }
+
+    fn end_with_grace(mut self, grace: Option<Duration>) -> io::Result<Ended> {
         let exact = match &self.exact {
             Ok(exact) => exact,
             Err(error) => {
@@ -1779,7 +1812,24 @@ impl Ending {
                 )));
             }
         };
-        let _ = exact.kill();
+        let exited_gracefully = match grace {
+            Some(limit) if !limit.is_zero() => match exact.wait_for(limit) {
+                Ok(true) => true,
+                Ok(false) => {
+                    tracing::warn!(
+                        pid = exact.birth().pid,
+                        grace_ms = limit.as_millis() as u64,
+                        "GPU worker did not exit cleanly after IPC EOF; escalating to SIGKILL"
+                    );
+                    false
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        if !exited_gracefully {
+            let _ = exact.kill();
+        }
         // Followers stay in the leader's group and are ended too.
         let ended = match reap_group(exact, self.child.take()) {
             Ok(ended) => ended,

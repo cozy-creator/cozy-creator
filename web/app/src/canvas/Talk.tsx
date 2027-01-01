@@ -1,7 +1,9 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useQuery } from "@tanstack/react-query"
 import { useConnection } from "../app/Connection"
 import type { Called, ErrorBody, MessageNow, Question, Returned, RunEvent, SummaryNow, SumNow } from "../api/calcifer"
 import { holdThinking } from "../api/events"
+import { projectQuery } from "../api/queries"
 import { plain } from "../panels/common"
 import { follow } from "../panels/follow"
 import { settled } from "../panels/runs/words"
@@ -135,6 +137,14 @@ export function Calls({ calls, onReturn }: { calls: readonly Called[]; onReturn?
   )
 }
 
+/** A file as a chat shows it, or that it was deleted for good since (cl-1967). */
+function Shown({ sha256, width }: { sha256: string; width: number }) {
+  const { client, stream } = useConnection()
+  const id = useCanvasStore().projectId
+  const { data: deleted } = useQuery({ ...projectQuery(client, stream, id ?? ""), enabled: Boolean(id), select: (state) => state.deleted_files?.includes(sha256) })
+  return deleted ? <span className="media-note">Deleted</span> : <Thumb sha256={sha256} cardWidth={width} exact />
+}
+
 /** What was asked: its words, each mention a chip, and the files it mentions as they were sent. */
 export function Asked({ name, asked }: { name: string; asked: Pick<Question, "text" | "files" | "cut"> }) {
   const toolFields = useCanvasStore().toolFieldsOf(name)
@@ -142,7 +152,7 @@ export function Asked({ name, asked }: { name: string; asked: Pick<Question, "te
     <div className="chat-asked">
       {asked.files?.length ? (
         <div className="chat-files">
-          {asked.files.map((sha256, at) => <Thumb key={`${sha256}:${at}`} sha256={sha256} cardWidth={160} exact />)}
+          {asked.files.map((sha256, at) => <Shown key={`${sha256}:${at}`} sha256={sha256} width={160} />)}
         </div>
       ) : null}
       <p>
@@ -176,7 +186,7 @@ export function Summary({ text, unseen = [], shortOfRam }: SummaryNow & { shortO
     <Aside line={line} text={text} summary>
       {unseen.length > 0 && (
         <ul className="chat-unseen" aria-label="What the model no longer sees">
-          {unseen.map((file) => <li key={file.sha256}><Thumb sha256={file.sha256} cardWidth={72} exact />{file.name}</li>)}
+          {unseen.map((file) => <li key={file.sha256}><Shown sha256={file.sha256} width={72} />{file.name}</li>)}
         </ul>
       )}
     </Aside>
@@ -212,14 +222,22 @@ export function Waits({ name, message, first, onSend, onChange, onBack }: { name
   )
 }
 
-export function Failed({ name, failure }: { name: string; failure: ErrorBody }) {
+export function Failed({ name, failure, children }: { name: string; failure: ErrorBody; children?: ReactNode }) {
   const said = formatRenderFailure(name, failure)
   return (
     <div className="chat-failed" role="alert">
       <p>{failure.message}</p>
       {said.remedy && <p className="muted">{said.remedy}</p>}
+      {children}
     </div>
   )
+}
+
+/** What answer `turn` asked and nobody has answered, while the talk went on: each with its buttons, as long as that stands. */
+export function OpenAsks({ name, view, turn, saying }: { name: string; view: NodeRecord; turn: Turn; saying?: string }) {
+  return view.asset?.work?.map(({ answer, asks, open }) => open && asks && answer === turn.id && (
+    <Asks key={asks.call} name={name} answer={answer} asks={asks} saying={saying === answer} changed={view.ui.asksAgain === asks.call} />
+  ))
 }
 
 /** What goes on at the end of the talk `said`: the answer being written, or what its calls do. */
@@ -229,7 +247,7 @@ export function useTalk(name: string, view: NodeRecord, said: Turn[]) {
   const last = said.at(-1)
   const live = last?.live ? last : undefined
   // Between two of its answers, Calcifer does what the last one calls for, or waits for a word on what it asks (cl-1486).
-  const work = view.asset?.work?.find((one) => said.some((turn) => turn.id === one.answer))
+  const work = view.asset?.work?.find((one) => !one.open && said.some((turn) => turn.id === one.answer))
   // Older messages summed up ahead of the next question, which needn't wait for that unless it wouldn't fit.
   const sum = view.asset?.sums?.find((one) => one.answer && one.answer !== live?.summing?.answer && said.some((turn) => turn.id === one.answer))
   const endWork = (answer: string) => {
@@ -295,6 +313,7 @@ export function Answer({ talk, said, index, before, busy, onGoOn, children }: {
       {answer && <Markdown text={answer} />}
       {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
       {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} saying={saying === working.answer} changed={view.ui.asksAgain === working.asks.call} />}
+      <OpenAsks name={name} view={view} turn={turn} saying={saying} />
       {children}
       {turn === live && !answer && !thought && (talk.stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} shortOfRam={before?.shortOfRam} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
       {turn === live && talk.warning && <p className="chat-note" role="status">{talk.warning}</p>}

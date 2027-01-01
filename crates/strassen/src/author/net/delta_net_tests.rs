@@ -135,9 +135,7 @@ fn planned(layer: Layer, rows: usize, copies: bool) -> (OpGraph, CompiledPlan) {
     let budget = HardwareBudget {
         usable_vram_bytes: 512 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     let plan = compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &budget, |_, _| Ok(0))
         .unwrap()

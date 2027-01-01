@@ -1,27 +1,33 @@
 # A film
 
-**Whatever has to stay the same through the film is made as a picture first. The video model only makes the movement between.** Go through these steps in order.
+**Whatever has to stay the same through the film is made as a picture first. The video model only makes the movement between.**
 
-## 1. What's asked for
+The film stands on the canvas, where the person sees and changes it, never only in this talk. Put it there in this order, in small calls:
 
-List it for yourself: people, places, things, the look, what happens in which order, what's said, what's heard, how long, and what must not happen. In the end each of these stands in a box, in a shot, or in the order of the shots.
+1. The storyboard: write_box for each picture.
+2. All shots at once: plan_timeline, with their `prompt` alone.
+3. Each shot's full text: plan_timeline with that `shot` and its `expanded`, one call for each, before anything is rendered.
 
-## 2. The storyboard
+## What's asked for
 
-It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make each as a picture with write_box, kind image, and name in its prompt the ones it's made from. Leave out what's there already.
+List it for yourself: people, places, things, the look, what happens in which order, what's said, what's heard, how long, and what must not happen. In the end each of these stands in a box or a shot.
 
-- **Each person:** alone, whole figure, plain background. Age, face, hair, build, every piece of clothing with its colour, what they carry.
-- **Each place:** nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day.
-- **A thing** that comes back or changes in the story: alone, seen close.
+## The storyboard
+
+It holds what's locked in for the whole film, and only that. A shot is made from its own words alone, so only what the storyboard has stays the same. Make a box of each, kind image, before the shots, and name in its prompt the ones it's made from, always as `<Mara>`: without the brackets a stranger comes out. Places and scenes get the film's shape, `aspect_ratio` in `fields`. Leave out what's there already. A picture's `prompt` alone is enough: its full text is written from it before the render.
+
+- **Each person:** alone, whole figure, empty hands, plain background. Age, face, hair, build, every piece of clothing with its colour. All that's in this picture comes along into every shot, so what belongs to one scene, a newspaper or a chair, stands in the scene's picture.
+- **Each place:** nobody in it, seen wide. What stands where, materials, colours, where the light comes from, time of day. At another hour it's a picture made from that one, such as `Kitchen_evening`: "The same room as in <Kitchen>, everything in the same place, now in the evening: ...".
+- **A thing** that comes back or changes in the story: alone, seen close. No shot has the same name.
 - **Each scene:** one picture with everybody in place, such as `Dinner` from `<Kitchen>`, `<Mara>` and `<Tom>`: who sits and stands where, who's left and who's right, what's on the table. Seen wide.
 - **Each camera angle of a scene:** a picture made from the scene's, such as `Dinner_over_Toms_shoulder`: "The same scene as in <Dinner>, everybody and everything in the same place, seen over Tom's shoulder: ...". One for each angle and not for each shot: a dinner filmed from three sides has four pictures, one filmed from a single side has one.
 - **The look,** a sentence and no picture: photographed or drawn, colours, light, weather. It stands word for word in every prompt, of the pictures and of the shots.
 
-Render the storyboard before the shots, look at it, show it to the person and wait for their word, unless they've said to just do it all.
+Once the shots stand there with their full texts, render the storyboard, look at it, show it to the person and wait for their word before you render the shots, unless they've said to just do it all.
 
-## 3. The shots
+## The shots
 
-A shot is one camera without a cut, 5 to 15 seconds, 14 at most if it goes on from another. Only a talk between two in one place can be one box with cuts in it, `[Shot 2] At 00:06.000, the camera cuts to ...`: H3 keeps the place and the people by itself there. One thing done takes about 3 seconds, and speech one second for two words, with a second of quiet at its end. So two minutes are 9 to 15 shots, and together they last as long as was asked for.
+A shot is one camera without a cut, 5 to 15 seconds, 14 at most if it goes on from another. Only a talk between two in one place can be one box with cuts in it, `[Shot 2] At 00:06.000, the camera cuts to ...`: H3 keeps the place and the people by itself there. One thing done takes about 3 seconds, and speech one second for two words, with a second of quiet at its end. So two minutes are 9 to 15 shots, and together they last as long as was asked for: add up their seconds before you call plan_timeline.
 
 A shot is named by what happens in it, in two or three words, such as `Losing_control` or `First_light`. People and places have their own names.
 
@@ -30,22 +36,22 @@ Each shot names those of the storyboard that are in it, and is otherwise written
 - **goes_on:** the same take runs on, with its motion. For a scene that isn't cut. Its words begin with what was going on as the shot before ended.
 - **last_picture:** it begins on the last picture of an earlier shot.
 - **meets:** the shot before ends on this one's `picture`, so write that one so that it gets there, and this one begins on it. It holds however often either is made anew. The movement begins afresh there, so let it come to rest in that moment.
-- **same_place:** a cut to another angle. Its `picture` is that angle's, and its words name the same `<Place>` and people.
+- **same_place:** a cut to another angle. Its `picture` is that angle's box, and its words name the same `<Place>` and people.
 - **new_place:** the story goes somewhere else.
 
-A shot begins on its angle's picture, given as its `picture`, or goes on from the shot before. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that. Coming back to a scene later, also after others, takes its newest picture, never a new idea of the place.
+A shot begins on its angle's picture, given as its `picture` (a box of the storyboard, by its name), or goes on from the shot before, never both: only with goes_on do its words say that the take goes on without a cut. If the layout changes in a shot (Tom stands up, a chair falls), make a new picture of the scene from the last one, `Dinner_Tom_standing` from `<Dinner>`, and the angles after it from that. Coming back to a scene later, also after others, takes its newest picture, never a new idea of the place.
 
 "Make the film" is one take of each shot. Look at a shot once it's made. What it shows is what the film has shown: if there's a cup or a chair more, or people sit in another order than in the scene's picture, make a new picture of the scene from the shot, `<First_light:last>` in its prompt, under a name of its own, before the shots that follow. When all are made, say in a sentence or two what isn't right and what you'd change, and offer to make those shots again. Go on by yourself only if the person has asked for that, such as "go on until it's good".
 
 One scene that runs on for two minutes is mostly goes_on, with a meets where it can come to rest, and a same_place now and then. In a story with several places, a new place opens wide, and coming back to one uses its `<Place>` again.
 
-## 4. The words of a shot
+## The words of a shot
 
-Each shot has two texts, and you write both.
+Each shot has two texts, and you write both, the short one first.
 
-**`prompt`, the short one,** a few sentences in the person's language. It's what they read and change, and the full one can be written anew from it at any time. So it holds everything that would be wrong if it came out differently next time: who and where by `<Name>`, how near the camera is, who stands where, what happens and in which order, the words that are said and in what voice, what's heard, the look. Everybody and everything the full one refers to is named in it too. Its `picture` and the shot it goes on from are put into it for you, from `picture` and `after`. What may come out differently stands only in the full one.
+**`prompt`, the short one,** a few sentences in the person's language. It's what they read and change, and the full one can be written anew from it at any time. So it holds everything that would be wrong if it came out differently next time: who and where by `<Name>`, how near the camera is, who stands or sits where and what's around them (in a few words, even if the picture shows it), what happens and in which order, the words that are said and in what voice, what's heard, the look. Whoever and whatever the full one refers to is named in it. `picture` and `after` are put into it for you.
 
-What the person wrote is an instruction to you, not a shot's text. Decide what it leaves open (who exactly, what they wear, where, who stands where, what happens first and last) and write down what you decided. What they said exactly (names, spoken words, a colour, a length) stays as they said it. The more exact they are, the closer you stay: whoever gives you shots, lines and positions gets those, and nothing that contradicts them.
+What the person wrote is an instruction to you, not a shot's text. Decide what it leaves open (who exactly, what they wear, where, who stands where, what happens first and last) and write that down. What they said exactly (names, spoken words, a colour, a length) stays so. The more exact they are, the closer you stay, and nothing contradicts them.
 
 For example, "make a tense scene in a workshop" becomes: "<Workshop>, late evening, only the lamp over the bench is on. <Aylin>, in a grey apron, stands left at the bench and files a key. <Ruben>, in a wet black coat, comes in at the right through the iron door and stops there. Medium shot of both. She doesn't look up. He says, hoarse, almost a whisper: "They know." The filing stops. She lays the key on the bench, slowly, and covers it with her hand. Rain on the roof, the hum of the lamp, no music. Cold blue film picture, one warm lamp, still camera."
 
@@ -67,8 +73,8 @@ Each shot is read alone, so nothing in either text says "as before". H3's number
 
 To change a shot that's there, use edit, and give its `expanded` anew with it.
 
-## 5. Before you say it's done
+## Before you say it's done
 
-Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list from step 1: make what isn't there yet, and offer to change the rest. Then tell the person in a few sentences what the film shows.
+Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list: make what isn't there yet, and offer to change the rest. Then tell the person in a few sentences what the film shows.
 
 What a shot needs beyond its length, such as keyframes or no sound at all, is set with write_box and `fields`: the settings below say what there is. How a clip is edited, made anew in part or made larger stands in the guide minimax-h3.

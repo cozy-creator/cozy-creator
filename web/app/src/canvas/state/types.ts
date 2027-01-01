@@ -30,6 +30,8 @@ export interface GlimpseFrame {
 
 /** What goes with one render: a pickup, its take's id, and optional new rental: its card, count and agreed price. */
 export interface Also {
+  /** The draft it's made of. */
+  readonly draft?: string
   readonly characterLook?: string
   readonly videoShot?: string
   readonly videoSpan?: string
@@ -194,6 +196,15 @@ export type RenderOverlay =
       readonly suppressedTakes: ReadonlySet<string>
     }
 
+export interface TimelinePlace {
+  readonly clip: number | null
+  /** The row that clip is in, from the lowest. */
+  readonly row: number | null
+  readonly frame: number
+  readonly zoom: number
+  readonly left: number
+}
+
 /** Purely local UI flags and non-optimistic server status metadata for a card. */
 export interface NodeUiState {
   readonly linked?: Standing | "failed"
@@ -229,10 +240,8 @@ export interface NodeUiState {
   readonly directorDraftPasted?: Pasted
   /** Target shot ID requested when jumping from a `Chat` diff chip back to the `Video` tab. */
   readonly focusedShotId?: string
-  /** The Timeline it was opened from, until Focus leaves it. */
-  readonly backTo?: NodeId
-  /** A Timeline's: where it was as one of its shots was opened. */
-  readonly leftAt?: { readonly clip: number; readonly frame: number }
+  /** A Timeline's: the clip picked, the playhead, the zoom and how far it was scrolled as Focus left it. */
+  readonly leftAt?: TimelinePlace
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string
   readonly aspect?: number
@@ -264,7 +273,12 @@ export interface NodeRecord {
   readonly id: NodeId
   readonly localName: string
   readonly serverName: string | null
+  /** Its row, as the draft says that's written in here. */
   readonly serverAsset?: Asset
+  /** The draft whose words it shows: the one written in here, or else the one the box says. */
+  readonly says?: string
+  /** The one written in here. */
+  readonly draft?: string
   /** The project document's heads `serverAsset` was read at. */
   readonly serverHeads?: string[]
   readonly serverEntity?: Entity

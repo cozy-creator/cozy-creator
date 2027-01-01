@@ -401,11 +401,9 @@ export interface RewriteOptions {
 export interface RouteOptions {
   kind?: string;
   capability?: string;
-  style?: string;
   model?: string;
   project?: string;
   hub?: string;
-  maxVramGb?: number;
   params?: JsonObject;
   references?: JsonObject[];
   refreshCatalog?: boolean;
@@ -2036,11 +2034,9 @@ export class CozyClient {
     const payload: JsonObject = { prompt };
     if (options.kind !== undefined) payload.kind = options.kind;
     if (options.capability !== undefined) payload.capability = options.capability;
-    if (options.style !== undefined) payload.style = options.style;
     payload.model = options.model ?? "auto";
     if (effectiveProject !== undefined) payload.project = effectiveProject;
     if (options.hub !== undefined) payload.hub = options.hub;
-    if (options.maxVramGb !== undefined) payload.max_vram_gb = options.maxVramGb;
     if (options.params) payload.params = { ...options.params };
     if (options.references && options.references.length > 0) {
       payload.references = options.references.map((r) => ({ ...r }));

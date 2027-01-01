@@ -1363,10 +1363,16 @@ fn unused(used_ms: i64, now: i64) -> String {
     }
 }
 
-/// The machine of `offers` that can't run a job (`Offer::unable`): this computer's first, else one without a GPU for it, else the one
-/// shortest of room. None: each can.
+/// The machine of `offers` that can't run a job (`Offer::unable`): this computer's first, else the one shortest of room. One that has no GPU
+/// at all only if there's no other: it says nothing of why the one that has one can't. None: each can.
 pub(crate) fn unable(offers: &[Offer]) -> Option<&Offer> {
-    offers.iter().filter(|offer| offer.unable()).min_by_key(|offer| (!offer.machine.is_local(), offer.short_bytes))
+    let bare = |offer: &Offer| offer.no_gpu() && !offer.gpu_unusable();
+    offers.iter().filter(|offer| offer.unable()).min_by_key(|offer| (bare(offer), !offer.machine.is_local(), offer.short_bytes))
+}
+
+/// Whether `code` is a refusal of `cant`: no machine can run it as it is now.
+pub(crate) fn cant_run(code: &str) -> bool {
+    matches!(code, "machine_disk_full" | "machine_no_gpu" | "machine_gpu_unusable" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
 }
 
 /// Why `job`'s prompt can't be rewritten on any of its machines for want of room, though it could be made there: it waits as one whose own

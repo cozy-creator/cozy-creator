@@ -2,6 +2,7 @@ import { type CSSProperties, type MouseEvent, type ReactNode, memo, useEffect, u
 import { useRewriterSetting } from "../panels/common"
 import { useSignal } from "../ui/signal"
 import { AssetEdit, InFrame, TextAsset } from "./AssetEdit"
+import type { GoesOnFrom } from "./CanvasStore"
 import { CornerResize } from "./card/CornerResize"
 import { EditTargetBackdrop } from "./card/EditTargetBackdrop"
 import { FocusActions } from "./card/FocusActions"
@@ -16,6 +17,7 @@ import {
   HERE_THUMB,
   resolveInspectedVersion,
   type SavedFramePill,
+  type EditTargetImage,
 } from "./cardViewModel"
 import { ChatCard } from "./ChatCard"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
@@ -24,6 +26,7 @@ import type { CropRect } from "./cropMath"
 import { CropOverlay } from "./CropOverlay"
 import { FailedTakePanel } from "./FailedTakePanel"
 import { FocusFrame } from "./FocusFrame"
+import { SeamPicture } from "./FocusLine"
 import { FocusColumn, useChatBeside } from "./FocusColumn"
 import { FocusReferences } from "./FocusReferences"
 import { FocusSettings } from "./FocusSettings"
@@ -60,6 +63,9 @@ interface CardSurfaceRenderContext {
   readonly clearEditFrame: () => void
   /** At the title's right end. */
   readonly actionsSlot?: HTMLElement | null
+  readonly edited?: EditTargetImage | null
+  /** What it goes on from. */
+  readonly from?: GoesOnFrom
   /** The panel below the frame (cl-1927). */
   readonly below?: ReactNode
 }
@@ -102,6 +108,7 @@ function renderMediaInFrame(
       cropping={options.cropping ?? false}
       under={options.under}
       below={ctx.below}
+      sheet={ctx.vm.editing}
     >
       <>
         <Media view={view} name={name} cardWidth={vm.here ? HERE_THUMB : bodyWidth(view, width)} restWidth={width}>
@@ -212,6 +219,7 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
   image_viewing: (_mode, ctx) => renderMediaInFrame(ctx),
   video_editing: (_mode, ctx) =>
     renderMediaInFrame(ctx, {
+      backdrop: ctx.edited ? <EditTargetBackdrop target={ctx.edited} savedFrame={null} /> : ctx.from ? <SeamPicture from={ctx.from} /> : null,
       showCorner: ctx.vm.showCorner,
       savedFramePill: ctx.vm.savedFramePill,
     }),
@@ -394,6 +402,8 @@ const CardBody = memo(function CardBody({
     applyEditFrame,
     clearEditFrame,
     actionsSlot,
+    edited: vm.surface.kind === "video_editing" && vm.framed ? store.editedVideo(name) : null,
+    from: vm.surface.kind === "video_editing" && vm.framed ? store.goesOnFrom(name)?.film : undefined,
     below: vm.framed && !vm.isCropping ? <FocusSettings name={name} view={view} vm={vm} onToggleCrop={toggleCrop} /> : undefined,
   }
 

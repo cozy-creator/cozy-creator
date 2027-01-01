@@ -43,7 +43,7 @@ __device__ __forceinline__ void build(int8_t* table, const float* codebook, int 
 
 // One thread per 16-group: its 8 code bytes to 16 int8 levels.
 __global__ void w4a8_unpack_kernel(const uint8_t* w, const uint8_t* s, const float* codebook,
-                              int8_t* out, int64_t groups) {
+                              int8_t* out, int64_t groups, uint32_t groups_a_row, int row_step) {
     __shared__ __align__(16) int8_t table[kTable];
     build(table, codebook, blockDim.x);
     __syncthreads();
@@ -52,7 +52,8 @@ __global__ void w4a8_unpack_kernel(const uint8_t* w, const uint8_t* s, const flo
         const uint4 L = *reinterpret_cast<const uint4*>(table + s[i] * 16);
         const uint2 codes = *reinterpret_cast<const uint2*>(w + i * 8);
         const uint2 first = levels(L, codes.x), second = levels(L, codes.y);
-        *reinterpret_cast<uint4*>(out + i * 16) = make_uint4(first.x, first.y, second.x, second.y);
+        const int64_t to = row_step == 1 ? i : i + int64_t(uint32_t(i) / groups_a_row * groups_a_row) * (row_step - 1);
+        *reinterpret_cast<uint4*>(out + to * 16) = make_uint4(first.x, first.y, second.x, second.y);
     }
 }
 
@@ -61,7 +62,8 @@ __global__ void w4a8_unpack_kernel(const uint8_t* w, const uint8_t* s, const flo
 
 extern "C" {
 
-// `w` [n, k/2] codes, the even column in the low nibble; `s` [n, k/16] E4M3 group scales; `codebook` 16 levels; `out` [n, k].
+// `w` [n, k/2] codes, the even column in the low nibble; `s` [n, k/16] E4M3 group scales; `codebook` 16 levels; `out` [n, k], or with
+// `row_step` 2 every other of 2n rows.
 STRASSEN_EXPORT int w4a8_unpack(
     const uint8_t* w,
     const uint8_t* s,
@@ -69,17 +71,19 @@ STRASSEN_EXPORT int w4a8_unpack(
     int8_t* out,
     int n,
     int k,
+    int row_step,
     int sms,
     cudaStream_t stream) {
-    if (n < 8 || (n % 8) != 0 || k < 256 || (k % 256) != 0 || k > 32768 ||
+    if (n < 8 || (n % 8) != 0 || k < 256 || (k % 256) != 0 || k > 32768 || row_step < 1 ||
         (reinterpret_cast<uintptr_t>(w) % 16) != 0 ||
         (reinterpret_cast<uintptr_t>(s) % 4) != 0 ||
         (reinterpret_cast<uintptr_t>(out) % 16) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     const int64_t groups = static_cast<int64_t>(n) * (k / 16);
+    if (row_step > 1 && groups > UINT32_MAX) return static_cast<int>(cudaErrorInvalidValue);
     const int64_t blocks = std::min<int64_t>((groups + 255) / 256, static_cast<int64_t>(sms) * 8);
-    strassen_w4a8::w4a8_unpack_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(w, s, codebook, out, groups);
+    strassen_w4a8::w4a8_unpack_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(w, s, codebook, out, groups, k / 16, row_step);
     return static_cast<int>(cudaGetLastError());
 }
 

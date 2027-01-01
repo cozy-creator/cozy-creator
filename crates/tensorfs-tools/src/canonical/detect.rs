@@ -250,6 +250,12 @@ fn by_keys(
     ]) {
         return Some(COZY_ARCH_SEEDVR2_VAE);
     }
+    if all(&["backbone.vision_backbone.trunk.pos_embed", "transformer.decoder.presence_token.weight", "dot_prod_scoring.hs_proj.weight"]) {
+        return Some(COZY_ARCH_SAM3);
+    }
+    if all(&["maskmem_tpos_enc", "output_valid_embed", "interactivity_no_mem_embed"]) {
+        return Some(COZY_ARCH_SAM3_TRACKER);
+    }
     if comp.tensors.len() == 2 && all(&["positive", "negative"]) {
         return Some(COZY_ARCH_SEEDVR2_CONDITIONING);
     }

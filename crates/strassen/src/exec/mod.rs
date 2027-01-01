@@ -10,7 +10,6 @@ pub mod adapter_cache;
 mod cancel;
 pub(crate) mod copies_ahead;
 pub mod check;
-pub mod cost_profile;
 pub mod cuda_backend;
 mod cuda_bind;
 pub mod delta_net;
@@ -28,6 +27,7 @@ pub mod heads;
 pub mod kernels;
 pub mod kv_cache;
 pub mod metric;
+mod moe_ref;
 pub mod parts;
 pub mod planner;
 pub mod schedule_opt;
@@ -46,12 +46,6 @@ pub use adapter_cache::{
 };
 pub use cancel::with_request_cancellation;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
-pub use cost_profile::{
-    BlockCostEntry, COST_PROFILE_SCHEMA_VERSION, CostProfileSource, CostProfileStore,
-    DEFAULT_BLOCK_GROUP, DEFAULT_EMA_ALPHA, GpuCostProfile, GpuSkuKey, H2dTransferKind,
-    MAX_BLOCK_COMPUTE_MS, MAX_CACHED_FINGERPRINTS, MAX_H2D_GBPS, MIN_BLOCK_COMPUTE_MS,
-    MIN_H2D_GBPS, default_cost_profile_path,
-};
 pub use cuda_backend::{
     BackendWeightInvalidation, CudaExecBackend, LiveBackendConfig, LiveBackendStats,
     LiveExecBackend, TapSink, WeightByteSource,

@@ -354,6 +354,8 @@ export interface LastWord {
   box: string
   /** The box, as Calcifer calls it. */
   name: string
+  /** The draft of it that they were typed in. None: the box itself. */
+  draft?: string
   body: AssetPatch
   /** Its `Idempotency-Key`'s action: the same ask again is the same key, which Calcifer does once. */
   action: string

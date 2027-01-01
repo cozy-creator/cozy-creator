@@ -140,6 +140,47 @@ fn a_chat_is_asked_about_words_in_angle_brackets() {
     });
 }
 
+/// To the project's assistant a box that isn't made yet is a name: nothing is refused, and nothing waits for it. Any other box needs it.
+#[test]
+fn the_assistant_may_be_asked_about_a_box_that_isnt_made() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (page, _) = Page::open(root.path()).await;
+        boxes(&page).await;
+        page.ask("POST", "assistant", json!({"take": super::new_key(), "text": "Hello", "on": ["rental"]})).await;
+        for name in ["assistant", "Talk"] {
+            written(&page, name, "qwen4/write", json!({"prompt": "Use <Mara>, then <Performer>."}));
+        }
+        let doc = super::format::Doc::load(&page.project.folder).unwrap();
+        let waits_for = |name: &str| doc.upstream[doc.find(name).unwrap()].iter().map(|&j| doc.assets[j].name.clone()).collect::<Vec<_>>();
+        assert_eq!((waits_for("assistant"), waits_for("Talk")), (vec!["Performer".to_owned()], vec!["Mara".to_owned(), "Performer".to_owned()]));
+        let stand = doc.stand(&page.project.folder.lock().unwrap());
+        assert_eq!(["assistant", "Talk"].map(|name| stand[doc.find(name).unwrap()].inputs.is_some()), [true, false], "one can be sent, the other waits");
+        assert_eq!(says(&page, "assistant").await, None);
+        assert!(says(&page, "Talk").await.is_some_and(|said| said.contains("Mara has no picture yet")));
+        page.api.down().await.unwrap();
+    });
+}
+
+/// A name written as it's said is no word of the prompt: it's refused with the box it means, or as one that nobody has.
+#[test]
+fn a_name_with_a_space_is_never_left_out_without_a_word() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (page, _) = Page::open(root.path()).await;
+        boxes(&page).await;
+        written(&page, "Post_office", "flux.3-klein/image", json!({"prompt": "A post office", "node_kind": "image"}));
+        written(&page, "Morning", "flux.3-klein/image", json!({"prompt": "<Post office> in the morning", "node_kind": "image"}));
+        assert_eq!(says(&page, "Morning").await.as_deref(), Some("There's no box called Post office. Did you mean <Post_office>?"));
+        assert!(render(&page, &["Morning"]).await.is_err() && nothing_is_queued(&page.project));
+        written(&page, "Morning", "flux.3-klein/image", json!({"prompt": "<Old Tom> in the morning"}));
+        assert_eq!(says(&page, "Morning").await.as_deref(), Some("There's no box called Old Tom. Take it out of the prompt."));
+        written(&page, "Morning", "flux.3-klein/image", json!({"prompt": "The man in <Picture 1>, in the morning"}));
+        assert_eq!(says(&page, "Morning").await, None);
+        page.api.down().await.unwrap();
+    });
+}
+
 /// A shot is bound as it's made: what's said names it.
 #[test]
 fn a_shot_that_names_nothing_says_which_shot() {

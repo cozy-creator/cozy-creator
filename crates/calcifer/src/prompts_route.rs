@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use ::api::{
-    calcifer::project::AutoRouteLora,
+    calcifer::project::{AutoBetter, AutoRouteLora},
     error::{Error, Kind},
 };
 use axum::{
@@ -48,12 +48,9 @@ pub(crate) struct PromptRouteRequest {
     /// Optional target media kind (`"image"`, `"video"`, or `"audio"`).
     #[serde(default)]
     pub(crate) kind: Option<String>,
-    /// Optional capability hint (e.g. `"t2i"`, `"edit"`, `"ref"`, `"t2v"`, `"i2v"`, `"upscale"`).
+    /// Without `kind`, what it says of it: `t2v`, `i2v` and the like make a video, `tts` and `music` audio, anything else a picture.
     #[serde(default)]
     pub(crate) capability: Option<String>,
-    /// Optional style hint (e.g. `"realistic"`, `"anime"`, `"illustration"`, `"typography"`).
-    #[serde(default)]
-    pub(crate) style: Option<String>,
     /// Optional model selection (defaults to `"auto"`).
     #[serde(default)]
     pub(crate) model: Option<String>,
@@ -63,9 +60,6 @@ pub(crate) struct PromptRouteRequest {
     /// Optional Hub origin override.
     #[serde(default)]
     pub(crate) hub: Option<String>,
-    /// Optional VRAM ceiling in GiB for benchmark routing score filtering.
-    #[serde(default)]
-    pub(crate) max_vram_gb: Option<u32>,
     /// Optional explicit user-set parameters (`aspect_ratio`, `megapixels`, `duration`, `seed`).
     #[serde(default)]
     pub(crate) params: Map<String, Value>,
@@ -106,6 +100,9 @@ pub(crate) struct PromptRouteResponse {
     /// Concise rationale for the selected model, checkpoint, and LoRAs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rationale: Option<String>,
+    /// The model that would have suited better, but can't run now or isn't on this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) better: Option<AutoBetter>,
     /// Router model identifier (e.g. Qwen4-35B checkpoint name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) router_model: Option<String>,
@@ -127,6 +124,7 @@ impl PromptRouteResponse {
             positive_prompt: plan.prompt,
             negative_prompt: plan.negative_prompt,
             rationale: plan.provenance.rationale,
+            better: plan.provenance.better,
             router_model: plan.provenance.router_model,
             warnings: plan.provenance.warnings,
         }
@@ -196,8 +194,7 @@ pub(crate) async fn route(
         )));
     }
 
-    let node_kind =
-        infer_kind(asked.kind.as_deref(), asked.capability.as_deref()).map_err(Refusal)?;
+    let node_kind = infer_kind(asked.kind.as_deref(), asked.capability.as_deref()).map_err(Refusal)?;
 
     let project_id = match asked
         .project
@@ -217,7 +214,7 @@ pub(crate) async fn route(
     };
 
     // Its project's choice of machines may be passed over: said with the answer.
-    let passed_over = crate::placement::candidates(&api, &crate::placement::Work::for_project(project_id.as_deref())).map_err(Refusal)?.warnings;
+    let placed = crate::placement::candidates(&api, &crate::placement::Work::for_project(project_id.as_deref())).map_err(Refusal)?;
     let backend = VlmBackend::resolve(&api, project_id.as_deref()).map_err(Refusal)?;
 
     let mentions: Vec<RouteMention> = asked
@@ -253,27 +250,15 @@ pub(crate) async fn route(
         mentions,
         user_params,
         images: Vec::new(),
+        on: placed.machines.clone(),
     };
-
-    let (plan, execution) = crate::router::route_with_api_options(
-        &api,
-        &backend,
-        project_id.as_deref(),
-        asked.hub.as_deref().unwrap_or(""),
-        asked.capability.as_deref(),
-        asked.style.as_deref(),
-        asked.max_vram_gb,
-        input,
-        asked.refresh_catalog,
-        ::api::machine::Priority::Interactive,
-        Default::default(),
-        Some(api.stop_signal()),
-    )
-    .await
-    .map_err(Refusal)?;
+    let hub = asked.hub.as_deref().unwrap_or("");
+    let prepared = crate::router::prepare_route_with_api(&api, project_id.as_deref(), hub, input, asked.refresh_catalog).await.map_err(Refusal)?;
+    let (ranked, execution) = crate::router::route(&backend, &prepared, ::api::machine::Priority::Interactive, Default::default(), Some(api.stop_signal())).await.map_err(Refusal)?;
+    let plan = crate::project::auto::settle(&api, hub, &placed.machines, ranked, None).await;
 
     let mut answer = PromptRouteResponse::new(plan, execution);
-    answer.warnings.extend(passed_over);
+    answer.warnings.extend(placed.warnings);
     Ok(Json(answer))
 }
 
@@ -285,6 +270,7 @@ mod tests {
     fn observed_route_facts_are_top_level_and_missing_evidence_is_omitted() {
         let plan = AutoRoutePlan {
             tool: "sdxl/image".into(),
+            title: "SDXL".into(),
             model_key: "sdxl/image".into(),
             prompt_field: "prompt".into(),
             models_override: None,
@@ -293,6 +279,7 @@ mod tests {
             prompt: "Lighthouse".into(),
             negative_prompt: None,
             provenance: Default::default(),
+            unasked: false,
         };
         let response = |execution| {
             serde_json::to_value(PromptRouteResponse::new(plan.clone(), execution)).unwrap()

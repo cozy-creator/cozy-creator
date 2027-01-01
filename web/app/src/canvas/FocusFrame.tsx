@@ -3,7 +3,7 @@ import { createPortal } from "react-dom"
 import { isControl, isTextInput } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
-import { useChatBeside, useGoesThere } from "./FocusColumn"
+import { useChatBeside, useGoesThere, useHasRoom } from "./FocusColumn"
 import { clampSizeToRoom, type FocusResizeStage } from "./focusResizeMath"
 import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull } from "./FullScreen"
 
@@ -27,8 +27,16 @@ export interface CropStageTransform {
 export interface FocusLayer {
   overlay: HTMLElement | null
   cropBar: HTMLElement | null
-  /** The end of the panel below the frame: null where there's none. */
-  belowEnd: HTMLElement | null
+  /** It has a panel below it. */
+  hangs: boolean
+  /** Its first line, the video's time: its player's bar, or which part of it is changed. */
+  part: HTMLElement | null
+  setPart(line: HTMLElement | null): void
+  /** Below it stands a call that can be opened. */
+  setCalls(calls: boolean): void
+  /** How often somebody has left the words on its sheet. */
+  left: number
+  leave(): void
   scale(): number
   setCropStage(stage: CropStageTransform | null): void
 }
@@ -44,6 +52,12 @@ const GAP = 16
 const BELOW_MOST = 0.5
 /** Narrower than this its rows don't fit: a tall picture's settings are wider than it. */
 const BELOW_LEAST = 560
+/** Opened, the panel leaves this much of the room to a picture, and to a sheet its words and what stands below them, half of the room at most. */
+const ABOVE = 0.42
+const ABOVE_LEAST = 190
+const PILLS = 92
+/** How high the panel is shut, until it has been seen so. */
+const SHUT = 162
 const belowWidth = (frame: number, room: number) => Math.min(room, Math.max(BELOW_LEAST, frame))
 /** Room kept around the frame while cropping: horizontal handle clearance and bottom floating toolbar clearance. */
 const CROP_SIDE_PAD = 28
@@ -64,17 +78,21 @@ const MOST = 8
  *  `zooms` false: a player that's its own control (an Edit's cut, cl-957) is only fitted. `wheelZoom` `"modifier"` requires Ctrl/Meta
  *  (pinch or Ctrl/Cmd+wheel) to zoom so plain wheel scrolling passes through to an enclosing scroll container. `full`: it plays, and goes
  *  full screen (cl-1080), letterboxed on black at its own aspect, what's `under` it over its bottom.
- *  `underIn`: where that is instead while it isn't full screen, a Timeline's bar.
- *  `below`: a panel under the frame and as wide as it (cl-1927). The frame then hangs from the top, has the height the panel leaves, and what's
- *  zoomed in it is seen through it alone. */
-export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, wheelZoom = "always", full: plays = !zooms, cropping = false, under: given, underIn, below, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; wheelZoom?: "always" | "modifier"; full?: boolean; cropping?: boolean; under?: ReactNode; underIn?: HTMLElement | null; below?: ReactNode; children: ReactNode }) {
+ *  `underIn`: where that is instead while it isn't full screen, a Timeline's bar. With a panel `below`, that's its first line.
+ *  `below`: a panel under the frame and as wide as it (cl-1927). Opened (`callOpen`) it takes what the frame leaves: a picture gets smaller as a whole,
+ *  a `sheet` is as high as its words. The frame then hangs from the top, has the height the panel leaves, and what's
+ *  zoomed in it is seen through it alone.
+ *  `side`: what stands beside it but the chat and the takes, a Timeline's assets, as it opens and folds. */
+export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms = true, wheelZoom = "always", full: plays = !zooms, cropping = false, under: given, underIn, below, side, sheet = false, children }: { aspect: number; active?: boolean; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; wheelZoom?: "always" | "modifier"; full?: boolean; cropping?: boolean; under?: ReactNode; underIn?: HTMLElement | null; below?: ReactNode; side?: unknown; /** It holds words being written. */ sheet?: boolean; children: ReactNode }) {
   const zoomable = fitted && zooms && !cropping
   const store = useCanvasStore()
   const element = useRef<HTMLDivElement>(null)
   const stack = useRef<HTMLDivElement>(null)
-  // The assistant's chat takes its place beside it at once, and this gives way.
-  const beside = useChatBeside()
-  useGoesThere(stack, beside)
+  // What opens beside it takes its place at once, and this gives way; what's folded leaves its room to this.
+  const chat = useChatBeside()
+  const takes = useHasRoom(!useSignal(store.takesShut))
+  const sides = `${chat} ${takes} ${side}`
+  useGoesThere(stack, sides)
   const [room, setRoom] = useState({ width: 0, height: 0 })
   const [camera, setCamera] = useState<Camera>({ scale: 1, x: 0, y: 0 })
   const [resizing, setResizing] = useState(false)
@@ -92,7 +110,9 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   const underEl = useRef<HTMLDivElement>(null)
   const belowEl = useRef<HTMLDivElement>(null)
   const [belowHeight, setBelowHeight] = useState(0)
-  const [belowEnd, setBelowEnd] = useState<HTMLDivElement | null>(null)
+  const [part, setPart] = useState<HTMLElement | null>(null)
+  const [left, setLeft] = useState(0)
+  const [calls, setCalls] = useState(false)
   const [overlay, setOverlay] = useState<HTMLDivElement | null>(null)
   const [cropBar, setCropBar] = useState<HTMLDivElement | null>(null)
   const [cropBarHeight, setCropBarHeight] = useState(0)
@@ -100,7 +120,10 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
   const player = plays && canFull()
   const showing = useSignal(fullElement)
   const full = showing !== null && showing === element.current
-  const under = full || underIn === undefined ? given : undefined
+  const hangs = below != null
+  // In the panel below, where there's one: over the picture only full screen.
+  const into = underIn === undefined && hangs ? part : underIn
+  const under = full || into === undefined ? given : undefined
   const [offered, setOffered] = useState(false)
   const offers = useRef(0)
   const offer = useCallback(() => {
@@ -122,12 +145,17 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     room.width > 0 && room.width < 960 ? 124 : CROP_VERTICAL_PAD,
     cropBarHeight > 0 ? cropBarHeight + 28 : 0,
   )
+  const open = useSignal(store.callOpen) && calls && hangs && !full && !cropping
+  const [words, setWords] = useState(0)
+  const above = Math.round(sheet ? Math.max(ABOVE_LEAST, Math.min(room.height / 2, words + PILLS)) : room.height * ABOVE)
   const roomWidth = cropping ? Math.max(0, room.width - CROP_SIDE_PAD) : room.width
-  const hangs = below != null
-  const belowRoom = belowHeight && !full ? belowHeight + GAP : 0
+  const belowRoom = open ? room.height - above : belowHeight && !full ? belowHeight + GAP : 0
   const roomHeight = Math.max(0, room.height - belowRoom - (under && !full ? UNDER : 0) - (cropping && !full ? cropVerticalPad : 0))
-  const fitWidth = fitted && roomWidth && roomHeight ? Math.min(roomWidth, roomHeight * aspect) : roomWidth
-  const fitHeight = fitted && fitWidth ? fitWidth / aspect : roomHeight
+  const loose = open && sheet
+  // As wide as with the panel shut: opened, only what's below it grows.
+  const shut = roomWidth && room.height ? Math.min(roomWidth, Math.max(0, room.height - (belowHeight || SHUT) - GAP) * aspect) : 0
+  const fitWidth = loose ? shut : fitted && roomWidth && roomHeight ? Math.min(roomWidth, roomHeight * aspect) : roomWidth
+  const fitHeight = fitted && fitWidth && !loose ? fitWidth / aspect : roomHeight
   const activeSize = resizing ? liveSize.current : null
   const width = activeSize?.width ?? fitWidth
   const height = activeSize?.height ?? fitHeight
@@ -156,7 +184,21 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     })
   }, [bound])
   const reset = useCallback(() => setCamera({ scale: 1, x: 0, y: 0 }), [])
-  const layer = useMemo<FocusLayer>(() => ({ overlay, cropBar, belowEnd, scale: () => cameraNow.current.scale, setCropStage }), [overlay, cropBar, belowEnd])
+  useEffect(() => {
+    const said = loose ? frame.current?.querySelector<HTMLElement>(".in-frame .mention-text") : null
+    if (!said) return
+    const measure = () => setWords(said.scrollHeight)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(said)
+    // What's typed changes its height only where it isn't held: then it scrolls.
+    said.addEventListener("input", measure)
+    return () => {
+      observer.disconnect()
+      said.removeEventListener("input", measure)
+    }
+  }, [loose, children])
+  const layer = useMemo<FocusLayer>(() => ({ overlay, cropBar, hangs, part, setPart, setCalls, left, leave: () => setLeft((n) => n + 1), scale: () => cameraNow.current.scale, setCropStage }), [overlay, cropBar, hangs, part, left])
   const startResize = useCallback((): FocusResizeStage | null => {
     if (unmountedRef.current) return null
     const viewerEl = element.current
@@ -270,12 +312,14 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
     const observer = new ResizeObserver(measure)
     observer.observe(held)
     return () => observer.disconnect()
-  }, [beside])
-  useLayoutEffect(() => { if (hangs && height && !resizing) store.frameHeight.set(Math.round(height)) }, [store, hangs, height, resizing])
+  }, [sides])
   useLayoutEffect(() => {
     const held = belowEl.current
     if (!hangs || !held) return setBelowHeight(0)
-    const measure = () => setBelowHeight(held.firstElementChild?.scrollHeight ?? 0)
+    const measure = () => {
+      // Opened, it's as high as there's room, and is to be as high as before once it's shut.
+      if (!held.querySelector(".full-call[data-open]")) setBelowHeight(held.firstElementChild?.scrollHeight ?? 0)
+    }
     measure()
     const observer = new ResizeObserver(measure)
     // What it holds comes and goes, and only its whole height says how much room it wants.
@@ -446,13 +490,12 @@ export function FocusFrame({ aspect, pixels, active = true, fitted = true, zooms
           <button type="button" className="tb" aria-label="Zoom in image" disabled={camera.scale >= most} onClick={() => zoom(1.25, true)}>+</button>
         </div>}
       </div>
-      {given && !full && underIn && createPortal(given, underIn)}
+      {given && !full && into && createPortal(given, into)}
       {under && <div ref={underEl} className="focus-under canvas-control" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
       {below != null && !full && (
-        <div ref={belowEl} className="focus-below canvas-control" style={{ width: belowWidth(width, room.width) || "100%", maxHeight: room.height * BELOW_MOST || undefined }}>
+        <div ref={belowEl} className="focus-below canvas-control" data-open={open || undefined} style={{ width: belowWidth(open ? shut : width, room.width) || "100%", ...(open ? { height: room.height - above - GAP } : { maxHeight: room.height * BELOW_MOST || undefined }) }}>
           <div>
             {below}
-            <div ref={setBelowEnd} className="focus-below-end" />
           </div>
         </div>
       )}

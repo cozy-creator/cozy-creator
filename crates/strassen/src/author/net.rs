@@ -5870,7 +5870,11 @@ impl<'p> Net<'p> {
             &format!("{}.bias", m.keys.router),
             Some(&[m.experts]),
         )?;
-        let needs_gate = matches!(m.act, FfnAct::SwiGlu | FfnAct::GeGlu);
+        let pick_bias = match &m.keys.pick_bias {
+            Some(key) => Some(scoped.resolve_weight_checked(key, Some(&[m.experts]))?),
+            None => None,
+        };
+        let needs_gate = matches!(m.act, FfnAct::SwiGlu | FfnAct::GeGlu | FfnAct::SwiGlu7);
         let resolve_expert = |prefix: &str| -> AuthorResult<MoeExpertWeights> {
             let gate_proj = if needs_gate {
                 Some(scoped.resolve_weight_checked(
@@ -5959,6 +5963,7 @@ impl<'p> Net<'p> {
                 router: m.router,
                 router_weight,
                 router_bias,
+                pick_bias,
                 expert_weights,
                 packed_experts,
                 expert_slots: None,

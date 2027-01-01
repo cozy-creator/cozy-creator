@@ -381,13 +381,20 @@ impl Walk {
         if let How::Question { member, .. } = asking.how {
             member.leave();
         }
+        // As `chat::view` has it: without what was deleted for good since.
+        let seen = asking.lock.asset(asking.name).into_iter().flat_map(super::folder::Asset::seen);
+        let gone = self.folder().gone(asking.lock, seen)?;
+        let mut earlier = chat::sent(line, from).1.map(|summed| summed.summary.clone());
+        earlier.iter_mut().for_each(|summary| summary.without(&gone));
+        let mut asked = line.iter().find(|(_, turn)| turn.asks()).map(|(_, turn)| turn.prompt.clone());
+        asked.iter_mut().for_each(|prompt| compaction::forget(prompt, &gone));
         let talk = Talk {
             input: &model.input,
             prompt: Some(&model.prompt),
             max_tokens: model.package.maker()?.is_some_and(|maker| maker.accepts.contains("max_tokens")),
             messages: view.messages.clone(),
-            earlier: chat::sent(line, from).1.map(|summed| summed.summary.clone()),
-            asked: line.iter().find(|(_, turn)| turn.asks()).map(|(_, turn)| turn.prompt.clone()),
+            earlier,
+            asked,
             scale,
             next,
             limit,

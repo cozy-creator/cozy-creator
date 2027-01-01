@@ -3,6 +3,7 @@ import { type HTMLAttributes, useEffect, useLayoutEffect, useRef, useState } fro
 import { useConnection } from "../app/Connection"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { FocusedCard } from "./Card"
+import { FocusWays, type Ways } from "./FocusWays"
 import { UpscaleSign } from "./card/UpscaleSign"
 import { CompareButton } from "./CompareTakes"
 import { versionIn } from "./versions"
@@ -40,7 +41,7 @@ const own = (element: Element) => Boolean(element.closest(OWN))
 type Dropping = Pick<HTMLAttributes<HTMLElement>, "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop">
 
 /** A workspace for one item. The Wander camera stays behind it, unchanged. Files dropped on it are for the item (`dropping`; `veil`, while they're held over it). */
-export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }: { name: string; dropping: Dropping; veil: boolean; onClose(): void; onCopyVersion(file: CarriedFile, x: number, y: number): void }) {
+export function FocusedViewport({ name, dropping, veil, ways, onClose, onCopyVersion }: { name: string; dropping: Dropping; veil: boolean; ways: Ways; onClose(): void; onCopyVersion(file: CarriedFile, x: number, y: number): void }) {
   const { client, status } = useConnection()
   const store = useCanvasStore()
   const view = useElement(name)
@@ -61,7 +62,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     })
     return () => cancelAnimationFrame(frame)
   }, [entering, shown, name, store])
-  // While it's open the canvas stops below its title row (app.css): no box or name of it beside Back to canvas, Render or ×.
+  // While it's open the canvas stops below its title row (app.css): no box or name of it beside the ways out, Render or ×.
   useLayoutEffect(() => {
     const heading = element.current?.querySelector<HTMLElement>(".focus-heading")
     if (!heading) return
@@ -138,7 +139,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
   // On the timeline no words of the box itself are written. As Undo or another model takes the timeline away, the box's own page is back as it opens.
   const timeline = onTimeline(view)
   const edits = isEdit(view?.asset)
-  const framed = (isFramed(view?.asset) || edits) && !store.chatOf(name)
+  const framed = ((isFramed(view?.asset) && !timeline) || edits) && !store.chatOf(name)
   const planned = hasTimeline(view)
   const before = useRef({ name, timeline })
   useLayoutEffect(() => {
@@ -172,7 +173,8 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     if (going !== undefined) setSpoke({ name, run: going })
   }, [going, name])
   if (!view?.asset && !view?.entity) return null
-  const backTo = view.ui.backTo && store.getById(view.ui.backTo)?.localName
+  // On a Timeline already, it's offered none of its own.
+  const fromTimeline = isEdit(store.get(ways.before()?.name ?? "")?.asset)
   const viewedFile = shownOf(view)
   const failedTake = viewedFailedVersion(view)
   const video = isVideoTimelineNode(view) && !orbitOf(viewedFile)
@@ -206,7 +208,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     store.cancelName(name)
     requestAnimationFrame(() => nameButton.current?.focus({ preventScroll: true }))
   }
-  const runFace = !store.chatOf(name) && view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)
+  const runFace = !store.chatOf(name) && (view.asset?.rendering == null || (framed && view.asset.kind === "video")) && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)
   return (
     <section ref={element} {...dropping} className={`focus-viewport ${framed ? "framed" : ""}`} aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
       onContextMenu={(event) => {
@@ -216,8 +218,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
         store.menu.set({ name, number: framed && !edits && !writing && !failedTake ? version : undefined, x: event.clientX, y: event.clientY })
       }}>
       <header className="focus-heading">
-        <button type="button" className="tb" aria-label="Back to canvas" onClick={onClose}><Icon name="back" />{framed ? "Canvas" : "Back to canvas"}</button>
-        {backTo && <button type="button" className="tb" title="Back to the timeline it stands on" onClick={() => store.ports.openHere(backTo)}><Icon name="back" />{backTo}</button>}
+        <FocusWays before={ways.before} goBack={ways.goBack} onClose={onClose} />
         <div className="focus-title">
           {view.ui.draftName === undefined && <StateDot state={viewState(view)} unseen={view.asset?.unseen?.length ?? 0} noun={view.asset?.noun ?? "take"} />}
           {view.ui.draftName !== undefined ? (
@@ -291,7 +292,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             </span>
           )}
         </div>
-        {!timeline && !backTo && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
+        {!timeline && !fromTimeline && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
           <OntoTimeline name={name} view={view} />
         )}
         {timeline && !planned && isNewVideo(view) && (

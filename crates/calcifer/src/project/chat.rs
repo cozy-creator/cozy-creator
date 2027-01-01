@@ -201,6 +201,17 @@ impl Turn {
         })
     }
 
+    /// It no longer has the files `gone`, which were deleted for good (cl-1967): its model reads that in their place. What's stored stays as it is.
+    pub(crate) fn without(&mut self, gone: &BTreeSet<String>) {
+        compaction::forget(&mut self.prompt, gone);
+        self.summed.iter_mut().chain(&mut self.ahead).for_each(|summed| summed.summary.without(gone));
+        for did in self.did.values_mut() {
+            if let Some(file) = did.file.take_if(|file| gone.contains(&file.sha256)) {
+                did.output = format!("{} {}", did.output, compaction::deleted(&file.kind));
+            }
+        }
+    }
+
     /// Its words as its model was sent them.
     pub(crate) fn words(&self) -> &str {
         self.prompt.get("text").or(Some(&self.prompt)).and_then(Value::as_str).unwrap_or_default()
@@ -528,7 +539,14 @@ pub(crate) fn view(folder: &Folder, lock: &Lock, name: &str, after: &str, return
     let (Some(held), Some(version)) = (held, held.and_then(|held| held.by_id(after)).filter(|version| version.answers())) else {
         return Err(deleted(name));
     };
-    let mut view = said(folder, lock, name, held, version, summed)?;
+    let gone = folder.gone(lock, held.seen().chain(summed.iter().flat_map(|summed| summed.summary.kept())))?;
+    let (mut held, mut summed) = (std::borrow::Cow::Borrowed(held), summed.map(std::borrow::Cow::Borrowed));
+    if !gone.is_empty() {
+        held.to_mut().versions.iter_mut().filter_map(|version| version.turn.as_mut()).for_each(|turn| turn.without(&gone));
+        summed.iter_mut().for_each(|summed| summed.to_mut().summary.without(&gone));
+    }
+    let version = held.by_id(after).unwrap_or(version);
+    let mut view = said(folder, lock, name, &held, version, summed.as_deref())?;
     if view.messages.is_empty() && !returned.is_empty() {
         return Err(deleted(name));
     }

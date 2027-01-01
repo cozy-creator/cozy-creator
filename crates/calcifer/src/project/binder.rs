@@ -965,11 +965,11 @@ impl<'a> Binder<'a> {
     }
 
     /// Resolves a validated inferred top-level parameter from `call.enhanced.inferred_params`
-    /// ONLY when `field` declares `extra.inferable` and the user did NOT explicitly set the field
+    /// ONLY when it may be chosen (`Field::is_expandable`) and the user did NOT explicitly set the field
     /// (or any alias of it) to a non-null value (`xs-291`).
     fn inferred_top_level_value(&self, field: &Field) -> Option<Value> {
         let enhanced = self.call.enhanced?;
-        if !field.is_inferable() {
+        if !field.is_expandable() {
             return None;
         }
         // Never override an explicit `edit_frame` or `first_frame` geometry with an inferred `aspect_ratio`.
@@ -1599,6 +1599,12 @@ impl<'a> Binder<'a> {
             {
                 self.character_error.get_or_insert_with(|| format!("<{raw}> is not a valid Character Look."));
             }
+            // `<Post office>` is meant as a name: the box called so, or none, and then nobody would see that it's missing.
+            if let Some(name) = graph::as_said(raw).filter(|_| !graph::counts(raw) && !asks_for_words(self.call.callable) && !self.tag(raw)) {
+                let named = graph::mention(&name).and_then(|read| self.call.doc.find(read.name));
+                let help = named.map_or_else(|| format!("{}.", self.out("prompt")), |_| format!("Did you mean <{name}>?"));
+                self.broke(raw, format!("There's no box called {}. {help}", graph::strip_role(raw).1), None);
+            }
             match graph::malformed_role(raw) {
                 Some(MentionRole::Edit) => {
                     if !self.malformed_edits.iter().any(|held| held == raw) {
@@ -1809,6 +1815,12 @@ impl<'a> Binder<'a> {
             return PromptAction::Keep;
         }
         if carried_only && kind == TEXT {
+            return PromptAction::Keep;
+        }
+        // To the project's assistant a box that has nothing to show, or not what it can look at, is a name like any other: it reads the box itself.
+        if self.call.own.is_some_and(|i| self.call.doc.assets[i].id == super::assistant::ID)
+            && (self.unusable(inner, takes, &kind).is_some() || !self.box_has_takes(&mention) && self.named(&mention).flatten().is_none())
+        {
             return PromptAction::Keep;
         }
         if let Some(why) = self.unusable(inner, takes, &kind) {
@@ -6831,11 +6843,10 @@ mod tests {
         let qwen2 = api::builtins::find("qwen-image-2").unwrap().interface();
         let image = qwen2.callables.iter().find(|c| c.name == "image").unwrap();
         let inferred = json!({"aspect_ratio": "16:9", "turbo": false});
-        // A marked field is set while it's unset, and nothing else is.
-        let unset = bound(image, json!({"prompt": "wide sunset"}), inferred.clone());
-        assert_eq!(unset.payload["aspect_ratio"], json!("16:9"));
-        assert!(!unset.payload.contains_key("turbo"));
-        assert_eq!(unset.inferred_params, BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]));
+        // What a person could set is set while they haven't; a seed isn't, nor what the function doesn't have or can't take.
+        let unset = bound(image, json!({"prompt": "wide sunset"}), json!({"aspect_ratio": "16:9", "turbo": false, "seed": 7, "strength": 2, "megapixels": "large"}));
+        assert_eq!((&unset.payload["aspect_ratio"], &unset.payload["turbo"]), (&json!("16:9"), &json!(false)));
+        assert_eq!(unset.inferred_params, BTreeMap::from([("aspect_ratio".into(), json!("16:9")), ("turbo".into(), json!(false))]));
         let kept = bound(image, json!({"prompt": "Make it snow in <edit:src>, same size as the original"}), json!({"megapixels": 1.98, "keep_size": true}));
         assert_eq!((&kept.payload["megapixels"], &kept.payload["keep_size"]), (&json!(1.98), &json!(true)));
         for by_hand in [json!({"megapixels": 8}), json!({"aspect_ratio": "1:1"})] {
@@ -6844,14 +6855,14 @@ mod tests {
             assert!(!bound(image, fields, json!({"megapixels": 1.98, "keep_size": true})).payload.contains_key("keep_size"), "{by_hand}");
         }
         // What a person set stays, and so does the shape of an `edit_frame`.
-        let set = bound(image, json!({"prompt": "wide sunset", "aspect_ratio": "1:1"}), inferred.clone());
-        assert_eq!(set.payload["aspect_ratio"], json!("1:1"));
+        let set = bound(image, json!({"prompt": "wide sunset", "aspect_ratio": "1:1", "turbo": true}), inferred.clone());
+        assert_eq!((&set.payload["aspect_ratio"], &set.payload["turbo"]), (&json!("1:1"), &json!(true)));
         assert!(set.inferred_params.is_empty());
         let framed = bound(image, json!({"prompt": "Extend <edit:src>", "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}}), inferred);
-        assert!(!framed.payload.contains_key("aspect_ratio") && framed.inferred_params.is_empty());
+        assert!(!framed.payload.contains_key("aspect_ratio") && !framed.inferred_params.contains_key("aspect_ratio"));
 
         // Built-in MiniMax-H3 `generate` applies hidden inferable params when unset, gates `carried_frames`
-        // on `pickup`, respects explicit/alias/timeline locks, and rejects non-inferable / out-of-range keys.
+        // on `pickup`, respects explicit/alias/timeline locks, and rejects what it doesn't have or can't take.
         let h3_model = api::builtins::find("minimax-h3").unwrap().interface();
         let h3_gen = h3_model.callables.iter().find(|c| c.name == "generate").unwrap();
         let h3_edit = h3_model.callables.iter().find(|c| c.name == "edit").unwrap();
@@ -6871,15 +6882,16 @@ mod tests {
         assert_eq!(h3_gen_unset.payload["hear_source_audio"], json!(true));
         assert_eq!(h3_gen_unset.payload["generate_audio"], json!(false));
         assert!(!h3_gen_unset.payload.contains_key("carried_frames"), "carried_frames requires pickup");
-        for non_inferable in ["turbo", "quality", "steps", "aspect_ratio"] {
-            assert!(!h3_gen_unset.payload.contains_key(non_inferable), "non-inferable {non_inferable} must never be applied");
-        }
+        assert!(!h3_gen_unset.payload.contains_key("steps"), "hidden, and no rewriter's to choose");
         assert_eq!(
             h3_gen_unset.inferred_params,
             BTreeMap::from([
                 ("duration_s".into(), json!(12.0)),
                 ("hear_source_audio".into(), json!(true)),
                 ("generate_audio".into(), json!(false)),
+                ("aspect_ratio".into(), json!("16:9")),
+                ("quality".into(), json!("fast")),
+                ("turbo".into(), json!(false)),
             ])
         );
 
@@ -6892,8 +6904,8 @@ mod tests {
         assert_eq!(h3_gen_locked.payload["duration_s"], json!(8.0));
         assert_eq!(h3_gen_locked.payload["generate_audio"], json!(true));
         assert_eq!(
-            h3_gen_locked.inferred_params,
-            BTreeMap::from([("hear_source_audio".into(), json!(true))])
+            h3_gen_locked.inferred_params.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["aspect_ratio", "hear_source_audio", "quality", "turbo"]
         );
         let h3_gen_alias_locked = bound(
             h3_gen,
@@ -6916,8 +6928,8 @@ mod tests {
             BTreeMap::from([("generate_audio".into(), json!(false))])
         );
 
-        // Built-in MiniMax-H3 `edit` applies hidden inferable `edit` and audio flags, while rejecting non-inferable
-        // `composite` / `turbo` / `quality` and honoring explicit `edit`. It's as long as its clip, whatever a rewriter says.
+        // Built-in MiniMax-H3 `edit` applies hidden inferable `edit` and audio flags and what a person could set, while rejecting the
+        // hidden `composite` and honoring explicit `edit`. It's as long as its clip, whatever a rewriter says.
         let h3_edit_inferred = json!({
             "edit": "head_swap",
             "duration_s": 9.0,
@@ -6935,8 +6947,8 @@ mod tests {
         assert_eq!(h3_edit_unset.payload["edit"], json!("head_swap"));
         assert_eq!(h3_edit_unset.payload["hear_source_audio"], json!(false));
         assert_eq!(h3_edit_unset.payload["generate_audio"], json!(true));
-        for non_inferable in ["composite", "turbo", "quality", "duration_s"] {
-            assert!(!h3_edit_unset.payload.contains_key(non_inferable), "non-inferable {non_inferable} must never be applied");
+        for hidden in ["composite", "duration_s"] {
+            assert!(!h3_edit_unset.payload.contains_key(hidden), "{hidden} is nobody's to choose");
         }
         assert_eq!(
             h3_edit_unset.inferred_params,
@@ -6944,6 +6956,8 @@ mod tests {
                 ("edit".into(), json!("head_swap")),
                 ("hear_source_audio".into(), json!(false)),
                 ("generate_audio".into(), json!(true)),
+                ("quality".into(), json!("full")),
+                ("turbo".into(), json!(false)),
             ])
         );
         let h3_edit_locked = bound(

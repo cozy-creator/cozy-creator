@@ -646,9 +646,7 @@ mod tests {
         let b = HardwareBudget {
             usable_vram_bytes: cap,
             vram_cap_bytes: Some(cap),
-            pcie_h2d_gbps: 25.0,
             steps: 2,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap();
 
@@ -787,9 +785,7 @@ mod tests {
         let b = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let plan_a = compile_plan_ladder(&g, ExecTarget::CpuRef, &b)
             .unwrap()
@@ -869,9 +865,7 @@ mod tests {
             let open = HardwareBudget {
                 usable_vram_bytes: 2 << 30,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 1,
-                block_compute_ms_hint: 1.0,
             };
             let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &open)
                 .unwrap()

@@ -676,9 +676,7 @@ mod tests {
         HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         }
     }
 
@@ -1031,7 +1029,7 @@ mod tests {
         assert!(matches!(be.set_require_cuda(true), Err(ExecError::CudaRequired { .. })));
         let mut cpu_be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         let g = Net::record(&[("x", TensorDesc::contiguous([1, 4], DType::F32))], &MemoryWeightResolver::new(), |net, ins| net.add(ins[0], ins[0])).unwrap();
-        let mut plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 }).unwrap().primary().unwrap().clone();
+        let mut plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, steps: 1 }).unwrap().primary().unwrap().clone();
         plan.target = ExecTarget::Sm120;
         assert!(matches!(cpu_be.prepare(&g, &plan), Err(ExecError::CudaRequired { .. })));
     }

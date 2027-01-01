@@ -211,8 +211,8 @@ impl Took {
 pub(super) enum Change {
     /// A box added (`before` none), gone (`after` none), or rewritten whole.
     Asset { name: String, before: Option<Boxed>, after: Option<Boxed> },
-    /// Fields of a box there before and after, each as it was and is; null is none.
-    Fields { name: String, fields: BTreeMap<String, (Value, Value)> },
+    /// Fields of a box there before and after, each as it was and is; null is none. `draft` was open then, so its words were the box's own.
+    Fields { name: String, fields: BTreeMap<String, (Value, Value)>, #[serde(default, skip_serializing_if = "Option::is_none")] draft: Option<String> },
     Card { name: String, before: Option<Card>, after: Option<Card> },
     /// `number` is only how people call the take: a sync can give it another. `id` is the take's own, and empty in entries from before it.
     Take { name: String, #[serde(default)] id: String, number: u32, noun: String, before: Took, after: Took },
@@ -473,7 +473,7 @@ pub(super) fn last_by(folder: &Folder, name: &str, field: Option<&str>) -> Optio
     let entries = book(folder).entries();
     let key = name_key(name);
     let touched = |change: &Change| match change {
-        Change::Fields { name, fields } => name_key(name) == key && field.is_none_or(|field| fields.contains_key(field)),
+        Change::Fields { name, fields, .. } => name_key(name) == key && field.is_none_or(|field| fields.contains_key(field)),
         Change::Asset { name, .. } => name_key(name) == key,
         _ => false,
     };
@@ -520,7 +520,7 @@ pub(super) fn node_entries(folder: &Folder, box_id: &str, current_name: &str) ->
         for change in &entry.changes {
             match change {
                 Change::Card { .. } | Change::Renamed { .. } => {}
-                Change::Fields { name, fields } if name_key(name) == name_key(&tracked_name) => {
+                Change::Fields { name, fields, .. } if name_key(name) == name_key(&tracked_name) => {
                     hits_node = true;
                     if let Some((before, _)) = fields.get(super::format::VIDEO_TIMELINE) {
                         video_timeline_before = Some(before.clone());
@@ -641,7 +641,9 @@ pub(super) fn named_beside<'a>(folder: &Folder, gone: &[(String, String)], takes
     let written = folder.written()?;
     let Some(mut named) = named_in(folder.ops()?, &written, gone) else { return Ok(None) };
     written.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
-    takes.for_each(|take| named.add("", &serde_json::to_string(take).unwrap_or_default().into()));
+    // What it was asked with needs no file to be there, and what a chat saw goes with the box it's from.
+    let made = |take: &super::folder::Version| super::folder::Version { request: None, turn: None, ..take.clone() };
+    takes.for_each(|take| named.add("", &serde_json::to_string(&made(take)).unwrap_or_default().into()));
     Ok(Some(named))
 }
 
@@ -855,7 +857,7 @@ impl Walked<'_> {
         }
         match change {
             Change::Asset { before, after, .. } if went => drop(self.boxes.insert(key, way.ends(before, after).1.clone())),
-            Change::Fields { name, fields } if went => {
+            Change::Fields { name, fields, .. } if went => {
                 let mut is = self.get(name).cloned();
                 for (field, (before, after)) in fields {
                     is.iter_mut().for_each(|is| is.set(field, way.ends(before, after).1.clone()));
@@ -892,7 +894,7 @@ impl<'a> Now<'a> {
 
     /// `entry` with what a step `way` can take of it now, each change as the step finds it and as it leaves it, and why the rest stays.
     fn left(&self, entry: &Entry, way: Way) -> (Entry, Vec<String>) {
-        let (left, _, why) = self.parted(entry, way);
+        let (left, _, why, _) = self.parted(entry, way);
         (left, why)
     }
 
@@ -997,7 +999,7 @@ impl<'a> Now<'a> {
                 .clone()
                 .or_else(|| moved.get(&name_key(change.name())).cloned());
             match change {
-                Change::Fields { name, fields } => {
+                Change::Fields { name, fields, .. } => {
                     if let Some(now) = resolved_name {
                         *name = now;
                     }
@@ -1034,14 +1036,14 @@ impl<'a> Now<'a> {
         Ok(projected)
     }
 
-    /// The same, and between them the changes that stay, as `entry` has them.
-    fn parted(&self, entry: &Entry, way: Way) -> (Entry, Vec<Change>, Vec<String>) {
+    /// The same, and between them the changes that stay, as `entry` has them. And last all of its changes, each where it's to be made by now.
+    fn parted(&self, entry: &Entry, way: Way) -> (Entry, Vec<Change>, Vec<String>, Vec<Change>) {
         let entry = match self.resolved_for_node_scope(entry) {
             Ok(projected) => projected,
-            Err(why) => return (Entry { changes: vec![], ..entry.clone() }, entry.changes.clone(), why),
+            Err(why) => return (Entry { changes: vec![], ..entry.clone() }, entry.changes.clone(), why, vec![]),
         };
         let entry = &entry;
-        let goes = |change: &mut Change, walked: &Walked, why: &mut Vec<String>| {
+        let goes = |change: &mut Change, walked: &Walked, why: &mut Vec<String>, moved: &mut super::draft_takes::InItsDraft| {
             let mut stays = |what: String| {
                 why.push(what);
                 false
@@ -1060,10 +1062,12 @@ impl<'a> Now<'a> {
             }
             match change {
                 Change::Card { .. } => true,
-                Change::Fields { fields, .. } => {
+                Change::Fields { fields, draft, .. } => {
                     let prose = self.folder.prose(now.and_then(|now| now.get("tool")));
                     let id = now.filter(|_| way == Way::Back).map(|now| &now.id);
-                    let mut stayed = vec![];
+                    // Each in the draft it was made in, open or not by now.
+                    if let Some(now) = now { *moved = super::draft_takes::in_its_draft(&prose, now, fields, draft, way == Way::Back); }
+                    let stayed = &mut moved.stayed;
                     if now.is_some_and(|now| super::draft_takes::typed_on(now, fields, way == Way::Back)) {
                         stays(format!("somebody wrote on in a draft of {name}"));
                         fields.retain(|field, _| super::draft_takes::OF_BOX.contains(&field.as_str()) && field != super::format::DRAFTS);
@@ -1144,7 +1148,7 @@ impl<'a> Now<'a> {
                 }
             }
         };
-        let (mut left, mut rest, mut why) = (entry.clone(), vec![], vec![]);
+        let (mut left, mut rest, mut why, mut meant) = (entry.clone(), vec![], vec![], vec![]);
         let mut walked = Walked {
             written: &self.written,
             boxes: BTreeMap::new(),
@@ -1156,14 +1160,16 @@ impl<'a> Now<'a> {
         turned(&mut left.changes);
         left.changes.retain_mut(|change| {
             let was = change.clone();
-            let went = goes(change, &walked, &mut why);
+            let mut moved = Default::default();
+            let went = goes(change, &walked, &mut why, &mut moved);
+            meant.push(if went && moved.whole && !moved.elsewhere.is_empty() { change.clone() } else { was.clone() });
             walked.step(change, way, went);
             match (was, &*change) {
                 (was, _) if !went => rest.push(was),
-                (Change::Fields { name, mut fields }, Change::Fields { fields: gone, .. }) => {
-                    fields.retain(|field, _| !gone.contains_key(field));
+                (Change::Fields { name, mut fields, draft }, Change::Fields { fields: gone, .. }) => {
+                    fields.retain(|field, _| !gone.contains_key(field) && !moved.elsewhere.contains(field));
                     if !fields.is_empty() {
-                        rest.push(Change::Fields { name, fields });
+                        rest.push(Change::Fields { name, fields, draft });
                     }
                 }
                 _ => {}
@@ -1183,7 +1189,8 @@ impl<'a> Now<'a> {
         }
         turned(&mut left.changes);
         turned(&mut rest);
-        (left, rest, why)
+        turned(&mut meant);
+        (left, rest, why, meant)
     }
 
     /// Whether `now`, a box `entry` made or brought back, has takes that came after that (`Entry::came_with`), or some on their way.
@@ -1350,7 +1357,7 @@ fn push(changes: &mut Vec<Change>, next: Change) {
         Push(Change),
     }
     let then = match (&mut changes[at], next) {
-        (Change::Fields { fields: held, .. }, Change::Fields { fields, .. }) => {
+        (Change::Fields { fields: held, draft: was, .. }, Change::Fields { fields, draft, .. }) if *was == draft => {
             for (field, (before, after)) in fields {
                 held.entry(field).or_insert((before, Value::Null)).1 = after;
             }
@@ -1412,13 +1419,14 @@ pub(super) fn diffed(before: &Written, after: &Written) -> Vec<Change> {
                 || now.fields.iter().any(|(k, v)| v.is_null() && was.get(k) != Some(v))
                 => Some(Change::Asset { name: now.name.clone(), before: Some(was.clone()), after: Some(now.clone()) }),
             (Some(was), Some(now)) => {
+                let open = super::draft_takes::open_of(now).filter(|open| super::draft_takes::open_of(was) == Some(open)).cloned();
                 let (was, now) = (was.map(), now.map());
                 let mut fields: Vec<&String> = was.keys().chain(now.keys()).collect();
                 fields.sort();
                 fields.dedup();
                 let field = |held: &Map<String, Value>, field: &str| held.get(field).cloned().unwrap_or(Value::Null);
                 let fields: BTreeMap<String, (Value, Value)> = fields.into_iter().map(|name| (name.clone(), (field(&was, name), field(&now, name)))).filter(|(_, (was, now))| was != now).collect();
-                (!fields.is_empty()).then(|| Change::Fields { name: now_at.get(&key).map(|&at| after.boxes[at].name.clone()).unwrap_or_default(), fields })
+                (!fields.is_empty()).then(|| Change::Fields { name: now_at.get(&key).map(|&at| after.boxes[at].name.clone()).unwrap_or_default(), fields, draft: open })
             }
             (None, None) => None,
         })
@@ -1483,7 +1491,7 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
         return format!("Added {}", listing(&added));
     }
     let fields: Vec<(&str, &BTreeMap<String, (Value, Value)>)> = changes.iter().filter_map(|change| match change {
-        Change::Fields { name, fields } => Some((name.as_str(), fields)),
+        Change::Fields { name, fields, .. } => Some((name.as_str(), fields)),
         _ => None,
     }).collect();
     let drafts: Vec<(&str, &(Value, Value))> = fields.iter().filter_map(|(name, fields)| Some((*name, fields.get(super::format::DRAFTS)?))).collect();
@@ -1942,10 +1950,10 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
         }
         let projected = now.resolved_for_node_scope(entry);
         let expected_changes = projected.as_ref().map(|e| &e.changes).unwrap_or(&entry.changes);
-        let (left, rest, passed) = now.parted(entry, way);
+        let (left, rest, passed, meant) = now.parted(entry, way);
         // One that is named goes back whole, or is refused with the reason: only the one whose turn it is (in its requested scope,
         // or project-wide when unscoped) goes back in part, and a chat's, where a person can't name less.
-        let early = way == Way::Back && !entry.is_chats() && left.changes != *expected_changes && now.undo_head(scope).is_none_or(|head| head.uid != entry.uid);
+        let early = way == Way::Back && !entry.is_chats() && left.changes != meant && now.undo_head(scope).is_none_or(|head| head.uid != entry.uid);
         if named && (left.changes.is_empty() || early) {
             return Err(conflict(entry, passed.first().map_or("it changed since", String::as_str), way, !left.changes.is_empty()));
         }
@@ -1954,7 +1962,7 @@ async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &Hi
         }
         // A step that only changed or emptied a text that stands against another's: that one is still told of.
         for change in &left.changes {
-            let Change::Fields { name, fields } = change else { continue };
+            let Change::Fields { name, fields, .. } = change else { continue };
             let id = now.written.find(name).map(|at| &now.written.boxes[at].id);
             for lost in now.lost.iter().filter(|lost| Some(&lost.id) == id) {
                 let Some((before, after)) = fields.get(&lost.field) else { continue };
@@ -2196,7 +2204,7 @@ fn put(api: &Arc<Api>, project: &Arc<Project>, id: &str, change: &Change, way: W
                 (Some(held), true) => folder.edit(|written| written.replaced(name, held)).map_err(Refusal),
             }
         }
-        Change::Fields { name, fields } => {
+        Change::Fields { name, fields, .. } => {
             let set: Map<String, Value> = fields.iter().map(|(field, (before, after))| (field.clone(), wanted(way, before, after).clone())).collect();
             folder.edit(|written| written.restore_fields(name, &set)).map_err(Refusal)
         }

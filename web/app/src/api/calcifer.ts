@@ -567,6 +567,19 @@ phase?: string | null, started_at_ms?: number | null, last_progress_at_ms?: numb
 replaced?: Replaced | null, };
 
 /**
+ * The model that would have suited a take better, where Auto took another: that one isn't on its computer, or has no room there.
+ */
+export type AutoBetter = { tool: string,
+/**
+ * What a person reads of it: `MiniMax-H3-Image would suit this better and takes 57 GB.`
+ */
+line: string,
+/**
+ * Why it suits better, in the router's words.
+ */
+rationale?: string | null, };
+
+/**
  * One LoRA selected by the `cozy/auto` router for a take.
  */
 export type AutoRouteLora = { model: string, strength?: number | null, };
@@ -574,7 +587,7 @@ export type AutoRouteLora = { model: string, strength?: number | null, };
 /**
  * Full routing provenance recorded on a take generated via `cozy/auto`.
  */
-export type AutoRouteProvenance = { router_model?: string | null, tool: string, checkpoint?: string | null, loras?: Array<AutoRouteLora>, params?: { [key in string]: JsonValue }, prompt: string, negative_prompt?: string | null, rationale?: string | null, warnings?: Array<string>, };
+export type AutoRouteProvenance = { router_model?: string | null, tool: string, checkpoint?: string | null, loras?: Array<AutoRouteLora>, params?: { [key in string]: JsonValue }, prompt: string, negative_prompt?: string | null, rationale?: string | null, better?: AutoBetter | null, warnings?: Array<string>, };
 
 /**
  * What a quote's run time stands on.
@@ -889,7 +902,8 @@ models?: Array<string>, bytes_left: number,
 gpus?: Array<number>, };
 
 /**
- * A clip: an asset, and the part of it. Its place in the list is its place on the track, with no gaps. Points are frames at the Edit's rate.
+ * A clip: an asset, and the part of it. Its place in the list is its place on the track, right behind the one before it, or later where it's
+ * put `at` a frame of its own. Points are frames at the Edit's rate.
  */
 export type Clip = {
 /**
@@ -912,6 +926,14 @@ frames?: number | null,
  * None: as its Edit's `framing`.
  */
 framing?: Framing | null,
+/**
+ * The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+ */
+at?: number | null,
+/**
+ * On a version's clip: how many rows above the film's own it was, below it less than none. None: in the film's own.
+ */
+row?: number | null,
 /**
  * On a version's clip: the file it cut.
  */
@@ -957,6 +979,14 @@ frames?: number | null,
  * None: as its Edit's `framing`.
  */
 framing?: Framing | null,
+/**
+ * The frame of the film it begins at, black and silent up to there. None, or before the clip ahead of it ends: right behind that one.
+ */
+at?: number | null,
+/**
+ * On a version's clip: how many rows above the film's own it was, below it less than none. None: in the film's own.
+ */
+row?: number | null,
 /**
  * On a version's clip: the file it cut.
  */
@@ -3408,6 +3438,10 @@ busy: boolean,
  */
 absent: number,
 /**
+ * The files its chats were shown or looked at that were deleted for good since, by hash.
+ */
+deleted_files?: Array<string>,
+/**
  * How many files `cozy run`s left here, that belong to no asset.
  */
 run_files: number,
@@ -5023,7 +5057,11 @@ export type Tools = { tools: Array<Tool>, };
 /**
  * One track's clips as they read now.
  */
-export type TrackNow = { clips: Array<ClipNow>, };
+export type TrackNow = {
+/**
+ * The film's own row, where that isn't the lowest.
+ */
+main?: boolean, clips: Array<ClipNow>, };
 
 /**
  * Splices of a box's words, by where they are: a field, or words in one (`prompt`), made on the project document as it
@@ -5525,7 +5563,11 @@ asks?: WorkAsks | null,
 /**
  * It waits for a render they agreed to.
  */
-renders?: boolean, };
+renders?: boolean,
+/**
+ * Its chat went on without a word on what it asks, which stays open and holds nothing up.
+ */
+open?: boolean, };
 
 /**
  * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing

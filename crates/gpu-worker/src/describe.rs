@@ -370,6 +370,7 @@ mod tests {
             ("_/ideogram-4-6", &["generate", "image"][..]),
             ("_/ltx-2.5", &["generate"][..]),
             ("_/qwen-image-2", &["generate", "generate_turbo", "image", "upscale"][..]),
+            ("_/sam3", &["segment"][..]),
             ("_/qwen3.5", &["ask", "caption", "write"][..]),
             ("_/qwen3", &["ask", "caption", "write"][..]),
             ("_/qwen4", &["ask", "caption", "write"][..]),
@@ -441,6 +442,8 @@ mod tests {
             );
             if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
                 assert!(builtin.interface().callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+            } else if pkg_id == "_/sam3" {
+                assert!(builtin.tools().is_empty(), "no box is made by it");
             } else {
                 assert!(!builtin.tools().is_empty(), "{pkg_id} must declare tools");
             }
@@ -462,7 +465,7 @@ mod tests {
         let reg_ids: Vec<&str> = reg_a.packages.iter().map(|e| e.package.as_str()).collect();
         let expected_ids: Vec<&str> = registry.packages().into_iter().map(|s| s.id).collect();
         assert_eq!(reg_ids, expected_ids);
-        assert_eq!(reg_ids.len(), 16);
+        assert_eq!(reg_ids.len(), 17);
         for entry in &reg_a.packages {
             assert_eq!(entry.source, api::registry::Source::Builtin { digest: digest.clone() });
             for (pkg_id, op, hash) in entry.schema_hashes() {

@@ -456,10 +456,7 @@ impl Weights {
         if slots.is_empty() {
             return None;
         }
-        let on_box = (made.get("models").and_then(Value::as_object).into_iter().flatten())
-            .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
-            .collect();
-        Some(Self { slots, on_box })
+        Some(Self { slots, on_box: on_box(made) })
     }
 
     fn param(slot: &Slot) -> &str {
@@ -688,6 +685,47 @@ pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, 
     held(api, hub, package, &called, function, made, request, wanted, here).await
 }
 
+/// Whether all that `function` of `package` reads for `request`, with `made`'s choices, is on the machine whose status is `frame`. Asks no one.
+pub(super) fn all_on(package: &super::Package, function: &str, made: &Map<String, Value>, request: &Value, frame: &api::machine::StatusFrame) -> bool {
+    let Ok(interface) = Interface::parse(package.document()) else { return false };
+    let called = super::called(package, function);
+    let theirs = parsed(&called);
+    let (slots, on_box, loras) = (slots_of(&interface, &theirs), on_box(made), loras_of(&interface, function, made));
+    let wanted = super::wants(package, &called, function, Some(request));
+    let on_it = |path: &String| {
+        let Some(slot) = slots.get(path) else { return true };
+        let Some(written) = on_box.get(Weights::param(slot)).or(slot.default.as_ref()) else { return true };
+        let (model, components) = api::model_ref::components(written);
+        whole(frame, model, &if components.is_empty() { slot.fetched_components() } else { components })
+            && loras.get(path).into_iter().flatten().all(|lora| whole(frame, lora, &[]))
+    };
+    wanted.needed.iter().all(on_it) && (wanted.either.is_empty() || wanted.either.iter().any(|slots| slots.iter().all(on_it)))
+}
+
+/// The packages `called`, each by its name.
+fn parsed(called: &[(String, Arc<Value>)]) -> Vec<(&String, Interface)> {
+    called.iter().filter_map(|(name, document)| Some((name, Interface::parse(document).ok()?))).collect()
+}
+
+/// The checkpoints a box's `models` puts in a function's slots, by their names.
+fn on_box(made: &Map<String, Value>) -> BTreeMap<String, String> {
+    (made.get("models").and_then(Value::as_object).into_iter().flatten())
+        .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
+        .collect()
+}
+
+/// Every slot of a package, by its path: a function's own, and those of the functions it calls, another package's behind its name.
+fn slots_of<'a>(interface: &'a Interface, theirs: &'a [(&String, Interface)]) -> HashMap<String, &'a Slot> {
+    let mut slots: HashMap<String, &Slot> = (interface.callables.iter())
+        .flat_map(|callable| callable.models.iter().chain(interface.call_slots(callable)))
+        .map(|slot| (slot.path.clone(), slot))
+        .collect();
+    for (name, theirs) in theirs {
+        slots.extend(theirs.callables.iter().flat_map(|callable| &callable.models).map(|slot| (format!("{name}/{}", slot.path), slot)));
+    }
+    slots
+}
+
 /// Reads ahead what a quote of any request of `function` reads of the Hub (its slots' cards and headers, whatever its rules say), so
 /// an edit's quote reads none (cl-1123: 44068453992's I2I edit read them on its way, 0.7 s).
 pub(super) async fn read_ahead(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>) {
@@ -723,18 +761,8 @@ fn loras_of(interface: &Interface, function: &str, made: &Map<String, Value>) ->
 #[allow(clippy::too_many_arguments)]
 async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String, Arc<Value>)], function: &str, made: &Map<String, Value>, request: Option<&Value>, wanted: ::needs::Wants, here: Option<&api::machine::StatusFrame>) -> Vec<api::machine::ModelRef> {
     let Ok(interface) = Interface::parse(package.document()) else { return vec![] };
-    let theirs: Vec<(&String, Interface)> = called.iter().filter_map(|(name, document)| Some((name, Interface::parse(document).ok()?))).collect();
-    let on_box: BTreeMap<String, String> = (made.get("models").and_then(Value::as_object).into_iter().flatten())
-        .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
-        .collect();
-    // Every slot of the package, by its path: a function's own, and those of the functions it calls, another package's behind its name.
-    let mut slots: HashMap<String, &Slot> = (interface.callables.iter())
-        .flat_map(|callable| callable.models.iter().chain(interface.call_slots(callable)))
-        .map(|slot| (slot.path.clone(), slot))
-        .collect();
-    for (name, theirs) in &theirs {
-        slots.extend(theirs.callables.iter().flat_map(|callable| &callable.models).map(|slot| (format!("{name}/{}", slot.path), slot)));
-    }
+    let theirs = parsed(called);
+    let (slots, on_box) = (slots_of(&interface, &theirs), on_box(made));
     // What a function that has no model of its own is told to have another package's function read (`prompt-enhancer`'s `checkpoint`).
     let told = request.and_then(|request| request["checkpoint"].as_str()).map(str::trim).filter(|told| !told.is_empty() && interface.callables.iter().any(|callable| callable.name == function && callable.models.is_empty())).map(str::to_owned);
     // Each slot it may wait for, by its card's checkpoint, with the slot's choice and components: the cards read together, as are the

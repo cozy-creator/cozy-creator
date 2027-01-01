@@ -412,9 +412,7 @@ fn cpu_session(store: Arc<CheckpointWeightStore>) -> AuthorSession {
     let budget = HardwareBudget {
         usable_vram_bytes: 64 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 2,
-        block_compute_ms_hint: 1.0,
     };
     let mut session = AuthorSession::new(
         Engine::cpu(SmArch::Sm120),
@@ -1068,9 +1066,7 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
     let budget = HardwareBudget {
         usable_vram_bytes: 32 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
         steps: 1,
-        block_compute_ms_hint: 1.0,
     };
     let parent = RequestSpec::new(1, OperationId::new("p", "run"), budget);
     let child = parent.child(2, OperationId::new("c", "run"));

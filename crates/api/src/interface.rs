@@ -1052,6 +1052,12 @@ impl Field {
     pub fn is_inferable(&self) -> bool {
         self.extra.get("inferable").and_then(Value::as_bool) == Some(true)
     }
+
+    /// Whether an expansion of a box's words may hold a value for it, used while nobody has set it: all that a person could set, and what the model
+    /// lets a rewriter choose. No seed, since each take draws its own.
+    pub fn is_expandable(&self) -> bool {
+        self.is_inferable() || !self.is_hidden() && *self.ty.plain() != Type::Seed
+    }
 }
 
 impl Struct {
