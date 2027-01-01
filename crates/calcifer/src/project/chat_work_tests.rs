@@ -2604,18 +2604,24 @@ fn an_edit_reaches_the_full_text_and_leaves_the_short_one() {
             (chat.field(name, "prompt"), doc.enhanced_in_force(i, &stand).and_then(|held| held.prompt.clone()))
         };
         let edit = |name: &str, old: &str, new: &str| ("edit", json!({"name": name, "old_string": old, "new_string": new}));
-        // As Qwen4 did it: both texts with a name that no box has, put right one after the other.
         let did = chat.does("A table", &[
-            ("write_box", json!({"name": "Table", "kind": "image", "tool": IMAGE, "prompt": "<Ines> at a table.", "expanded": "A photograph of the woman in <Ines>. She sits at an oak table."})),
-            edit("Table", "<Ines> at a table.", "<shot_1> at a table."),
-            edit("Table", "the woman in <Ines>. She sits", "the woman in <shot_1>. She sits"),
+            ("write_box", json!({"name": "Table", "kind": "image", "tool": IMAGE, "prompt": "<shot_1> at a table.", "expanded": "A photograph of the woman in <shot_1>. She sits at an oak table."})),
+            edit("Table", "an oak table", "a pine table"),
             ("read_box", json!({"name": "Table"})),
             edit("Table", "a stool", "a bench"),
         ]).await;
-        assert!(did[..4].iter().all(|did| !did.failed) && did[4].failed, "{did:?}");
-        let full = "A photograph of the woman in <shot_1>. She sits at an oak table.";
+        assert!(did[..3].iter().all(|did| !did.failed) && did[3].failed, "{did:?}");
+        let full = "A photograph of the woman in <shot_1>. She sits at a pine table.";
         assert_eq!(now(&chat, "Table"), (json!("<shot_1> at a table."), Some(full.to_owned())));
-        assert!(did[3].output.contains(full) && did[3].output.ends_with("---\n<shot_1> at a table."), "{}", did[3].output);
+        assert!(did[2].output.contains(full) && did[2].output.ends_with("---\n<shot_1> at a table."), "{}", did[2].output);
+        // One that a person's own words have left behind is written anew: no edit makes it hold again.
+        chat.edits("Table", json!({"fields": {"prompt": "<shot_1> at a table, in a hat."}})).await;
+        let did = chat.does("Of elm", &[edit("Table", "a pine table", "an elm table"), ("read_box", json!({"name": "Table"}))]).await;
+        assert!(did[0].failed && did[0].output.contains("from before its words changed") && !did[1].output.contains("pine"), "{did:?}");
+        assert_eq!(now(&chat, "Table"), (json!("<shot_1> at a table, in a hat."), None));
+        let did = chat.does("In full", &[("write_box", json!({"name": "Table", "expanded": "<shot_1> in a hat at an elm table."}))]).await;
+        assert!(!did[0].failed, "{did:?}");
+        assert_eq!(now(&chat, "Table"), (json!("<shot_1> at a table, in a hat."), Some("<shot_1> in a hat at an elm table.".to_owned())));
 
         let walk = "summary:\n[reference generation] <Subject 1> walks on.\n\nsubject_definitions:\n<Subject 1> is the woman in <shot_1>.";
         let run = walk.replace("walks", "runs");

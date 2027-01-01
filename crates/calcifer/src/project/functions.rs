@@ -875,9 +875,8 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let block = tool.as_ref().and_then(|tool| held.remove(tool));
     let mut fields: Map<String, Value> = ABOUT.iter().filter_map(|field| Some(((*field).to_owned(), held.remove(*field)?))).collect();
     fields.extend(block.and_then(|block| block.as_object().cloned()).unwrap_or_default());
-    // The full text that its model gets, where there's one that holds: `edit` finds its text there too.
-    let full = held.get(format::ENHANCED).and_then(Value::as_object).and_then(|all| all.values().find(|held| held["active"] == true)?.get("prompt").cloned());
-    fields.extend(full.map(|full| ("expanded".to_owned(), full)));
+    // The full text that its model gets: `edit` finds its text there too.
+    fields.extend(full_of(&at.project.folder, &name)?.filter(|(_, holds)| *holds).map(|(full, _)| ("expanded".to_owned(), full.into())));
     let saw = Saw { name: name.clone(), id, etag, rev: Some(read.rev) };
     if let Some(field) = field {
         let value = one(&name, field, &fields)?;
@@ -1208,9 +1207,12 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let (now, etag) = (own(field), held.etag());
     drop(read);
     // Its full text is looked through too: what stands in both is the short one's, and the full one is written anew from that.
-    let full = if field == "prompt" && !old.is_empty() && !now.contains(old) { full_of(&at.project.folder, &name)?.filter(|full| full.contains(old)) } else { None };
+    let full = if field == "prompt" && !old.is_empty() && !now.contains(old) { full_of(&at.project.folder, &name)?.filter(|(full, _)| full.contains(old)) } else { None };
+    if let Some((_, false)) = full {
+        return Err(wrong(format!("Failed to edit. That stands only in {name}'s full text, which is from before its words changed: it's written anew from them before the render, so there's nothing to do. To keep your own, give the whole of it to write_box as `expanded`.")));
+    }
     let in_full = full.is_some();
-    let now = full.unwrap_or(now);
+    let now = full.map_or(now, |(full, _)| full);
     let occurrences = if old.is_empty() { usize::from(now.trim().is_empty()) } else { now.matches(old).count() };
     let words = match occurrences {
         0 => return Err(wrong(format!("Failed to edit, 0 occurrences found for old_string in {name}. No edits made. The exact text in old_string was not found. Use read_box to verify."))),
@@ -1228,10 +1230,12 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     Ok(doing)
 }
 
-/// The full text that box `name` shows for its model, also one that its short words have left behind.
-fn full_of(folder: &folder::Folder, name: &str) -> Result<Option<String>, Error> {
-    let doc = format::Doc::load(folder)?;
-    Ok(doc.find(name).and_then(|i| doc.assets[i].shown_enhanced()?.prompt.clone()))
+/// The full text of box `name` for its model, and whether it holds: one from before its words changed isn't sent.
+fn full_of(folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
+    let (doc, lock) = (format::Doc::load(folder)?, folder.lock()?);
+    let Some(i) = doc.find(name) else { return Ok(None) };
+    let holds = doc.enhanced_in_force(i, &doc.stand(&lock)).is_some();
+    Ok(doc.assets[i].shown_enhanced().and_then(|held| held.prompt.clone()).map(|full| (full, holds)))
 }
 
 /// Said of a full prompt for a box whose model is chosen as it's rendered.
