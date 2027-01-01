@@ -4,6 +4,7 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 pub(crate) use needs::labels::name_key;
 use serde_json::Value;
 pub(crate) use strassen_media::mention::{Mention, MentionRole, Span, bracketed, is_name, malformed_role, mention, slot_field_key, strip_role};
+use strassen_media::mention::in_a_name;
 
 /// What a box calls itself in its own text: `<self.2>`, a version of it.
 pub(crate) const SELF: &str = "self";
@@ -33,7 +34,7 @@ pub(crate) fn mention_moved(mention: &str, from: &str, to: &str) -> Option<Strin
 
 /// `text` as it could be a name: what a name can't hold becomes `_`.
 pub(crate) fn as_name(text: &str) -> String {
-    let parts = text.split(|c| !strassen_media::mention::in_a_name(c)).filter(|part| !part.is_empty());
+    let parts = text.split(|c| !in_a_name(c)).filter(|part| !part.is_empty());
     parts.collect::<Vec<_>>().join("_")
 }
 
