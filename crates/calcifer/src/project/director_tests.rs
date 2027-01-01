@@ -1108,6 +1108,40 @@ fn qwen4_ask_binds_look_at_image_and_video_turns_and_history_replay() {
     });
 }
 
+/// A message takes 16 pictures. One more isn't left out with a warning: nothing goes, in a project or without one, and it says how many it takes.
+#[test]
+fn a_picture_too_many_in_a_message_is_refused() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let qwen4 = ::api::builtins::find("qwen4").unwrap();
+        let interface = qwen4.interface();
+        let ask = interface.callables.iter().find(|callable| callable.name == "ask").unwrap();
+        let digests: Vec<_> = (0..17).map(|n| ::api::ids::Digest::of(format!("picture {n}").as_bytes())).collect();
+        let held = digests.iter().map(|digest| crate::artifacts::ResolvedArtifact {
+            digest: *digest, length: 2048, media_type: "image/png".into(), project_id: None, machine: Some("rental".into()), run_id: None, sent_id: None, output: None, lease_id: None, local_path: None,
+        });
+        let held: Vec<_> = held.collect();
+        let asks = async |pictures: usize, in_project: bool| {
+            let images: Vec<String> = digests[..pictures].iter().map(::api::ids::artifact_handle).collect();
+            let terms = bind::Terms {
+                input: json!({"messages": [{"role": "user", "text": "Which one shows a dog?", "images": images}]}).as_object().cloned(),
+                inputs: vec![], input_text: None, assets: vec![], fidelities: vec![], loras: vec![], key: format!("{pictures}-{in_project}"), paths: Default::default(), digests: None,
+                clips: Clips { dir: root.path().join("clips"), home: api.machines.hubs.home().clone() },
+                project: in_project.then(|| Holding::new(api.calcifer.clone(), project.root.clone()).plain(true)),
+                artifacts: bind::ArtifactResolver::Mock(held.clone()),
+            };
+            bind::bind("qwen4/ask", None, qwen4.summary, &interface, ask, &terms).await.map(|bound| bound.files.len())
+        };
+        for in_project in [true, false] {
+            assert_eq!(asks(16, in_project).await.unwrap(), 16, "in a project: {in_project}");
+            let refused = asks(17, in_project).await.unwrap_err();
+            assert!(refused.message.contains("takes at most 16, and this has 17. Take 1 out."), "in a project: {in_project}, {}", refused.message);
+        }
+        api.down().await.unwrap();
+    });
+}
+
 #[test]
 fn director_turn_releases_j8_vault_gate_during_model_complete() {
     struct VaultGateCheckingDirector {

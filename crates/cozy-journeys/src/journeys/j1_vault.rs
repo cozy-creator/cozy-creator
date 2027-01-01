@@ -18,12 +18,17 @@
 //! 13. Locked with a run still going: the lock ends the run, and the project runs again.
 //! 14. The power goes in the middle of its last save: the project opens with every save before it, and says what happened (Linux).
 //! 15. A project full of pictures is encrypted while their thumbnails are drawn: all of them end up in its store, and only there.
+//! 16. A project with runs, pieces of a film and a cut is encrypted: nothing of its words or its media lies outside its store on this computer.
+//! 17. A project is encrypted while a large picture of it is cropped: nothing of the crop lies outside its store.
 use serde_json::{Value, json};
 
 use crate::harness::{
-    CozyRunner, HarnessConfig, JourneyError, ScratchProject, http_client, parse_last_json, random_hex,
+    CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, http_client, parse_last_json, random_hex,
     refusal_code, scan_dir_for_plaintext, scan_ended_view,
 };
+
+/// All that a log says of it: what was found is looked at where the journey is run by hand.
+const STORE_FAILED: &str = "the store's check failed";
 
 const ECHO_TOML: &str = r#"[package]
 name = "journeys/echo"
@@ -231,20 +236,109 @@ async fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner)
         }
     }
     let found = pictures_outside(&scratch.path)?;
-    if !found.is_empty() { return Err(JourneyError::Assertion(format!("{} pictures lie outside the project's store: {:?}", found.len(), &found[..found.len().min(3)]))); }
+    if !found.is_empty() { return Err(JourneyError::Assertion(STORE_FAILED.into())); }
 
     runner.run_json("lock it", &["lock", "--json"], &scratch.path)?;
     let thumb = format!("{}-512-0.webp", random_hex(32));
     std::fs::create_dir(&store)?;
     for name in [&thumb, "mine.png"] { std::fs::copy(scratch.support_dir.join("p001.png"), store.join(name))?; }
     runner.run_json("open it again", &["vault", "unlock", "--passphrase-file", &pass, "--json"], &scratch.path)?;
-    if store.join(&thumb).exists() || !store.join("mine.png").exists() { return Err(JourneyError::Assertion("only the thumbnail should have gone as the project was opened".into())); }
+    if store.join(&thumb).exists() || !store.join("mine.png").exists() { return Err(JourneyError::Assertion(STORE_FAILED.into())); }
+    scratch.mark_succeeded();
+    Ok(())
+}
+
+/// Every file below `root`, but for what's below one of `but`.
+fn files_below(root: &std::path::Path, but: &[&std::path::Path]) -> Vec<std::path::PathBuf> {
+    let (mut files, mut folders) = (vec![], vec![root.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten().filter(|entry| !but.contains(&entry.path().as_path())) {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+                Ok(kind) if kind.is_file() => files.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    files
+}
+
+/// A plain project runs packages, cuts a clip and a frame out of a film and renders a cut. Then it's encrypted: no file of this computer's
+/// Cozy, and none in its folder outside its store, has its words or a piece of its pictures and films.
+fn encrypted_with_its_pieces(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
+    use super::j8_rental_disk::{NO_HUB, User, card, failed, tool, until};
+    let home = IsolatedHome::start_prepared(&config.cozy_bin, Some(NO_HUB), |root| card(&root.join("driver")))?;
+    let runner = runner.at(home.env());
+    let mut scratch = ScratchProject::allocate("j1_pieces", home.env(), config.keep_on_failure)?;
+    let (at, pass) = (scratch.path.to_string_lossy().into_owned(), scratch.write_support_file("pass.txt", &random_hex(16))?.to_string_lossy().into_owned());
+    let made = runner.run_json("new, unencrypted, with a home of its own", &["new", &at, "--unencrypted", "--no-open", "--json"], home.path())?;
+    let word = format!("w{}", random_hex(12));
+    let user = User { runner: &runner, id: made["id"].as_str().unwrap_or_default().to_owned(), folder: scratch.path.clone(), files: word.clone(), package: format!("q{}", random_hex(4)), marker: word.clone(), on: "local" };
+    user.begin()?;
+    let film = scratch.support_dir.join("film.mp4");
+    tool("ffmpeg", &["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=3,noise=alls=30:allf=t", "-f", "lavfi", "-i", "sine=d=3", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"].map(std::ffi::OsStr::new).into_iter().chain([film.as_os_str()]).collect::<Vec<_>>())?;
+    let film = film.display();
+    runner.run_ok_stdin("a film, and what's made of it", &["apply", "-f", "-", "--json"], &scratch.path, &format!(
+        "film_{word}:\n  kind: video\n  takes:\n    - file: {film}\ncut_{word}:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: \"<film_{word}>\"\n              in: 12\n              out: 60\n"
+    ))?;
+    // Once the film is measured.
+    until("a run that takes a frame of the film", || user.run(&format!("./paint-{}/paint", user.package), &format!("input={word} prompt"), &[&format!("file=<film_{word}:30>")]))?;
+    runner.run_ok("render the cut", &["render", &format!("cut_{word}")], &scratch.path)?;
+
+    let store = scratch.path.join("project.vault.data");
+    let media = |file: &std::path::Path| {
+        let bytes = std::fs::read(file).unwrap_or_default();
+        let is = |at: usize, sign: &[u8]| bytes.get(at..).is_some_and(|rest| rest.starts_with(sign));
+        (bytes.len() > 400 && (is(0, b"\x89PNG") || is(0, b"\xff\xd8\xff") || is(8, b"WEBP") || is(4, b"ftyp"))).then(|| bytes[bytes.len() / 2..][..32].to_vec())
+    };
+    let before = files_below(&scratch.path, &[]);
+    if !before.iter().any(|file| file.parent().is_some_and(|dir| dir.ends_with(".vault-calcifer/clips"))) {
+        return Err(failed("no piece of a film is in the project: the search proves nothing"));
+    }
+    let wanted: Vec<Vec<u8>> = before.iter().chain(&files_below(home.path(), &[])).filter_map(|file| media(file)).chain([word.clone().into_bytes()]).collect();
+    let wanted: Vec<_> = wanted.iter().map(|bytes| memchr::memmem::Finder::new(bytes)).collect();
+    // Asked as a render ends, it's refused until that's all over.
+    until("the encryption", || runner.run_raw("encrypt it", &["vault", "encrypt", "--passphrase-file", &pass, "--json"], &scratch.path).map(|done| done.exit_code == 0))?;
+    let status = runner.run_json("where it's open", &["vault", "status", "--json"], &scratch.path)?;
+    let view = std::path::PathBuf::from(status["view"].as_str().ok_or_else(|| failed(format!("no view: {status}")))?);
+    let left: Vec<_> = [(home.path(), view.as_path()), (&scratch.path, store.as_path())].into_iter().flat_map(|(root, but)| files_below(root, &[but]))
+        .filter(|file| std::fs::read(file).is_ok_and(|bytes| wanted.iter().any(|piece| piece.find(&bytes).is_some()))).collect();
+    if !left.is_empty() { return Err(failed(STORE_FAILED)); }
+    scratch.mark_succeeded();
+    Ok(())
+}
+
+/// A large picture's crop outlasts the encryption of its project: it's kept nowhere, or in the project's store.
+async fn encrypted_while_cropped(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
+    let failed = |why: String| JourneyError::Assertion(why);
+    let mut scratch = ScratchProject::allocate("j1_crop", runner.env().clone(), config.keep_on_failure)?;
+    let (at, pass) = (scratch.path.to_string_lossy().into_owned(), scratch.write_support_file("pass.txt", &random_hex(16))?.to_string_lossy().into_owned());
+    let made = runner.run_json("new, unencrypted, for a crop", &["new", &at, "--unencrypted", "--no-open", "--json"], &scratch.support_dir)?;
+    let (id, picture) = (made["id"].as_str().unwrap_or_default(), scratch.support_dir.join("large.png"));
+    // Small as a file, so the encryption is quick, and long to crop.
+    let drawn = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=14000x14000", "-frames:v", "1"]).arg(&picture).status()?;
+    if !drawn.success() { return Err(failed("ffmpeg made no picture".into())); }
+    runner.run_ok_stdin("bring in a large picture", &["apply", "-f", "-", "--json"], &scratch.path, &format!("large:\n  kind: image\n  takes:\n    - file: {}\n", picture.display()))?;
+    let (url, token) = calcifer(runner)?;
+    let client = reqwest::Client::builder().build().map_err(|e| failed(e.to_string()))?;
+    let crop = tokio::spawn(client.post(format!("{url}/v1/projects/{id}/assets/large/crop")).bearer_auth(token).json(&json!({"x": 0.0, "y": 0.0, "w": 0.99, "h": 0.99})).send());
+    // It's under way once it's been sent.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    if crop.is_finished() { return Err(failed("the crop was over before the encryption: this proves nothing".into())); }
+    runner.run_json("encrypt it", &["vault", "encrypt", "--passphrase-file", &pass, "--json"], &scratch.path)?;
+    let outlasted = !crop.is_finished();
+    let answer = crop.await.map_err(|e| failed(e.to_string()))?.map_err(|e| failed(e.to_string()))?.status();
+    let found = pictures_outside(&scratch.path)?;
+    if !found.is_empty() { return Err(failed(STORE_FAILED.into())); }
+    eprintln!("    the crop outlasted the encryption: {outlasted}, and was answered {answer}");
     scratch.mark_succeeded();
     Ok(())
 }
 
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
     encrypted_among_thumbnails(config, runner).await?;
+    encrypted_with_its_pieces(config, runner)?;
+    encrypted_while_cropped(config, runner).await?;
     let mut scratch = ScratchProject::allocate("j1_vault", runner.env().clone(), config.keep_on_failure)?;
     let proj_str = scratch.path.to_string_lossy().into_owned();
     let pass1_text = format!("cozy-j1-pass1-{}", random_hex(8));

@@ -225,7 +225,6 @@ fn encrypted_vault_frame_extraction_stays_in_private_cache_with_zero_stray_asset
         let home = api.machines.hubs.home();
         let (png_sha, png_path) = super::video_timeline::extract_frame_ref(
             &project.folder,
-            home,
             &resolved_path,
             &video_sha,
             48,
@@ -897,7 +896,6 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
         let frame_plan = *assembly.shot_plans.get("s1").unwrap();
         let inputs = super::video_timeline::prepare_shot_inputs(
             &project.folder,
-            api.machines.hubs.home(),
             &tl,
             &assembly,
             &prepared,
@@ -982,7 +980,6 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
             let fp2 = *asm2.shot_plans.get("s2").unwrap();
             let inp2 = super::video_timeline::prepare_shot_inputs(
                 &project.folder,
-                api.machines.hubs.home(),
                 &tl_audio,
                 &asm2,
                 &prep2,

@@ -186,6 +186,21 @@ pub(super) fn become_subreaper() -> crate::Result<()> {
     Err(crate::Error::unsupported(crate::Seam::Process))
 }
 
+/// A job ends its members with its last handle, this process's end included.
+#[cfg(feature = "seams-core")]
+pub(super) fn spawn_tied(command: &mut std::process::Command) -> io::Result<(std::process::Child, crate::contain::Scope)> {
+    let scope = crate::contain::Scope::create("").map_err(io::Error::other)?;
+    let mut child = command.spawn()?;
+    if let Err(error) = scope.adopt(child.id()) {
+        // Over already, it needs none.
+        if child.try_wait()?.is_none() {
+            let _ = child.kill();
+            return Err(io::Error::other(error));
+        }
+    }
+    Ok((child, scope))
+}
+
 pub(super) fn die_with_parent(_: u32) -> crate::Result<bool> {
     Err(crate::Error::unsupported(crate::Seam::Process))
 }

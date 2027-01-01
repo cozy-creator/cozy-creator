@@ -112,6 +112,8 @@ export interface ScratchProjectHandle {
   passphraseFile: string
   code: string
   url: string
+  /** Where its files can be read while it's open. */
+  view: string
   cleanup(): void
 }
 
@@ -128,6 +130,7 @@ export function createScratchProject(tag: string): ScratchProjectHandle {
   const created = JSON.parse(raw.trim().split("\n").pop() ?? "{}") as {
     code: string
     url?: string
+    view?: string
   }
   if (!created.code) {
     throw new Error(`cozy new did not return a project code: ${raw}`)
@@ -139,16 +142,17 @@ export function createScratchProject(tag: string): ScratchProjectHandle {
     passphraseFile,
     code: created.code,
     url: `/p/${created.code}`,
+    view: created.view ?? projectDir,
     cleanup() {
       cleanupScratchDir(projectDir, supportDir)
     },
   }
 }
 
-/** `node`, whose take is a file made here. */
-export function filed(scratch: ScratchProjectHandle, node: string, kind: "image" | "video", source: string) {
+/** `node`, whose take is a file made here, encoded as `how` says. */
+export function filed(scratch: ScratchProjectHandle, node: string, kind: "image" | "video", source: string, how: string[] = []) {
   const file = path.join(scratch.supportDir, `${node}.${kind === "image" ? "png" : "mp4"}`)
-  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", source, ...(kind === "image" ? ["-frames:v", "1"] : ["-t", "5", "-pix_fmt", "yuv420p"]), file])
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", source, ...(kind === "image" ? ["-frames:v", "1"] : ["-t", "5", "-pix_fmt", "yuv420p"]), ...how, file])
   return `${node}:\n  kind: ${kind}\n  takes:\n    - file: ${file}\n`
 }
 
