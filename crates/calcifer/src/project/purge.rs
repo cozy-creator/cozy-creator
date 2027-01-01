@@ -337,8 +337,7 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
             freed.retain(|sha256| !before.contains(sha256) || named.as_ref().is_some_and(|named| !named.has(sha256)));
         }
         // What a chat was shown of a film that goes, if nothing else has it: also where the search it's from is the last one and still lists it.
-        let of_film: BTreeSet<&String> = lock.assets.values().flat_map(super::folder::Asset::on_record).filter_map(|version| version.turn.as_ref())
-            .flat_map(super::chat::Turn::moments).filter(|(_, film)| freed.contains(*film)).map(|(moment, _)| moment).collect();
+        let of_film: BTreeSet<&String> = moments(&lock).filter(|(_, film)| freed.contains(*film)).map(|(moment, _)| moment).collect();
         if !of_film.is_empty() {
             stray.extend(lock.runs.iter().filter(|row| !on_its_way(row) && row.function.starts_with(api::calcifer::goes::FRAME_FINDER) && of_film.contains(&row.sha256)).map(row_key));
             let (kept, _) = kept_and_seen(&doc, &lock, &gone, &stray);
@@ -446,6 +445,11 @@ fn kept_and_seen(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKe
     (kept, seen)
 }
 
+/// The moments that chats were shown, each with its film.
+fn moments(lock: &Lock) -> impl Iterator<Item = (&String, &String)> {
+    lock.assets.values().flat_map(super::folder::Asset::on_record).filter_map(|version| version.turn.as_ref()).flat_map(super::chat::Turn::moments)
+}
+
 /// When the next box set aside in `lock` is due to go. One that's due by `now` and still there waits for a render.
 fn next_due(lock: &Lock, window: i64, now: i64) -> Option<i64> {
     let due = (lock.assets.iter()).filter(|(key, held)| key.contains(TOMBSTONE) && held.holds()).filter_map(|(_, held)| held.deleted_ms).map(|at| at + window);
@@ -471,6 +475,9 @@ impl Used {
         // What a run on its way makes is its box's, and what it reads is its render's.
         used.boxes.extend(lock.pending.values().flat_map(|pending| [pending.box_id.clone(), graph::name_key(&pending.asset)]).filter(|key| !key.is_empty()));
         used.any = lock.pending.values().any(|pending| pending.box_id.is_empty() || !lock.walk.asks.iter().any(|ask| ask.id == pending.ask));
+        // A moment that a question on its way holds keeps its film, or nothing would take it once that has gone.
+        let sent: BTreeSet<&String> = lock.pending.values().flat_map(|pending| pending.version.kept()).collect();
+        if !sent.is_empty() { used.files.extend(moments(lock).filter(|(moment, _)| sent.contains(moment)).map(|(_, film)| film.clone())); }
         // Asks of the same words share them: a project may have thousands of boxes.
         let mut docs: BTreeMap<&str, Doc> = BTreeMap::new();
         for ask in &lock.walk.asks {
