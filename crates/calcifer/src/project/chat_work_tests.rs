@@ -3184,6 +3184,14 @@ fn a_shot_says_how_it_follows() {
         }
         let more = chat.does("One more", &[("plan_timeline", json!({"name": "Fifty", "length_s": 50, "shots": [made("Sea", "The sea.", json!({"seconds": 4}))]}))]).await;
         assert!(!more[0].failed && more[0].output.contains("\"length_s\":50.0") && lasts(&chat) == [15.0, 16.0, 15.0], "{more:?}");
+        // The length asked for stays with the Timeline: a later call that says nothing of it is told when the film moves away from it, and so is a read.
+        let old = chat.does("In full", &[
+            ("plan_timeline", json!({"name": "Fifty", "shots": [{"shot": "Sea", "seconds": 12, "expanded": "summary:\nThe sea."}]})),
+            ("read_box", json!({"name": "Fifty"})),
+            ("plan_timeline", json!({"name": "Fifty", "shots": [{"shot": "Sea", "seconds": 4}]})),
+        ]).await;
+        assert!(old[0].output.contains("The film lasts 58.0 seconds and not 50") && old[1].output.contains("\"asked_length_s\":50"), "{old:?}");
+        assert!(!old[2].output.contains("The film lasts") && old[2].output.contains("\"asked_length_s\":50"), "{old:?}");
         // Given in other words with its full text, a shot has both, and still begins where it did. Without one, that's said, as the old one is for other words.
         let gate = |words: &str, more: Value| ("plan_timeline", json!({"name": "Fifty", "shots": [made("Low", words, more)]}));
         let said = chat.does("In full", &[
