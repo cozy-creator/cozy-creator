@@ -297,9 +297,15 @@ fn without(words: &str, slots: &[&str]) -> String {
     let named = graph::mentions(words).into_iter().filter_map(|inner| Some((inner, graph::mention(inner)?))).filter(|(_, read)| read.slot_key().is_some_and(|slot| slots.contains(&slot.as_str())));
     named.fold(words.trim().to_owned(), |words, (inner, read)| {
         let said = format!("<{inner}>");
-        let before = words.strip_prefix(&said).map(str::trim_start).filter(|rest| rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '<' | '"' | '[')));
+        // Before the words, where such names stand, also behind another of them.
+        let links = |ahead: &str| graph::mentions(ahead).into_iter().fold(ahead.to_owned(), |ahead, one| match graph::mention(one).and_then(|read| read.slot_key()) {
+            Some(_) => ahead.replace(&format!("<{one}>"), ""),
+            None => ahead,
+        }).trim().is_empty();
+        let before = words.split_once(&said).filter(|(ahead, _)| links(ahead)).map(|(ahead, rest)| (ahead, rest.trim_start()))
+            .filter(|(_, rest)| rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '<' | '"' | '[')));
         match before {
-            Some(rest) => rest.to_owned(),
+            Some((ahead, rest)) => format!("{ahead}{rest}"),
             None if read.slot_key().as_deref() == Some("pickup") || read.span.is_some() => words.replace(&said, read.name),
             None => words.replace(&said, &format!("<{}>", read.name)),
         }
