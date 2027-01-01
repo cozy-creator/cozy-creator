@@ -1923,7 +1923,7 @@ impl PluginHost {
         );
         load_weights.insert_resource(strassen_model::INVOKE_STRENGTHS_RESOURCE_KEY, Arc::new(bind.invoke_strengths.clone()));
         let lora_activations = crate::lora_slots::at_strengths_asked(&call.hints.lora_activations, bind.invoke_strengths);
-        if let Some(cap) = load_ctx.vram_cap_bytes {
+        if let Some(cap) = load_ctx.effective_live_vram_cap() {
             load_weights.insert_resource(
                 strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
                 Arc::new(cap),
@@ -2065,7 +2065,7 @@ impl PluginHost {
                         let engine = build_plugin_engine(
                             load_ctx.device,
                             load_ctx.sidecar_path,
-                            load_ctx.vram_cap_bytes,
+                            load_ctx.effective_live_vram_cap(),
                         )?;
                         let host = strassen_model::WorkerLlmHost::open_for_plan(
                             engine,
@@ -2076,6 +2076,15 @@ impl PluginHost {
                         Ok(Arc::new(host))
                     },
                 )?;
+                if warm_cache.applied_vram_cap().is_none() {
+                    warm_cache.set_applied_vram_cap(load_ctx.effective_live_vram_cap());
+                }
+                if let Some(ctrl) = load_ctx.vram_cap_controller.clone().or_else(|| {
+                    crate::server::active_yield_gate(run_ctx.request_id())
+                        .and_then(|g| g.vram_cap_controller())
+                }) {
+                    worker.set_vram_cap_controller(Some(ctrl));
+                }
 
                 let lora_slots = crate::lora_slots::extract_plugin_lora_slots(
                     &active_dit,
@@ -2241,14 +2250,22 @@ impl PluginHost {
                     let engine = build_plugin_engine(
                         load_ctx.device,
                         load_ctx.sidecar_path,
-                        load_ctx.vram_cap_bytes,
+                        load_ctx.effective_live_vram_cap(),
                     )?;
                     let store = Arc::new(CheckpointWeightStore::new());
-                    HostAuthorSession::open_for_session(engine, &load_weights, store)
-                        .map(WarmEntrypointSession::new)
-                        .map_err(model_error_to_strassen)
+                    let mut host =
+                        HostAuthorSession::open_for_session(engine, &load_weights, store)
+                            .map_err(model_error_to_strassen)?;
+                    if let Some(ctrl) = load_ctx.vram_cap_controller.clone() {
+                        host.set_vram_cap_controller(Some(ctrl));
+                    }
+                    Ok(WarmEntrypointSession::new(host))
                 },
             )?;
+            if let Some(ctrl) = load_ctx.vram_cap_controller.clone() {
+                lease.host_mut().set_vram_cap_controller(Some(ctrl));
+                let _ = lease.host_mut().apply_pending_live_vram_cap();
+            }
             if let Err(err) = lease.host.mount_plan(&load_weights, &mount_plan) {
                 lease.discard();
                 return Err(model_error_to_strassen(err));
@@ -2335,7 +2352,40 @@ impl PluginHost {
                 }
             }
 
+            // Re-drain any live ShrinkVram/ExpandVram that arrived during mount_plan or LoRA swap,
+            // then propagate the freshest effective cap into `run_weights`, `NativeTeAdapter`, and
+            // `InvokeMeta` so `run_request_configured` never sees a stale pre-shrink/pre-expand cap.
+            if load_ctx.vram_cap_controller.is_some() {
+                let _ = lease.host_mut().apply_pending_live_vram_cap();
+            }
+            let effective_vram_cap_bytes = load_ctx.effective_live_vram_cap();
             let primary_engine = Arc::clone(lease.host.engine());
+            run_weights.insert_resource(
+                strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
+                Arc::new(effective_vram_cap_bytes.unwrap_or(0)),
+            );
+            let effective_vram_budget_bytes = match effective_vram_cap_bytes {
+                Some(cap) => {
+                    let eng_budget = primary_engine.vram_budget_bytes();
+                    if eng_budget > 0 {
+                        eng_budget.min(cap)
+                    } else {
+                        cap
+                    }
+                }
+                None => {
+                    let eng_budget = primary_engine.vram_budget_bytes();
+                    if eng_budget > 0 {
+                        eng_budget
+                    } else {
+                        load_ctx.vram_budget_bytes
+                    }
+                }
+            };
+            run_weights.insert_resource(
+                strassen_model::VRAM_BUDGET_BYTES_RESOURCE_KEY,
+                Arc::new(effective_vram_budget_bytes),
+            );
             let native_te_cache = lease.native_te_cache.clone();
             let bound_te_checkpoints: Vec<(&str, &Arc<tensorfs::store::Checkpoint>)> = bind
                 .active_slots()
@@ -2349,7 +2399,7 @@ impl PluginHost {
                     &bound_te_checkpoints,
                     spec.title,
                 )
-                .with_vram_cap_bytes(load_ctx.vram_cap_bytes)
+                .with_vram_cap_bytes(effective_vram_cap_bytes)
             });
             let vram_reliever = HostVramReliever {
                 native_te_cache: Some(&native_te_cache),
@@ -2357,7 +2407,7 @@ impl PluginHost {
             let request_id = run_ctx.request_id().to_owned();
             let invoke_meta = strassen_model::InvokeMeta {
                 variant_name: bind.variant_name.to_owned(),
-                vram_cap_bytes: load_ctx.vram_cap_bytes,
+                vram_cap_bytes: effective_vram_cap_bytes,
                 invoke_unbound: bind.invoke_unbound.clone(),
                 request_id: Some(request_id.clone()),
                 authority_scope: run_ctx.authority_scope().map(str::to_owned),

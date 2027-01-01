@@ -425,6 +425,25 @@ pub struct ReclaimReport {
     pub rung_reached: u8,
 }
 
+/// Summary returned by [`GpuMemoryManager::apply_vram_cap_and_reclaim`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VramCapApplyReport {
+    /// Committed software VRAM cap (bytes), or `None` when uncapped.
+    pub vram_cap_bytes: Option<usize>,
+    /// Live tracked resident VRAM bytes (`weight + scratch + persistent`) after reclaim.
+    pub resident_bytes: usize,
+    /// Total accounted owned VRAM bytes (`resident_bytes + own_external_vram_bytes`) after reclaim.
+    pub actual_vram_bytes: usize,
+    /// Total bytes reclaimed during this cap transition.
+    pub reclaimed_bytes: usize,
+    /// True when an active [`LoopPlan`]'s `LoopPrefix`/`StreamTail` boundary was recomputed.
+    pub repinned_active_loop: bool,
+    /// True when `vram_cap_bytes` changed (caller should invalidate captured CUDA Graphs).
+    pub cap_changed: bool,
+    /// True when the cap shrunk below its previous value.
+    pub shrunk: bool,
+}
+
 impl ReclaimReport {
     #[inline]
     pub fn max_rung(&self) -> ReclaimRung {
@@ -1204,6 +1223,117 @@ impl GpuMemoryManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .vram_cap_bytes
+    }
+
+    /// Apply a live VRAM cap change and cooperatively reclaim any over-cap allocation:
+    /// 1. Updates `vram_cap_bytes` via [`Self::set_vram_cap`] (bumping `room_epoch`).
+    /// 2. If an active [`LoopPlan`] is armed and its regions were auto-classified, re-partitions
+    ///    the `LoopPrefix` / `StreamTail` boundary against the updated usable budget so excess
+    ///    prefix blocks become `StreamTail` (evictable on shrink) or re-pin on expand.
+    /// 3. If live allocation exceeds the new cap/usable budget, runs [`Self::reclaim`] (and drains
+    ///    any remaining pending persistent fences) until allocation is `<= cap_bytes` or no more
+    ///    reclaimable VRAM remains.
+    pub fn apply_vram_cap_and_reclaim(&self, cap_bytes: Option<usize>) -> Result<VramCapApplyReport> {
+        self.check_not_poisoned()?;
+        let prev_cap = self.vram_cap_bytes();
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        let cap_changed = prev_cap != normalized;
+        let shrunk = normalized.unwrap_or(usize::MAX) < prev_cap.unwrap_or(usize::MAX);
+
+        self.set_vram_cap(normalized);
+
+        let active_phase = if cap_changed {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_plan.as_ref().and_then(|ap| {
+                ap.plan
+                    .upgrade()
+                    .and_then(|plan| plan.phase_group_and_regions(ap.phase_idx))
+            })
+        } else {
+            None
+        };
+        let auto_eligible = active_phase
+            .as_ref()
+            .is_some_and(|(_, regions)| {
+                regions.len() > 1 && !regions.iter().any(|r| r.is_pin_class_explicit())
+            });
+
+        let mut repinned_active_loop = false;
+        // On shrink, reclassify excess LoopPrefix regions into StreamTail BEFORE reclaim so
+        // `reclaim()` is permitted to evict them immediately.
+        if shrunk
+            && auto_eligible
+            && let Some((group_id, regions)) = active_phase.as_ref()
+        {
+            let budget = self.auto_prefix_weight_budget_for(regions);
+            let _ = self.apply_loop_prefix_auto(
+                *group_id,
+                regions,
+                budget,
+                crate::weights::AHEAD_DEPTH + 1,
+            );
+            repinned_active_loop = true;
+        }
+
+        let nvml_used_bytes = || -> usize {
+            self.backend
+                .nvml_process_used_bytes(std::process::id())
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0)
+        };
+
+        let mut reclaimed_bytes = 0usize;
+        if let Some(cap) = normalized {
+            let excess = self
+                .tracked_resident_bytes()
+                .saturating_sub(self.usable_capacity_bytes())
+                .max(self.total_accounted_bytes().saturating_sub(cap))
+                .max(nvml_used_bytes().saturating_sub(cap));
+            if excess > 0 {
+                let report = self.reclaim(excess)?;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(report.reclaimed_bytes);
+            }
+            let still_over = shrunk
+                || self.tracked_resident_bytes() > self.usable_capacity_bytes()
+                || self.total_accounted_bytes() > cap
+                || nvml_used_bytes() > cap;
+            if still_over {
+                if self.persistent_stats().pending_fence_bytes > 0 {
+                    reclaimed_bytes =
+                        reclaimed_bytes.saturating_add(self.sync_pending_persistent_fences()?);
+                }
+                reclaimed_bytes = reclaimed_bytes.saturating_add(self.trim_fast()?);
+            }
+        }
+
+        // Recompute the active LoopPlan prefix AFTER `reclaim()` + fence/trim drain so stale
+        // scratch/pending slabs do not cause shrink to underestimate available prefix budget
+        // (and expand immediately widens back to full residency).
+        if cap_changed
+            && auto_eligible
+            && let Some((group_id, regions)) = active_phase.as_ref()
+        {
+            let budget = self.auto_prefix_weight_budget_for(regions);
+            let _ = self.apply_loop_prefix_auto(
+                *group_id,
+                regions,
+                budget,
+                crate::weights::AHEAD_DEPTH + 1,
+            );
+            repinned_active_loop = true;
+        }
+
+        let resident_bytes = self.tracked_resident_bytes();
+        let actual_vram_bytes = self.total_accounted_bytes().max(nvml_used_bytes());
+        Ok(VramCapApplyReport {
+            vram_cap_bytes: normalized,
+            resident_bytes,
+            actual_vram_bytes,
+            reclaimed_bytes,
+            repinned_active_loop,
+            cap_changed,
+            shrunk,
+        })
     }
 
     // -----------------------------------------------------------------------

@@ -115,6 +115,11 @@ pub trait WarmCacheValue {
     fn is_busy(&self) -> bool {
         false
     }
+
+    /// Last live software VRAM cap committed to this runner (`None` when untracked).
+    fn applied_vram_cap(&self) -> Option<Option<u64>> {
+        None
+    }
 }
 
 impl WarmCacheValue for () {}
@@ -413,6 +418,9 @@ pub struct WarmCacheEntry<T> {
     pub value: T,
     pub residency: WarmResidency,
     pub last_used_seq: u64,
+    /// Last live software VRAM cap applied to this warm runner (`None` = no explicit live cap
+    /// pushed yet; `Some(cap)` = committed software cap in bytes, or `Some(None)` = uncapped).
+    pub applied_vram_cap: Option<Option<u64>>,
 }
 
 /// Metadata retained inside [`WarmSlot::Leased`] while a runner is actively checked out by a run
@@ -868,11 +876,13 @@ impl<T> WarmRunnerCache<T> {
                                 }
                             },
                         );
+                        let applied_vram_cap = v.applied_vram_cap();
                         *guard = WarmSlot::Warm(WarmCacheEntry {
                             key,
                             value: v,
                             residency,
                             last_used_seq: next_warm_use_seq(),
+                            applied_vram_cap,
                         });
                         None
                     }
@@ -947,7 +957,11 @@ impl<T> WarmRunnerCache<T> {
 
     /// Stores a warm runner under `key` at [`WarmResidency::Gpu`], dropping any previous entry
     /// outside the lock.
-    pub fn insert(&self, key: WarmRunnerKey, value: T) {
+    pub fn insert(&self, key: WarmRunnerKey, value: T)
+    where
+        T: WarmCacheValue,
+    {
+        let applied_vram_cap = value.applied_vram_cap();
         let previous = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(
@@ -957,11 +971,40 @@ impl<T> WarmRunnerCache<T> {
                     value,
                     residency: WarmResidency::Gpu,
                     last_used_seq: next_warm_use_seq(),
+                    applied_vram_cap,
                 }),
             )
         };
         if let WarmSlot::Warm(entry) = previous {
             drop(entry);
+        }
+    }
+
+    /// Last live software VRAM cap recorded on the idle warm runner in this slot, if any.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal", test)), allow(dead_code))]
+    pub(crate) fn applied_vram_cap(&self) -> Option<Option<u64>> {
+        match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            WarmSlot::Warm(entry) => entry.applied_vram_cap,
+            WarmSlot::Empty | WarmSlot::Leased(_) => None,
+        }
+    }
+
+    /// Record the software VRAM cap currently applied on an idle warm runner in this slot.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal", test)), allow(dead_code))]
+    pub(crate) fn set_applied_vram_cap(&self, cap_bytes: Option<u64>) {
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        if let WarmSlot::Warm(entry) = &mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            entry.applied_vram_cap = Some(normalized);
+        }
+    }
+
+    /// True when an idle warm runner is present and its last applied live VRAM cap differs from
+    /// `target_cap` (for example, after an active sibling model consumed `ExpandVram` mid-run).
+    pub(crate) fn needs_vram_cap_sync(&self, target_cap: Option<u64>) -> bool {
+        let normalized = target_cap.filter(|&c| c > 0);
+        match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            WarmSlot::Warm(entry) => matches!(entry.applied_vram_cap, Some(applied) if applied != normalized),
+            WarmSlot::Empty | WarmSlot::Leased(_) => false,
         }
     }
 }
@@ -1262,6 +1305,13 @@ impl WarmCacheValue for WarmRunner {
             Self::LlmWorker(_) => None,
         }
     }
+
+    fn applied_vram_cap(&self) -> Option<Option<u64>> {
+        match self {
+            Self::Entrypoint(s) => Some(s.host().applied_vram_cap_bytes()),
+            Self::LlmWorker(_) => None,
+        }
+    }
 }
 
 /// Type alias for the warm runner cache slot carried on `LoadedConstruction`.
@@ -1301,12 +1351,51 @@ impl ConstructionWarmCache {
             Target::None => 0,
         }
     }
+
+    /// Apply a live VRAM cap change to an idle warm runner without blocking the warm cache mutex
+    /// across worker IPC. Returns `(actual_vram_bytes, invalidated_graphs)`.
+    pub(crate) fn apply_live_vram_cap(&self, cap_bytes: Option<u64>) -> (u64, u64) {
+        enum Target {
+            Worker(Arc<strassen_model::WorkerLlmHost>),
+            EntrypointDone((u64, u64)),
+            None,
+        }
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        let target = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *guard {
+                WarmSlot::Warm(entry) => {
+                    entry.applied_vram_cap = Some(normalized);
+                    match &mut entry.value {
+                        WarmRunner::LlmWorker(w) => Target::Worker(Arc::clone(w)),
+                        WarmRunner::Entrypoint(s) => {
+                            Target::EntrypointDone(s.host_mut().apply_live_vram_cap(normalized))
+                        }
+                    }
+                }
+                WarmSlot::Empty | WarmSlot::Leased(_) => Target::None,
+            }
+        };
+        match target {
+            Target::Worker(w) => w.apply_live_vram_cap(normalized),
+            Target::EntrypointDone(out) => out,
+            Target::None => (0, 0),
+        }
+    }
 }
 
 #[cfg(not(any(feature = "cuda", feature = "metal")))]
 impl ConstructionWarmCache {
     pub(crate) fn forget_project(&self, _project: &str) -> usize {
         0
+    }
+
+    pub(crate) fn apply_live_vram_cap(&self, cap_bytes: Option<u64>) -> (u64, u64) {
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        if let WarmSlot::Warm(entry) = &mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            entry.applied_vram_cap = Some(normalized);
+        }
+        (0, 0)
     }
 }
 

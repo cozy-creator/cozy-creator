@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -458,7 +458,8 @@ pub struct Engine {
     arch: SmArch,
     device_ordinal: i32,
     sm_count: i32,
-    vram_budget_bytes: u64,
+    physical_total_vram_bytes: u64,
+    vram_budget_bytes: AtomicU64,
     /// Never freed: a graph recorded on the card points to it.
     signs: &'static Signs,
     pub(crate) backend: EngineBackend,
@@ -470,7 +471,8 @@ impl Engine {
             arch,
             device_ordinal: -1,
             sm_count: 1,
-            vram_budget_bytes,
+            physical_total_vram_bytes: vram_budget_bytes,
+            vram_budget_bytes: AtomicU64::new(vram_budget_bytes),
             signs: Box::leak(Box::default()),
             backend,
         })
@@ -598,7 +600,8 @@ impl Engine {
                 arch,
                 device_ordinal: config.device,
                 sm_count,
-                vram_budget_bytes,
+                physical_total_vram_bytes,
+                vram_budget_bytes: AtomicU64::new(vram_budget_bytes),
                 signs,
                 backend: EngineBackend::Cuda(Arc::new(CudaEngineInner {
                     cublas_workspace,
@@ -647,7 +650,8 @@ impl Engine {
             arch,
             device_ordinal: 0,
             sm_count: 1,
-            vram_budget_bytes,
+            physical_total_vram_bytes: vram_budget_bytes,
+            vram_budget_bytes: AtomicU64::new(vram_budget_bytes),
             signs: Box::leak(Box::default()),
             backend: EngineBackend::Metal(Box::new(MetalEngineInner { ctx })),
         }))
@@ -675,8 +679,33 @@ impl Engine {
     }
 
     #[inline]
+    pub fn physical_total_vram_bytes(&self) -> u64 {
+        self.physical_total_vram_bytes
+    }
+
+    #[inline]
     pub fn vram_budget_bytes(&self) -> u64 {
+        self.vram_budget_bytes.load(Ordering::Acquire)
+    }
+
+    /// Expected live VRAM budget after clamping `cap_bytes` (`None` or `Some(0)` restores the
+    /// physical GPU total VRAM budget).
+    #[inline]
+    pub fn expected_vram_budget_bytes(&self, cap_bytes: Option<u64>) -> u64 {
+        match cap_bytes.filter(|&c| c > 0) {
+            Some(cap) if self.physical_total_vram_bytes > 0 => {
+                cap.min(self.physical_total_vram_bytes)
+            }
+            Some(cap) => cap,
+            None => self.physical_total_vram_bytes,
+        }
+    }
+
+    /// Dynamically update this engine's live VRAM budget ceiling.
+    /// Passing `None` (or `Some(0)`) restores the physical GPU total VRAM budget.
+    pub fn set_vram_budget_bytes(&self, cap_bytes: Option<u64>) {
         self.vram_budget_bytes
+            .store(self.expected_vram_budget_bytes(cap_bytes), Ordering::Release);
     }
 
     /// Tells while a run computes that it goes on.

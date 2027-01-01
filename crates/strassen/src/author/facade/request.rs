@@ -106,6 +106,25 @@ impl<'r> RequestPool<'r> {
         self.host.borrow_mut().forget_llm_prefix_scope(project)
     }
 
+    /// Attach or clear a shared [`crate::yield_gate::LiveVramCapController`].
+    pub fn set_vram_cap_controller(
+        &self,
+        controller: Option<Arc<crate::yield_gate::LiveVramCapController>>,
+    ) {
+        self.host.borrow_mut().set_vram_cap_controller(controller);
+    }
+
+    /// Apply any pending live VRAM cap transition cleanly between token steps.
+    pub fn apply_pending_live_vram_cap(&self) -> bool {
+        self.host.borrow_mut().apply_pending_live_vram_cap()
+    }
+
+    /// Immediately apply a live VRAM cap transition, returning
+    /// `(actual_vram_bytes, invalidated_graphs)`.
+    pub fn apply_live_vram_cap(&self, cap_bytes: Option<u64>) -> (u64, u64) {
+        self.host.borrow_mut().apply_live_vram_cap(cap_bytes)
+    }
+
     /// Drain queued dropped tensors, states, and KV caches after flushing pending reusable commits.
     pub fn reclaim_dropped_handles(&self) {
         self.host.borrow_mut().reclaim_dropped_handles();

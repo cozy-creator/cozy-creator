@@ -795,6 +795,9 @@ pub struct LiveBackendStats {
     pub cuda_graph_follows: u64,
     /// Number of recoverable CUDA Graph capture declines that fell back cleanly to eager launch.
     pub cuda_graph_fallbacks: u64,
+    /// Number of live CUDA Graph cache invalidations triggered by dynamic VRAM cap transitions.
+    #[serde(default)]
+    pub cuda_graph_invalidations: u64,
     /// Cumulative number of pinned weights evicted because the next plan does not name them.
     pub pinned_weights_evicted_total: u64,
     /// Cumulative bytes of pinned weights evicted because the next plan does not name them.
@@ -11601,6 +11604,82 @@ impl LiveExecBackend {
         if target > 0 {
             self.drain_ephemeral_internal(true, target);
         }
+    }
+
+    /// Currently active software OOM ceiling (bytes), if configured.
+    #[inline]
+    pub fn oom_limit_bytes(&self) -> Option<u64> {
+        self.config.oom_limit_bytes
+    }
+
+    /// Apply a live VRAM cap change at a safe step boundary:
+    /// 1. Drains in-flight pinned DMA ring copies (`dma_ring`), synchronizes streams, invalidates
+    ///    all captured CUDA Graphs (`retire_graphs(..., true)`), trims the CUDA driver graph
+    ///    mempool (`cuDeviceGraphMemTrim`), and clears `declined_captures` so subsequent steps
+    ///    never replay a graph bound to an old resident weight prefix.
+    /// 2. Updates `self.config.oom_limit_bytes` and `self.engine.set_vram_budget_bytes(...)`.
+    /// 3. When `evict_excess` is true and shrinking below currently resident pinned weights +
+    ///    scratch, retires idle scratch and evicts excess pinned weights so resident allocation
+    ///    drops `<= cap_bytes`.
+    ///
+    /// Returns `(invalidated_graph_count, evicted_bytes)`.
+    pub fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
+        self.apply_live_vram_cap_with_evict(cap_bytes, true)
+    }
+
+    pub(crate) fn apply_live_vram_cap_with_evict(
+        &mut self,
+        cap_bytes: Option<u64>,
+        evict_excess: bool,
+    ) -> (u64, u64) {
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        let before_pinned = self.resident_pinned_bytes();
+        let before_scratch = self.idle_scratch_bytes() as u64;
+        let invalidated_graphs = self.stats.captured_graph_count;
+
+        self.declined_captures.clear();
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda()
+            && let Some(state) = self.cuda_state.as_mut()
+        {
+            if let Ok(cuda) = self.engine.cuda_inner() {
+                let _ = cuda.bind_thread_context();
+            }
+            if let Some(ring) = state.dma_ring.as_mut() {
+                let _ = ring.drain();
+            }
+            let _ = self.engine.sync_compute();
+            let _ = self.engine.sync_copy();
+            retire_graphs(&self.engine, state, true);
+            let _ = self.engine.trim_device_graph_mempool();
+            state.prepared_exec_generation = state.prepared_exec_generation.wrapping_add(1).max(1);
+            state.last_residency_mode = None;
+        }
+        self.stats.captured_graph_count = 0;
+        self.stats.cuda_graph_invalidations = self.stats.cuda_graph_invalidations.saturating_add(1);
+
+        self.config.oom_limit_bytes = normalized;
+        self.engine.set_vram_budget_bytes(normalized);
+
+        if evict_excess && let Some(cap) = normalized {
+            let live_held = self
+                .resident_pinned_bytes()
+                .saturating_add(self.idle_scratch_bytes() as u64)
+                .saturating_add(self.tensor_store.resident_tensor_bytes());
+            let excess = live_held.saturating_sub(cap);
+            if excess > 0 {
+                let target = usize::try_from(excess).unwrap_or(usize::MAX);
+                self.reclaim_idle_storage(target);
+            }
+        }
+
+        let after_held = self
+            .resident_pinned_bytes()
+            .saturating_add(self.idle_scratch_bytes() as u64);
+        let evicted = before_pinned
+            .saturating_add(before_scratch)
+            .saturating_sub(after_held);
+        (invalidated_graphs, evicted)
     }
 
     fn drain_ephemeral_internal(&mut self, clear_pinned: bool, target: usize) {

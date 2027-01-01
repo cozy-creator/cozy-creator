@@ -1132,6 +1132,7 @@ mod tests {
                     constructions: vec![],
                     memo: None,
                     gpu_memory_limit: None,
+                    external_vram_cap_bytes: None,
                     shared: false,
                     display_limit: vec![],
                     wasm_module: None,

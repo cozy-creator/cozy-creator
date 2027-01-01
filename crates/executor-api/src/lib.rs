@@ -266,6 +266,11 @@ pub enum Command {
     /// some back before its next step and goes on slower; consumed out of band, without a reply. What came back shows in what its
     /// process holds.
     GiveBackRam(GiveBackRam),
+    /// Update the worker's live software VRAM cap for elastic VRAM shrinking and expansion.
+    /// Consumed out-of-band without killing or pausing active invocations; applied immediately when
+    /// idle or at the next safe step boundary during active inference, emitting
+    /// [`Event::VramCapApplied`] once committed.
+    SetVramCap(SetVramCap),
     /// Evict all in-memory transient caches (Tier-0 stage memo, pre-encode cache, queued
     /// project-scoped preparations) associated with an encrypted/private project when that
     /// project locks or closes (`cl-1416` / RB-3). They go at once, and what the call that runs still has goes after it, with the reply.
@@ -288,7 +293,7 @@ pub enum Command {
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 17] = [
+    pub const NAMES: [&'static str; 18] = [
         "hello",
         "start",
         "load",
@@ -300,6 +305,7 @@ impl Command {
         "preview",
         "release",
         "give_back_ram",
+        "set_vram_cap",
         "forget_project",
         "mint_nccl_unique_id",
         "init_nccl_comm",
@@ -328,6 +334,7 @@ impl Command {
             "preview" => Command::Preview(one(fields)?),
             "release" => Command::Release(one(fields)?),
             "give_back_ram" => Command::GiveBackRam(one(fields)?),
+            "set_vram_cap" => Command::SetVramCap(one(fields)?),
             "forget_project" => Command::ForgetProject(one(fields)?),
             "mint_nccl_unique_id" => Command::MintNcclUniqueId(one(fields)?),
             "init_nccl_comm" => Command::InitNcclComm(one(fields)?),
@@ -352,6 +359,7 @@ impl Command {
             Self::Preview(_) => "preview",
             Self::Release(_) => "release",
             Self::GiveBackRam(_) => "give_back_ram",
+            Self::SetVramCap(_) => "set_vram_cap",
             Self::ForgetProject(_) => "forget_project",
             Self::MintNcclUniqueId(_) => "mint_nccl_unique_id",
             Self::InitNcclComm(_) => "init_nccl_comm",
@@ -386,6 +394,11 @@ pub struct Start {
     /// card of this many bytes, the executor's memory budget, to test constrained VRAM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_memory_limit: Option<u64>,
+    /// External GPU arbiter lease VRAM cap in bytes for this rank (`None` when not running under
+    /// an external arbiter lease). Carried separately from `display_limit` so fluctuating desktop
+    /// display headroom never triggers CUDA graph invalidation or warm-model eviction on `Start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_vram_cap_bytes: Option<u64>,
     /// The machine's mode: idle memory yields to foreign programs too. Peers donate either way.
     #[serde(default)]
     pub shared: bool,
@@ -414,6 +427,7 @@ impl Default for Start {
             constructions: Vec::new(),
             memo: None,
             gpu_memory_limit: None,
+            external_vram_cap_bytes: None,
             shared: false,
             display_limit: Vec::new(),
             wasm_module: None,
@@ -506,6 +520,17 @@ pub struct GiveBackRam {
     /// How much of it even if the call gets many times slower.
     #[serde(default)]
     pub needed: u64,
+}
+
+/// Live software VRAM cap update sent out-of-band to a worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetVramCap {
+    /// New per-GPU software VRAM ceiling in bytes (`0` clears the software cap).
+    pub gpu_memory_limit: u64,
+    /// Optional monotonic sequence number echoed back in `Event::VramCapApplied`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cap_seq: u64,
 }
 
 /// Request the gang's rank-0 worker to mint an NCCL unique ID (`cl-1444`, Owner decision D2).
@@ -904,6 +929,8 @@ pub enum Event {
     NcclInitFailed,
     /// Worker completed `ncclCommAbort` and invalidated captured collectives (`cl-1444`).
     NcclCommAborted,
+    /// Worker committed a live [`Command::SetVramCap`] update.
+    VramCapApplied,
     #[serde(other)]
     Unknown,
 }
@@ -1366,6 +1393,15 @@ pub struct Frame {
     /// executor's GPUs. Present on `load`/`map`/`invoke` replies; `None` on other frame kinds.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub resident_models: Option<Vec<ResidentModel>>,
+    /// `vram_cap_applied`: committed per-GPU software VRAM cap in bytes (`0` = uncapped).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub vram_cap_bytes: u64,
+    /// `vram_cap_applied`: observed live GPU VRAM usage in bytes after applying the cap.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub actual_vram_bytes: u64,
+    /// `vram_cap_applied`: monotonic `SetVramCap.cap_seq` echoed back for fencing.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cap_seq: u64,
 }
 
 /// One request field an executor served other than as sent: a row of [`Frame::adjustments`], which
@@ -2204,6 +2240,55 @@ mod tests {
                 attempt_id: None,
             }) if request_id == "req-pause-legacy"
         ));
+
+        // `Command::SetVramCap`, `Event::VramCapApplied`, and `Start.external_vram_cap_bytes`
+        // round-trip cleanly and omit optional fields when unset.
+        let svc = Command::SetVramCap(SetVramCap {
+            gpu_memory_limit: 47 << 30,
+            cap_seq: 9,
+        });
+        assert_eq!(svc.name(), "set_vram_cap");
+        assert!(Command::NAMES.contains(&"set_vram_cap"));
+        let svc_wire = serde_json::to_vec(&svc).unwrap();
+        assert!(matches!(
+            Command::decode(&svc_wire).unwrap(),
+            Command::SetVramCap(SetVramCap {
+                gpu_memory_limit,
+                cap_seq: 9,
+            }) if gpu_memory_limit == (47 << 30)
+        ));
+        let applied = Frame {
+            event: Some(Event::VramCapApplied),
+            ok: true,
+            vram_cap_bytes: 47 << 30,
+            actual_vram_bytes: 42 << 30,
+            cap_seq: 9,
+            ..Frame::default()
+        };
+        let applied_rt: Frame =
+            serde_json::from_slice(&serde_json::to_vec(&applied).unwrap()).unwrap();
+        assert_eq!(applied_rt.event, Some(Event::VramCapApplied));
+        assert_eq!(applied_rt.vram_cap_bytes, 47 << 30);
+        assert_eq!(applied_rt.actual_vram_bytes, 42 << 30);
+        assert_eq!(applied_rt.cap_seq, 9);
+
+        let start_ext = Command::Start(Start {
+            devices: "0".into(),
+            application: "app".into(),
+            external_vram_cap_bytes: Some(24 << 30),
+            ..Start::default()
+        });
+        let start_ext_wire = serde_json::to_vec(&start_ext).unwrap();
+        assert!(matches!(
+            Command::decode(&start_ext_wire).unwrap(),
+            Command::Start(s) if s.external_vram_cap_bytes == Some(24 << 30)
+        ));
+        let start_no_ext = Command::Start(Start::default());
+        assert!(
+            !serde_json::to_string(&start_no_ext)
+                .unwrap()
+                .contains("external_vram_cap_bytes")
+        );
 
         // `Invoke.resume_checkpoint` defaults to false (omitted on wire) and round-trips.
         let inv_no_ckpt = Command::decode(

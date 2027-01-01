@@ -256,6 +256,21 @@ pub(crate) trait RequestHost {
     /// and host-resource overrides, and `llm_stats`) in O(1) without cloning.
     fn swap_lane(&mut self, lane: &mut LaneState);
     fn forget_llm_prefix_scope(&mut self, project: &str) -> usize;
+    /// Attach or clear a shared [`crate::yield_gate::LiveVramCapController`].
+    fn set_vram_cap_controller(
+        &mut self,
+        _controller: Option<Arc<crate::yield_gate::LiveVramCapController>>,
+    ) {
+    }
+    /// Apply any pending live VRAM cap transition at a safe step boundary.
+    fn apply_pending_live_vram_cap(&mut self) -> bool {
+        false
+    }
+    /// Immediately apply a live VRAM cap transition, returning
+    /// `(actual_vram_bytes, invalidated_graphs)`.
+    fn apply_live_vram_cap(&mut self, _cap_bytes: Option<u64>) -> (u64, u64) {
+        (0, 0)
+    }
     /// Snapshot `(pinned_bytes_uploaded_total, pinned_weights_evicted_total, resident_pinned_bytes,
     /// cuda_graph_captures, cuda_graph_replays)` from the underlying execution backend.
     fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64);

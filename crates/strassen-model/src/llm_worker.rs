@@ -301,6 +301,13 @@ enum WorkerCmd {
     Demote {
         reply_tx: mpsc::Sender<()>,
     },
+    SetVramCapController {
+        controller: Option<Arc<strassen::LiveVramCapController>>,
+    },
+    ApplyLiveVramCap {
+        cap_bytes: Option<u64>,
+        reply_tx: mpsc::Sender<(u64, u64)>,
+    },
     TryReclaimIdle {
         target_bytes: usize,
         reply_tx: mpsc::Sender<WorkerReclaimReport>,
@@ -715,6 +722,33 @@ impl WorkerLlmHost {
             let _ = rx.recv();
         }
     }
+
+    /// Attach or clear a shared [`strassen::LiveVramCapController`] on this LLM worker.
+    pub fn set_vram_cap_controller(
+        &self,
+        controller: Option<Arc<strassen::LiveVramCapController>>,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(WorkerCmd::SetVramCapController { controller });
+    }
+
+    /// Apply a live VRAM cap change on this LLM worker when idle.
+    pub fn apply_live_vram_cap(&self, cap_bytes: Option<u64>) -> (u64, u64) {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(WorkerCmd::ApplyLiveVramCap {
+                cap_bytes,
+                reply_tx: tx,
+            })
+            .is_ok()
+        {
+            rx.recv().unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        }
+    }
 }
 
 impl Drop for WorkerLlmHost {
@@ -813,6 +847,18 @@ fn handle_idle_cmd(
         WorkerCmd::Demote { reply_tx } => {
             state.core.demote();
             let _ = reply_tx.send(());
+            None
+        }
+        WorkerCmd::SetVramCapController { controller } => {
+            state.core.set_vram_cap_controller(controller);
+            None
+        }
+        WorkerCmd::ApplyLiveVramCap {
+            cap_bytes,
+            reply_tx,
+        } => {
+            let out = state.core.apply_live_vram_cap(cap_bytes);
+            let _ = reply_tx.send(out);
             None
         }
         WorkerCmd::TryReclaimIdle {
@@ -1074,6 +1120,16 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                                 let dropped = pool.forget_llm_prefix_scope(&project);
                                 let _ = reply_tx.send(dropped);
                             }
+                            WorkerCmd::SetVramCapController { controller } => {
+                                pool.set_vram_cap_controller(controller);
+                            }
+                            WorkerCmd::ApplyLiveVramCap {
+                                cap_bytes,
+                                reply_tx,
+                            } => {
+                                let out = pool.apply_live_vram_cap(cap_bytes);
+                                let _ = reply_tx.send(out);
+                            }
                             WorkerCmd::TryReclaimIdle { reply_tx, .. } => {
                                 gate_ref.finish_reclaim();
                                 let _ = reply_tx.send(WorkerReclaimReport::default());
@@ -1081,6 +1137,9 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                             other => deferred_cmds.push_back(other),
                         }
                     }
+                    // Apply any out-of-band `Command::SetVramCap` cleanly between token steps
+                    // while this worker thread exclusively holds `sess_guard`.
+                    pool.apply_pending_live_vram_cap();
                     active_counter.store(active.len() + 1, Ordering::Release);
 
                     // Instant cancellation check BEFORE polling this lane.
@@ -1183,6 +1242,9 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                         }
                     }
                 }
+                // Drain any live `SetVramCap` that arrived during the final token of the last task
+                // before leaving the active pool so it is never orphaned.
+                pool.apply_pending_live_vram_cap();
             });
             drop(host);
 

@@ -242,6 +242,10 @@ pub struct JobSpec {
     /// Optional total denoising step count for yield/expansion gating (`cr-497`).
     #[serde(default)]
     pub total_steps: Option<u64>,
+    /// True when this job executes inside an independent standalone worker process outside the
+    /// permanent worker pool, so permanent-worker crashes do not clear its GPU occupancy.
+    #[serde(default)]
+    pub uses_standalone_worker: bool,
 }
 impl Default for JobSpec {
     fn default() -> Self {
@@ -271,6 +275,7 @@ impl Default for JobSpec {
             concurrency: api::ConcurrencyMode::Exclusive,
             yieldable: true,
             total_steps: None,
+            uses_standalone_worker: false,
         }
     }
 }
@@ -346,6 +351,24 @@ impl ExternalGpuLease {
             .get(&ordinal)
             .copied()
             .unwrap_or(self.vram_cap_bytes)
+    }
+
+    /// Update the per-GPU VRAM cap for `ordinal` and refresh the summary `vram_cap_bytes`.
+    pub fn set_gpu_vram_cap(&mut self, ordinal: u32, cap_bytes: u64) {
+        self.set_gpu_vram_caps(&[ordinal], cap_bytes);
+    }
+
+    /// Update the per-GPU VRAM cap for `ordinals`, preserving existing caps on untouched GPUs,
+    /// and refresh the summary `vram_cap_bytes`.
+    pub fn set_gpu_vram_caps(&mut self, ordinals: &[u32], cap_bytes: u64) {
+        let fallback = self.vram_cap_bytes;
+        for &ord in &self.gpu_indices {
+            self.gpu_vram_caps.entry(ord).or_insert(fallback);
+        }
+        for &ord in ordinals {
+            self.gpu_vram_caps.insert(ord, cap_bytes);
+        }
+        self.sync_summary_cap();
     }
 
     /// Recompute `vram_cap_bytes` as the minimum cap across all currently held `gpu_indices`.
@@ -530,6 +553,12 @@ pub enum Event {
     },
     /// Opportunistic multi-GPU lease expansion (`ServerMsg::ExpandAvailable`).
     ExternalLeaseExpanded {
+        lease_id: String,
+        gpu_indices: Vec<u32>,
+        vram_cap_bytes: u64,
+    },
+    /// Live per-GPU VRAM cap update (`ServerMsg::ShrinkVram` / `ExpandVram`).
+    ExternalLeaseVramCapUpdated {
         lease_id: String,
         gpu_indices: Vec<u32>,
         vram_cap_bytes: u64,

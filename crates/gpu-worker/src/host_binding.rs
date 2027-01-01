@@ -360,8 +360,37 @@ pub struct LoadCtx<'a> {
     pub device: i32,
     pub vram_budget_bytes: u64,
     pub vram_cap_bytes: Option<u64>,
+    /// Static non-external VRAM cap ceiling (CLI `--vram-cap`, non-lease
+    /// `machine.gpu_memory_limit`, and active `display_limit`), kept separate from dynamic
+    /// external arbiter lease caps so mid-invoke `ExpandVram` can widen past a stale shrunk
+    /// `vram_cap_bytes` without ever exceeding static/display limits.
+    pub static_vram_cap_bytes: Option<u64>,
     pub sidecar_path: &'a Path,
     pub quant_policy: QuantPolicy,
+    /// Shared session-level live VRAM cap controller, passed directly so
+    /// `ConcurrencyMode::Multiplexed` LLM workers (which skip `ActiveYieldGuard`) receive live
+    /// `ShrinkVram`/`ExpandVram` updates between token steps.
+    pub vram_cap_controller: Option<Arc<strassen::LiveVramCapController>>,
+}
+
+impl LoadCtx<'_> {
+    /// Resolve the freshest effective software VRAM cap combining any live `LiveVramCapController`
+    /// override with `static_vram_cap_bytes`, falling back to `vram_cap_bytes` when no dynamic
+    /// `SetVramCap` has been delivered.
+    pub(crate) fn effective_live_vram_cap(&self) -> Option<u64> {
+        match self
+            .vram_cap_controller
+            .as_ref()
+            .and_then(|ctrl| ctrl.live_cap_override())
+        {
+            Some(live_cap) => match (live_cap, self.static_vram_cap_bytes.filter(|&c| c > 0)) {
+                (Some(live), Some(static_cap)) => Some(live.min(static_cap)),
+                (Some(live), None) => Some(live),
+                (None, static_cap) => static_cap,
+            },
+            None => self.vram_cap_bytes.filter(|&c| c > 0),
+        }
+    }
 }
 
 /// RAII temporary working directory under `invoke.scratch` / `invoke.spool` that removes itself
