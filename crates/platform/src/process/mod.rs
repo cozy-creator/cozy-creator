@@ -431,6 +431,22 @@ pub fn end_with_this_process(command: &mut Command) -> Result<()> {
     sys::end_with_this_process(command).map_err(Error::os("have a program end with this process"))
 }
 
+/// Starts `command`, which is killed once this process has ended, however that ends, or the thread that calls this: whoever starts it waits for
+/// it there. What's answered beside the child is held as long as that runs. macOS has nothing of the kind for a program of somebody else's:
+/// there it goes on.
+#[cfg(feature = "seams-core")]
+pub fn spawn_tied(command: &mut Command) -> io::Result<(std::process::Child, Tie)> {
+    sys::spawn_tied(command).map(|(child, tie)| (child, Tie(tie)))
+}
+
+/// See [`spawn_tied`].
+#[cfg(feature = "seams-core")]
+#[cfg(windows)]
+pub struct Tie(#[allow(dead_code)] crate::contain::Scope);
+#[cfg(feature = "seams-core")]
+#[cfg(not(windows))]
+pub struct Tie(#[allow(dead_code)] ());
+
 /// Descriptors a process hands itself across an exec (Unix): the slots [`hand_on_exec`] fills
 /// and [`take_handed`] reads. After [`reserve_handed`] no owner in this process holds one.
 #[cfg(unix)]

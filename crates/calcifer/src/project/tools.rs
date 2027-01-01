@@ -1682,13 +1682,15 @@ pub(crate) fn transparent_share(ffmpeg: &Path, picture: &Path) -> f64 {
 }
 
 /// The frame of `video` at `at` seconds (None: its last) as a PNG in `dir`. A take is what its function made, so one that ends
-/// before that gives its last frame: the bool says so.
-pub(crate) fn frame(ffmpeg: &Path, video: &Path, at: Option<f64>, dir: &Path) -> Result<(tempfile::NamedTempFile, bool), Error> {
+/// before that gives its last frame: the bool says so. `look`: the filters it goes through.
+/// `called`: what its name begins with.
+pub(crate) fn frame(ffmpeg: &Path, video: &Path, at: Option<f64>, look: Option<&str>, (dir, called): (&Path, &str)) -> Result<(tempfile::NamedTempFile, bool), Error> {
     let io = |e: std::io::Error| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't take a frame from {}: {e}.", video.display()));
-    let frame = tempfile::Builder::new().suffix(".png").tempfile_in(dir).map_err(io)?;
+    let frame = tempfile::Builder::new().prefix(called).suffix(".png").tempfile_in(dir).map_err(io)?;
     let grab = |seek: Vec<String>, once: bool| {
         let mut command = quiet(ffmpeg);
         command.args(seek).input(video);
+        if let Some(look) = look { command.args(["-vf", look]); }
         command.args(if once { &["-frames:v", "1", "-update", "1"][..] } else { &["-update", "1"][..] }).arg(frame.path());
         let done = command.output();
         let empty = std::fs::metadata(frame.path()).map_or(true, |meta| meta.len() == 0);

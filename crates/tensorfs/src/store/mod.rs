@@ -478,7 +478,7 @@ impl Store {
             let path = root.join(dir);
             create_dir_below(&root, &path).map_err(fail("create", &path))?;
         }
-        let store = Store {
+        Ok(Store {
             durability: Durability::of(&root),
             root,
             cache: true,
@@ -491,10 +491,7 @@ impl Store {
             leases,
             reconciling,
             _owner_lock,
-        };
-        store.convert_legacy_refs()?;
-        store.migrate_v029_layout()?;
-        Ok(store)
+        })
     }
 
     /// Brief in-process shared guard excluding concurrent GC inside this single writer.
