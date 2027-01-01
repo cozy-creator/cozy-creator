@@ -3,9 +3,10 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use api::error::{Error, Kind};
-use axum::{extract::{Path, State}, http::StatusCode};
+use axum::{Json, extract::{Path, State}, http::StatusCode};
+use serde_json::Value;
 
-use super::{Doc, Project, folder::{self, Asset, Version}, history::{self, Took}, video_timeline};
+use super::{Doc, Project, folder::{self, Asset, Version}, history::{self, Took}, nodes, video_timeline};
 use crate::api::{Api, Refusal};
 
 const NOUN: &str = "film";
@@ -17,6 +18,13 @@ fn found(project: &Project, name: &str, film: &str) -> Result<(Doc, folder::Lock
     let held = lock.asset(&doc.assets[i].name).into_iter().flat_map(|held: &Asset| &held.films).find(|held| held.id == film && held.of_shot.is_some()).cloned();
     let held = held.ok_or_else(|| Error::new(Kind::NotFound, "film_unknown", format!("{name} has no such film any more.")))?;
     Ok((doc, lock, i, held))
+}
+
+/// `GET /v1/projects/{id}/assets/{name}/films/{film}`: what it was made with, as a take read in full says it.
+pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name, film)): Path<(String, String, String)>) -> Result<Json<Value>, Refusal> {
+    let project = api.projects.get(&api, &id)?;
+    let (_, lock, _, held) = found(&project, &name, &film).map_err(Refusal)?;
+    nodes::film(&api, &project, &held, &lock).await.map(Json).map_err(Refusal)
 }
 
 pub(super) fn changed(project: &Project, name: &str) {
