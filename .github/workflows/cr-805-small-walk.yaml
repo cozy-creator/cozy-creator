@@ -15,6 +15,6 @@ jobs:
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           gh run download 53069675648 -D walk-small/a; gh run download 53069670685 -n tfs -D walk-small/new; gh run download 53064130648 -n kernels-new -D walk-small/k; find walk-small -type f | xargs ls -la
-          cp $(find walk-small/a -name cozy -type f | head -1) walk-small/new/cozy; cp $(find walk-small/k -name '*.so') walk-small/new/
+          cp $(find walk-small/a -name cozy-linux-x86_64 -type f | head -1) walk-small/new/cozy; cp $(find walk-small/k -name '*.so') walk-small/new/
           sudo mkdir -p /usr/local/lib/cozy/strassen /home/guest; sudo touch /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so
           sudo bash walk-small/there.sh 1500; sudo find /home/guest/out -type f | head -50; for f in $(sudo find /home/guest/out -name '*.err'); do echo "== $f"; sudo tail -c 600 $f; done; sudo tail -c 3000 /home/guest/out/five.json
