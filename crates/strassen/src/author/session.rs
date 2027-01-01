@@ -4707,9 +4707,7 @@ mod tests {
             HardwareBudget {
                 usable_vram_bytes: 64 * MIB,
                 vram_cap_bytes: Some(64 * MIB),
-                pcie_h2d_gbps: 25.0,
                 steps: 4,
-                block_compute_ms_hint: 1.0,
             },
         );
         let mut session = AuthorSession::new(Arc::clone(&engine), spec);
@@ -4800,9 +4798,7 @@ mod tests {
             HardwareBudget {
                 usable_vram_bytes: 64 * MIB,
                 vram_cap_bytes: Some(64 * MIB),
-                pcie_h2d_gbps: 25.0,
                 steps: 1,
-                block_compute_ms_hint: 1.0,
             },
         );
         let mut session = AuthorSession::new(Arc::clone(&engine), spec);
@@ -4831,9 +4827,7 @@ mod tests {
                 HardwareBudget {
                     usable_vram_bytes: 94 * GIB,
                     vram_cap_bytes: Some(94 * GIB),
-                    pcie_h2d_gbps: 25.0,
                     steps: 4,
-                    block_compute_ms_hint: 1.0,
                 },
             );
             let mut s = AuthorSession::new(Arc::clone(&engine), spec)
@@ -4876,9 +4870,7 @@ mod tests {
             HardwareBudget {
                 usable_vram_bytes: klein_engine.vram_budget_bytes(),
                 vram_cap_bytes: Some(94 * GIB),
-                pcie_h2d_gbps: 25.0,
                 steps: 4,
-                block_compute_ms_hint: 1.0,
             },
         ));
         assert_eq!(klein_engine.vram_budget_bytes(), 24 * GIB);

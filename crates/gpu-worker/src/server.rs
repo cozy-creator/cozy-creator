@@ -20581,9 +20581,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 HardwareBudget {
                     usable_vram_bytes: 94 * GIB,
                     vram_cap_bytes: Some(94 * GIB),
-                    pcie_h2d_gbps: 25.0,
                     steps: 4,
-                    block_compute_ms_hint: 1.0,
                 },
             )
         };

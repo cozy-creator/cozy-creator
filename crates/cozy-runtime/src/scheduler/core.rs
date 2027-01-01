@@ -2570,22 +2570,32 @@ impl Core {
                 gpu_indices,
                 vram_cap_bytes,
             } => {
-                if vram_cap_bytes > 0 {
+                if vram_cap_bytes > 0 && self.external_lease_yielding.is_none() {
                     if let Some(lease) = self
                         .external_lease
                         .as_mut()
                         .filter(|l| l.lease_id == lease_id)
                     {
+                        let yielding_gpus = &self.external_lease_yielding_gpus;
                         let targets: Vec<u32> = if gpu_indices.is_empty() {
-                            lease.gpu_indices.clone()
+                            lease
+                                .gpu_indices
+                                .iter()
+                                .copied()
+                                .filter(|ord| !yielding_gpus.contains(ord))
+                                .collect()
                         } else {
                             gpu_indices
                                 .into_iter()
-                                .filter(|ord| lease.gpu_indices.contains(ord))
+                                .filter(|ord| {
+                                    lease.gpu_indices.contains(ord) && !yielding_gpus.contains(ord)
+                                })
                                 .collect()
                         };
-                        lease.set_gpu_vram_caps(&targets, vram_cap_bytes);
-                        self.pump_all(at, &mut cmds);
+                        if !targets.is_empty() {
+                            lease.set_gpu_vram_caps(&targets, vram_cap_bytes);
+                            self.pump_all(at, &mut cmds);
+                        }
                     }
                 }
             }
