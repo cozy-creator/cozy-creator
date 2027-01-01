@@ -188,6 +188,12 @@ impl Doc {
             for inputs in [Some(&mut called.inputs), called.written.as_mut()].into_iter().flatten() {
                 takes(inputs, &flow, &on, chosen);
             }
+        } else if let Some((field, on)) = flows.changes(&called.runs.function, kind, &words)
+            && called.inputs.get(field).is_none_or(Value::is_null)
+        {
+            for inputs in [Some(&mut called.inputs), called.written.as_mut()].into_iter().flatten() {
+                inputs.insert(field.to_owned(), json!(format!("<{on}>")));
+            }
         }
         Ok(Some(called))
     }

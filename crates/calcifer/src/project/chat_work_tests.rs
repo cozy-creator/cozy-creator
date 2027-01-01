@@ -3252,8 +3252,93 @@ fn a_shot_says_how_it_follows() {
         assert_eq!(chat.field("Walk", "prompt"), "<first-frame:Quay:last> summary:\nShe walks on.");
         assert!(did[3].output.contains("Walk: begins on the last picture of Quay") && did[5].failed, "{did:?}");
         // One guide: planning a film, H3's own form, all that H3 can be set to, by its package's own description, and whole examples.
-        for part in ["# A film", "## How its prompts are written", "exactly these six sections", "`retention_analysis`", "`<first-frame:Name>`", "`<pickup:Name>`", "`<Motion:Name>`", "- `duration_s`: 5-", "at most 9 pictures, 3 videos", "## Whole examples"] {
+        for part in ["# A film", "## How its prompts are written", "exactly these six sections", "`retention_analysis`", "`<first-frame:Name>`", "`<pickup:Name>`", "- `duration_s`: 5-", "at most 9 pictures, 3 videos", "## Whole examples"] {
             assert!(did[4].output.contains(part), "{part}: {}", did[4].output);
+        }
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Each example of the clip guide, written just as it stands there, is taken and runs what its row says.
+#[test]
+fn the_clip_guides_examples_run_what_they_say() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        for (name, kind, tool) in [("Street", "video", "minimax-h3/generate"), ("Ana", "image", IMAGE)] {
+            make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": kind, "tool": tool, "fields": {"prompt": "A street in the rain."}})).await;
+        }
+        let rows = include_str!("clip_guide.md").lines().filter(|line| line.contains("`<")).map(|line| line.split(" | ").last().unwrap());
+        let asks: Vec<Value> = rows.enumerate().map(|(n, example)| {
+            let tool = example.split("The model is ").nth(1).map_or("minimax-h3", |rest| rest.split(',').next().unwrap());
+            let fields = if tool.ends_with("retake") { json!({"start_s": 3, "end_s": 5}) } else { json!({}) };
+            json!({"name": format!("Change_{n}"), "kind": "video", "tool": tool, "prompt": example.split('`').nth(1).unwrap(), "fields": fields})
+        }).collect();
+        let did = chat.does("Change the clip", &asks.iter().map(|ask| ("write_box", ask.clone())).collect::<Vec<_>>()).await;
+        assert!(did.iter().all(|did| !did.failed), "{did:?}");
+        let doc = Doc::load(&chat.project.folder).unwrap();
+        let runs: Vec<String> = (0..asks.len()).map(|n| {
+            let asset = &doc.assets[doc.find(&format!("Change_{n}")).unwrap()];
+            format!("{} {}", asset.tool.as_deref().unwrap(), asset.inputs.get("edit").unwrap_or(&Value::Null))
+        }).collect();
+        assert_eq!(runs, [r#"minimax-h3/edit "character_swap""#, r#"minimax-h3/edit "motion_transfer""#, r#"minimax-h3/edit "style_transfer""#, "minimax-h3/edit null", "minimax-h3/retake null", "minimax-h3/upscale null"]);
+        // The word may stand beside its own function too, as the assistant writes it.
+        let change = |name: &str, function: &str, prompt: &str, fields: Value| ("write_box", json!({"name": name, "kind": "video", "tool": format!("minimax-h3/{function}"), "prompt": prompt, "fields": fields}));
+        let swap = "<Swap:Street> <Ana> takes the place of the man.";
+        let did = chat.does("Again", &[change("Swapped", "edit", swap, json!({})), change("Not_that", "generate", swap, json!({}))]).await;
+        assert!(!did[0].failed && did[1].failed, "{did:?}");
+        let doc = Doc::load(&chat.project.folder).unwrap();
+        let asset = &doc.assets[doc.find("Swapped").unwrap()];
+        assert_eq!((asset.tool.as_deref(), &asset.inputs["edit"]), (Some("minimax-h3/edit"), &json!("character_swap")));
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// What only changes a clip changes the one video that its words name, without a word for it. A box that can't be rendered says so as it's written.
+#[test]
+fn the_one_video_named_is_the_clip_that_is_changed() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        for (name, kind, tool) in [("Street", "video", "minimax-h3/generate"), ("Yard", "video", "minimax-h3/generate"), ("Ana", "image", IMAGE), ("Later", "image", IMAGE)] {
+            make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": kind, "tool": tool, "fields": {"prompt": "A street in the rain."}})).await;
+        }
+        std::fs::create_dir_all(chat.project.folder.dir.join("files")).unwrap();
+        for (name, kind, fill, end) in [("Street", "video", "a", "mp4"), ("Yard", "video", "b", "mp4"), ("Ana", "image", "c", "png")] {
+            let (sha, path) = (format!("sha256:{}", fill.repeat(64)), format!("files/{}.{end}", fill.repeat(64)));
+            std::fs::write(chat.project.folder.dir.join(&path), fill).unwrap();
+            chat.project.folder.update_lock(|lock| {
+                lock.files.insert(sha.clone(), super::folder::File { sha256: sha.clone(), path, here: true, ..Default::default() });
+                let files = super::folder::Files::from([(kind.into(), sha)]);
+                lock.asset_mut(name, kind).versions.push(Version { number: 1, id: format!("{name}-1"), files, ..Default::default() });
+            }).unwrap();
+        }
+        let swap = json!({"edit": "character_swap"});
+        // What's written, and where its call has the clip, or why it can't be rendered.
+        let writes = [
+            ("edit", "<Ana> takes the place of the man in <Street>.", swap.clone(), Ok("/plate")),
+            ("retake", "In the last two seconds of <Street> he looks up.", json!({"start_s": 3, "end_s": 5}), Ok("/video/file")),
+            ("upscale", "<Street>", json!({"to": "2160p"}), Ok("/video/file")),
+            ("upscale", "<Street.1>", json!({"video": "<Street>"}), Ok("/video/file")),
+            ("edit", "<Ana> takes the place of the man in <Street>, in the light of <Yard>.", swap.clone(), Err("needs a source video")),
+            ("edit", "<Swap:Street> <Ana> takes the place of the man in <Edit:Street>.", json!({}), Err("can't go together")),
+            // She may be made first.
+            ("edit", "<Later> takes the place of the man in <Street>.", swap, Ok("")),
+        ];
+        let calls: Vec<(&str, Value)> = writes.iter().enumerate().map(|(n, (function, prompt, fields, _))| {
+            ("write_box", json!({"name": format!("Change_{n}"), "kind": "video", "tool": format!("minimax-h3/{function}"), "prompt": prompt, "fields": fields}))
+        }).collect();
+        let did = chat.does("Change it", &calls).await;
+        let clip = json!(format!("sha256:{}", "a".repeat(64)));
+        for (n, (.., comes)) in writes.iter().enumerate() {
+            let said = &did[n].output;
+            assert!(!did[n].failed && said.contains("can't be rendered as it is") == comes.is_err() && !said.contains("Expected"), "{n} {said}");
+            match comes {
+                Err(why) => assert!(said.contains(why), "{n} {said}"),
+                Ok("") => {}
+                Ok(field) => {
+                    let (_, read) = chat.asks(reqwest::Method::GET, &format!("assets/Change_{n}?call=true"), Value::Null).await;
+                    assert_eq!(read["call"].pointer(field), Some(&clip), "{n} {read}");
+                }
+            }
         }
         chat.api.down().await.unwrap();
     });

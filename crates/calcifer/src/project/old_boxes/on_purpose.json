@@ -413,9 +413,9 @@
    "/write/0/spec/payload/tools/functions/5/parameters/properties/text": null,
    "/write/0/spec/payload/tools/functions/5/parameters/properties/tool/description": "Its id",
    "/write/0/spec/payload/tools/functions/5/parameters/required/0": "tool",
-   "/write/0/spec/payload/tools/functions/6/description": "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
+   "/write/0/spec/payload/tools/functions/6/description": "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. clip: how to change a clip that's there: put somebody else in it, take over its movements, another look, something in it changed or gone, some seconds anew, larger. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
    "/write/0/spec/payload/tools/functions/6/name": "read_guide",
-   "/write/0/spec/payload/tools/functions/6/parameters/properties/name/description": "film, or a model's id",
+   "/write/0/spec/payload/tools/functions/6/parameters/properties/name/description": "film, clip, or a model's id",
    "/write/0/spec/payload/tools/functions/7/description": "Replaces exact text in a box's words. Read the box before. Include enough context for one exact match.",
    "/write/0/spec/payload/tools/functions/7/name": "edit",
    "/write/0/spec/payload/tools/functions/7/parameters/properties/expanded": {
