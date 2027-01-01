@@ -435,7 +435,7 @@ impl Plan {
             "open_shot" => return plan.opens(&named("shot")?, seconds(), text("begins"), list("shows"), text("size"), text("view")),
             "close_shot" => {
                 let said = match plan.open.take() {
-                    None => return Err("No shot is open.".into()),
+                    None => "Nothing is open: a shot ends by itself as the next one begins.".to_owned(),
                     Some(Open::Beginning) => "The beginning is closed.".to_owned(),
                     Some(Open::Shot(name)) => format!("Shot {name} is closed, and what's done in it stays as it was."),
                     Some(Open::Told(name)) => format!("Shot {name} is closed."),
@@ -495,7 +495,10 @@ impl Plan {
         };
         // Where in the film: at the beginning, as the running shot begins, or for the shot that comes next.
         let running = self.running().ok();
+        let place = spot.place.as_deref().unwrap_or_default();
         let goes_on = match &running {
+            // Nothing is done in it yet, so it's how it begins.
+            Some(shot) if self.open.is_none() && self.shots[shot].does.is_empty() && pick(&[(self.shots[shot].place.clone(), ())], place).is_some() => Some(shot.clone()),
             Some(shot) if is_thing => is_new.then(|| shot.clone()),
             Some(shot) => (self.shots[shot].does.is_empty() || matches!(self.open, Some(Open::Shot(_)))).then(|| shot.clone()).filter(|_| is_new || !was_somewhere(&self)),
             None => None,

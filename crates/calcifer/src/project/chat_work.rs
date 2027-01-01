@@ -284,8 +284,10 @@ fn now(project: &Project, answer: &str) -> Result<Option<Now>, Error> {
     line.truncate(spoke);
     let idle = |turn: &Turn| turn.own().next().is_some() && turn.own().all(|call| turn.did.get(&call.id).is_some_and(|did| did.again));
     let done = line.iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call.name.clone(), given(call), turn.did.get(&call.id)?.output.clone())))).collect();
-    let calls = line.iter().flat_map(|(_, turn)| turn.own().filter_map(|call| turn.did.get(&call.id)).collect::<Vec<_>>().into_iter().rev());
-    let since = calls.take_while(|did| did.failed || did.made.iter().all(|made| made.takes.is_empty())).count();
+    let calls = line.iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))).collect::<Vec<_>>().into_iter().rev());
+    let since = calls.take_while(|(_, did)| did.failed || did.made.iter().all(|made| made.takes.is_empty()));
+    // A Scene is told in as many calls as it needs: what each did stands there.
+    let since = since.filter(|(call, did)| did.failed || !functions::tells_scene(&call.name)).count();
     Ok(Some(Now {
         number: version.number,
         done,

@@ -89,7 +89,7 @@ pub(super) fn rows() -> Vec<Row> {
         ("who_is_where", "Says where everybody is now and what they hold.", json!({}), &[]),
         ("take_back", "Takes back the last thing done in the last shot, or that shot if nothing is done in it.", json!({}), &[]),
         ("open_shot", "Opens a shot of the finished film to change it. Everything done in it is taken out and told anew with go, change, take, lay, leave and camera; its name, length and view can be given anew too. Nothing else changes. Close it with close_shot.", json!({"shot": text("Its name, or: the beginning, to change where people and things are before the first shot"), "seconds": seconds("Only if it changes"), "begins": one(&["cut", "goes on"], "Only if it changes"), "shows": names("Only if it changes: whom and what the picture is to show"), "size": one(&sizes, "Only if it changes"), "view": one(&views, "Only if it changes")}), &["shot"]),
-        ("close_shot", "Closes the opened shot. Answers what the shots after it make of the change.", json!({}), &[]),
+        ("close_shot", "Closes what open_shot opened, and only that: any other shot ends by itself as the next one begins. Answers what the shots after it make of the change.", json!({}), &[]),
         ("remove", "Takes somebody or something out, while the beginning is open: they aren't there from then on. Or takes out a whole shot.", json!({"name": text("Who, what, or the shot's name")}), &["name"]),
         ("tell_shot", "Says what is done in a shot, call by call.", json!({"shot": text("Its name")}), &["shot"]),
         ("finish", "Say that the story is told. Answers how long the film is.", json!({}), &[]),

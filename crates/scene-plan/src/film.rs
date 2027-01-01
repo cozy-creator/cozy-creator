@@ -206,6 +206,9 @@ impl State {
 
     fn toward(&self, name: &str, person: &Person, place: &str) -> String {
         let body = &person.body;
+        if let Some(look) = body.look.as_deref().filter(|look| self.place_of(look) == Some(place)) {
+            return look.to_owned();
+        }
         let (s, c) = body.turn.to_radians().sin_cos();
         let people = self.people.iter().filter(|(held, other)| held != name && other.place.as_deref() == Some(place)).map(|(held, other)| (held.as_str(), other.body.spot, 0.03));
         let things = self.standing(place).map(|(held, thing)| (held, thing.at, if thing.size[0] < 0.6 { 0.001 } else { 0. }));

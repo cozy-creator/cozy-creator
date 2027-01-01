@@ -3,46 +3,14 @@
 use scene::{Pose, Scene};
 use scene_plan::film::Cast;
 use scene_plan::plan::Plan;
-use scene_plan::tell::{Call, Shot, Teller, View, Where};
-use serde_json::Value;
+use scene_plan::tell::Shot;
+use serde_json::{Value, json};
 
-fn text(v: &Value) -> Option<String> {
-    v.as_str().map(str::to_owned)
-}
-
-fn view(v: &Value) -> View {
-    let shows = v["shows"].as_array().into_iter().flatten().filter_map(text).collect();
-    View { shows, size: text(&v["size"]).unwrap(), from: text(&v["view"]).filter(|view| view != "any"), over: text(&v["over"]) }
-}
-
-fn pose(v: &Value) -> Option<Pose> {
-    Some(match v.as_str()? {
-        "sits" => Pose::Sits,
-        "lies" => Pose::Lies,
-        _ => Pose::Stands,
-    })
-}
-
-fn call(call: &Value) -> Call {
-    let a = &call["args"];
-    let named = |key: &str| text(&a[key]).unwrap();
-    let to = || Where { at: named("where"), of: text(&a["of"]) };
-    let (pose, facing, seconds) = (pose(&a["pose"]), text(&a["facing"]), a["seconds"].as_u64().unwrap_or_default() as u32);
-    match call["name"].as_str().unwrap() {
-        "begin" => Call::Begin { seconds },
-        "new_place" => Call::NewPlace { name: named("name"), kind: named("kind"), light: named("light") },
-        "put_thing" => Call::PutThing { name: named("name"), kind: named("kind"), place: named("place"), to: to() },
-        "put_person" => Call::PutPerson { name: named("name"), place: named("place"), to: to(), pose, facing },
-        "shot" => Call::Shot { name: named("name"), place: named("place"), seconds, goes_on: a["begins"] == "goes on", view: view(a) },
-        "go" => Call::Go { who: named("who"), to: to(), from: text(&a["from"]), pose, facing, story: named("story") },
-        "change" => Call::Change { who: named("who"), pose, facing, story: named("story") },
-        "take" => Call::Take { who: named("who"), thing: named("thing"), story: named("story") },
-        "lay" => Call::Lay { who: named("who"), thing: named("thing"), to: to(), story: named("story") },
-        "leave" => Call::Leave { who: named("who"), by: text(&a["by"]), story: named("story") },
-        "camera" => Call::Camera { view: view(a) },
-        "who_is_where" => Call::WhoIsWhere,
-        "finish" => Call::Finish,
-        other => panic!("{other}"),
+fn pose(pose: Pose) -> &'static str {
+    match pose {
+        Pose::Stands => "stands",
+        Pose::Sits => "sits",
+        Pose::Lies => "lies",
     }
 }
 
@@ -58,7 +26,7 @@ fn told(says: &str) -> String {
     format!("{} {}", before.trim(), rest.trim()).trim().to_owned()
 }
 
-/// The same call as an edit of what's kept.
+/// A call as an edit of what's kept.
 fn kept(plan: &mut Plan, one: &Value) -> String {
     match plan.call(one["name"].as_str().unwrap(), one["args"].as_object().unwrap()) {
         Ok((next, said)) => {
@@ -67,10 +35,6 @@ fn kept(plan: &mut Plan, one: &Value) -> String {
         }
         Err(why) => format!("Not done: {why}"),
     }
-}
-
-fn says(teller: &mut Teller, one: &Value) -> String {
-    teller.call(&call(one)).unwrap_or_else(|why| format!("Not done: {why}"))
 }
 
 /// Where the shots have everybody and everything at their beginning and end, beside what the pattern says: what differs, and how many were looked at.
@@ -99,7 +63,7 @@ fn compared(id: &str, shots: &[Shot], theirs: &Value, wrong: &mut Vec<String>) -
                 for (name, held) in cast.names.iter().zip(&now.people) {
                     let v = &people[name];
                     let turned = |turn: f64| (turn - v["turn"].as_f64().unwrap_or_default() + 180.).rem_euclid(360.) - 180.;
-                    let ours = held.map(|held| vec![held.at[0], held.at[1], held.z, f64::from(u8::from(Some(held.pose) == pose(&v["pose"]))), turned(held.turn) / 100.]);
+                    let ours = held.map(|held| vec![held.at[0], held.at[1], held.z, f64::from(u8::from(pose(held.pose) == v["pose"])), turned(held.turn) / 100.]);
                     same(name, ours, v.is_object().then(|| vec![number(&v["at"][0]), number(&v["at"][1]), number(&v["z"]), 1., 0.]));
                 }
                 for (name, held) in cast.kinds.iter().zip(&now.things) {
@@ -118,24 +82,18 @@ fn twelve_stories_are_told_as_the_pattern_tells_them() {
     let (mut wrong, mut places) = (vec![], 0);
     for story in all["stories"].as_array().unwrap() {
         let id = story["id"].as_str().unwrap();
-        // Call after call, and as the project keeps it: each call an edit, and the film told anew from what's kept then.
-        let (mut teller, mut plan) = (Teller::default(), Plan::default());
+        let mut plan = Plan::default();
         for (n, one) in story["calls"].as_array().unwrap().iter().enumerate() {
             let theirs = told(one["says"].as_str().unwrap());
-            let ours = told(&says(&mut teller, one));
+            let ours = told(&kept(&mut plan, one));
             if ours != theirs {
                 wrong.push(format!("{id} {n} {} {}:\n  {ours}\n  {theirs}", one["name"], one["args"]));
             }
-            let kept = told(&kept(&mut plan, one));
-            if kept != theirs {
-                wrong.push(format!("{id} {n} {} {}, kept:\n  {kept}\n  {theirs}", one["name"], one["args"]));
-            }
         }
-        places += compared(id, &teller.ended(), &story["shots"], &mut wrong);
         // Written down and read again it's the same film.
         let again = scene_plan::plan::read(&serde_json::to_value(&plan).unwrap()).unwrap();
         assert_eq!(again, plan, "{id}");
-        places += compared(&format!("{id}, kept"), &again.film().shots(), &story["shots"], &mut wrong);
+        places += compared(id, &again.film().shots(), &story["shots"], &mut wrong);
     }
     println!("{places} places");
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
@@ -146,14 +104,11 @@ fn what_cannot_be_done_is_said_and_what_is_loosely_said_goes_through() {
     let all: Value = serde_json::from_str(include_str!("stories.json")).unwrap();
     let mut wrong = vec![];
     for one in all["spoiled"].as_array().unwrap().iter().chain(all["eased"].as_array().unwrap()) {
-        let mut teller = Teller::default();
         let mut plan = Plan::default();
-        let both = one["calls"].as_array().unwrap().iter().map(|call| [says(&mut teller, call), kept(&mut plan, call)]).last().unwrap();
-        let theirs = told(one["last_says"].as_str().unwrap());
-        for (ours, how) in both.iter().map(|ours| told(ours)).zip(["told", "kept"]) {
-            if ours != theirs {
-                wrong.push(format!("{}, {how}:\n  {ours}\n  {theirs}", one["why"]));
-            }
+        let last = one["calls"].as_array().unwrap().iter().map(|call| kept(&mut plan, call)).last().unwrap();
+        let (ours, theirs) = (told(&last), told(one["last_says"].as_str().unwrap()));
+        if ours != theirs {
+            wrong.push(format!("{}:\n  {ours}\n  {theirs}", one["why"]));
         }
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
@@ -188,11 +143,11 @@ fn a_finished_film_is_changed_in_one_place() {
 fn a_figure_wears_its_own_colour() {
     let mut plan = Plan::default();
     for (name, args) in [
-        ("new_place", serde_json::json!({"name": "Pier", "kind": "outdoors", "light": "noon"})),
-        ("put_person", serde_json::json!({"name": "Amara", "place": "Pier", "where": "in the middle", "pose": "stands", "colour": "#f0e6d2"})),
-        ("put_person", serde_json::json!({"name": "Joost", "place": "Pier", "where": "left of", "of": "Amara", "pose": "stands", "colour": "#c9704a"})),
-        ("put_person", serde_json::json!({"name": "Wim", "place": "Pier", "where": "right of", "of": "Amara", "pose": "stands"})),
-        ("shot", serde_json::json!({"name": "a", "place": "Pier", "seconds": 5, "begins": "cut", "shows": ["Amara"], "size": "wide", "view": "any"})),
+        ("new_place", json!({"name": "Pier", "kind": "outdoors", "light": "noon"})),
+        ("put_person", json!({"name": "Amara", "place": "Pier", "where": "in the middle", "pose": "stands", "colour": "#f0e6d2"})),
+        ("put_person", json!({"name": "Joost", "place": "Pier", "where": "left of", "of": "Amara", "pose": "stands", "colour": "#c9704a"})),
+        ("put_person", json!({"name": "Wim", "place": "Pier", "where": "right of", "of": "Amara", "pose": "stands"})),
+        ("shot", json!({"name": "a", "place": "Pier", "seconds": 5, "begins": "cut", "shows": ["Amara"], "size": "wide", "view": "any"})),
     ] {
         plan = plan.call(name, args.as_object().unwrap()).unwrap().0;
     }
@@ -202,4 +157,24 @@ fn a_figure_wears_its_own_colour() {
     assert_eq!((amara.colour, amara.head), ([240, 230, 210], [245, 238, 225]));
     assert_eq!(joost.colour, [201, 112, 74]);
     assert_eq!(wim.colour, [74, 124, 158], "the one furthest from both");
+}
+
+/// As Qwen4 called them in Cozy, where the pattern's answers led it astray: who's put into a shot that has just begun is there as it begins, whom
+/// somebody was told to look at is named and not who else stands that way, and a shot needs no closing.
+#[test]
+fn what_qwen4_calls_leads_on() {
+    let mut plan = Plan::default();
+    let mut says = |name: &str, args: Value| kept(&mut plan, &json!({"name": name, "args": args}));
+    says("new_place", json!({"name": "Gallery", "kind": "hall", "light": "bright"}));
+    says("put_thing", json!({"name": "pedestal", "kind": "pedestal", "place": "Gallery", "where": "in the middle"}));
+    says("put_thing", json!({"name": "vase", "kind": "pot", "place": "Gallery", "where": "on", "of": "pedestal"}));
+    says("put_person", json!({"name": "Hugo", "place": "Gallery", "where": "left of", "of": "pedestal", "pose": "stands", "facing": "vase"}));
+    says("shot", json!({"name": "a", "place": "Gallery", "seconds": 8, "begins": "cut", "shows": ["Gallery", "vase", "Hugo"], "size": "wide", "view": "any"}));
+    let said = says("put_person", json!({"name": "Liv", "place": "Gallery", "where": "right of", "of": "pedestal", "pose": "stands", "facing": "vase"}));
+    assert_eq!(said, "Liv stands at pedestal in Gallery, faces vase. It's so from the beginning of shot a, which goes on.");
+    let said = says("put_person", json!({"name": "Hugo", "place": "Gallery", "where": "behind", "of": "pedestal", "pose": "stands", "facing": "Liv"}));
+    assert_eq!(said, "Hugo stands at pedestal in Gallery, faces Liv. It's so from the beginning of shot a, which goes on.");
+    assert_eq!(says("take", json!({"who": "Liv", "thing": "vase", "story": "Liv picks it up"})), "Liv stands at pedestal in Gallery, faces vase, holds vase.");
+    assert!(says("close_shot", json!({})).starts_with("Nothing is open: a shot ends by itself as the next one begins."));
+    assert!(says("shot", json!({"name": "b", "place": "Gallery", "seconds": 8, "begins": "goes on", "shows": ["Liv"], "size": "medium", "view": "any"})).starts_with("Shot b begins, the film is 16"));
 }

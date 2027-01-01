@@ -108,7 +108,7 @@ async fn tell_scene(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 }
 
 /// Whether `name` is one of those that tell a Scene.
-fn tells_scene(name: &str) -> bool {
+pub(super) fn tells_scene(name: &str) -> bool {
     FUNCTIONS.iter().any(|function| function.name == name && function.of_scene)
 }
 

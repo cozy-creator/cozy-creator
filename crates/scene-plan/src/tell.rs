@@ -87,8 +87,6 @@ pub struct Teller {
     current: Option<Shot>,
     /// Who is to look at somebody as soon as they're there.
     waits: Vec<(String, String)>,
-    /// The shot that ended as something was put elsewhere.
-    ended: Option<String>,
 }
 
 /// Names as they're listed.
@@ -447,29 +445,6 @@ impl Teller {
         if !is_thing && pick(&self.state.things, name).is_some() {
             return Err(format!("{name} is a thing: use put_thing."));
         }
-        let known_place = pick(&self.places, &place).map(str::to_owned);
-        if let (Call::PutThing { kind, .. }, Some(_)) = (call, &self.current)
-            && pick(&self.state.things, name).is_none() && kinds::carried(kind) && !["held by", "in"].contains(&to.at.as_str())
-            && self.shots.iter().any(|shot| Some(&shot.place) == known_place.as_ref())
-        {
-            return Err(format!("{name} wasn't in {place} in the shots before, so it can't just be there now. Whoever brings it has it in their hand: put_thing with where: held by. Then they come with go and put it down with lay."));
-        }
-        // Something new, put while a shot runs, was there as it began, and the shot goes on.
-        let goes_on = self.current.as_ref().is_some_and(|shot| match is_thing {
-            true => pick(&self.state.things, name).is_none(),
-            false => shot.deeds.is_empty() && pick(&self.state.people, name).is_none_or(|name| found(&self.state.people, name).is_some_and(|person| person.place.is_none())),
-        });
-        if goes_on {
-            let mut shot = self.current.take().expect("it runs");
-            let said = self.put_now(call, &place, &to)?;
-            shot.worked = self.state.work(&shot.place, self.room(&shot.place), f64::from(shot.seconds), &[], &shot.steps)?;
-            let name = shot.name.clone();
-            self.current = Some(shot);
-            return Ok(format!("{said} It's so from the beginning of shot {name}, which goes on."));
-        }
-        if let Some(shot) = &self.current {
-            self.ended = Some(shot.name.clone());
-        }
         self.close();
         self.put_now(call, &place, &to)
     }
@@ -544,7 +519,7 @@ impl Teller {
         let said = if !people.iter().chain(&things).any(|name| is_here(name)) {
             format!("{begins} {} {} in {place} yet: let them come in with go.", and(&shows), if shows.len() > 1 { "aren't" } else { "isn't" })
         } else {
-            let unknown: Vec<&str> = shows.iter().copied().filter(|name| !self.is_there(name)).collect();
+            let unknown: Vec<&str> = shows.iter().copied().filter(|name| !self.is_there(name) && pick(&self.places, name).is_none()).collect();
             let unknown = if unknown.is_empty() { String::new() } else { format!(" There's no {} yet: somebody new comes in with go, a thing somebody brings is put into their hand with put_thing.", unknown.join(" and no ")) };
             let elsewhere: String = things.iter().filter_map(|name| self.state.place_of(name).filter(|there| *there != place).map(|there| format!(" {name} is in {there}, not here."))).collect();
             let off: Vec<&str> = people.iter().copied().filter(|name| !is_here(name)).collect();
@@ -564,7 +539,7 @@ impl Teller {
     /// What somebody does in the running shot.
     fn done(&mut self, call: &Call) -> Told<String> {
         let Some(shot) = &self.current else {
-            return Err(self.ended.as_ref().map_or_else(|| "No shot has begun yet. Call shot first.".into(), |name| format!("Shot {name} ended when you put something elsewhere. Begin the next one with shot, then go on.")));
+            return Err("No shot has begun yet. Call shot first.".into());
         };
         let here = shot.place.clone();
         if let Call::Camera { view } = call {

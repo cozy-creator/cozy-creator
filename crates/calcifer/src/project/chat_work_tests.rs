@@ -90,7 +90,8 @@ impl Chat {
         self.n += 1;
         let mut version = turn(self.n, u32::from(self.n), after, question);
         let asked = version.turn.as_mut().unwrap();
-        asked.functions = all().into_iter().map(str::to_owned).collect();
+        // As in a project that has a Scene.
+        asked.functions = all().into_iter().chain(super::scene_plan::rows().into_iter().map(|row| row.0)).map(str::to_owned).collect();
         if !pasted.is_empty() {
             let from = parts(&question[..question.find(pasted).unwrap()]).len() as u32;
             asked.pasted = vec![(from, from + parts(pasted).len() as u32)];
@@ -2926,6 +2927,22 @@ fn a_question_that_waits_for_a_render_keeps_no_gpu_from_it() {
         chat.till(|chat| !chat.project.holds.lock().unwrap().contains_key("chat")).await;
         let walk = chat.project.folder.walk_now().unwrap().walk;
         assert!(walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.asset == "chat"), "it waits");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A Scene takes more calls than a chat may make without rendering anything, and is told to its end.
+#[test]
+fn a_chat_tells_a_scene_in_as_many_calls_as_it_takes() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let put = |n: usize| ("put_thing", json!({"name": format!("crate {n}"), "kind": "small_box", "place": "Quay", "where": "in the middle"}));
+        let begins = [("begin_scene", json!({"name": "Harbour", "seconds": 120})), ("new_place", json!({"name": "Quay", "kind": "outdoors", "light": "fog"}))];
+        let calls: Vec<_> = begins.into_iter().chain((1..=55).map(put)).collect();
+        let did = chat.does("Plan it as a Scene.", &calls).await;
+        assert!(did.iter().all(|did| !did.failed), "{did:?}");
+        let things = chat.project.folder.written().unwrap().get("Harbour").and_then(|held| held.get("scene")?["things"].as_object().map(serde_json::Map::len));
+        assert_eq!((did.len(), things), (57, Some(55)));
         chat.api.down().await.unwrap();
     });
 }
