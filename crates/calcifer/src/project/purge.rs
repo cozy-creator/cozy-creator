@@ -221,12 +221,6 @@ pub(super) fn started_ms() -> i64 {
     *STARTED
 }
 
-/// Where Calcifer's clips are that are in no project.
-pub(super) fn caches(api: &Api) -> [PathBuf; 2] {
-    let home = api.machines.hubs.home();
-    [home.cache_dir().join("clips"), home.root().join("cache").join("clips")]
-}
-
 /// Project `id`, at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later. And what's left of the
 /// copies.
 fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> (Option<i64>, Left) {

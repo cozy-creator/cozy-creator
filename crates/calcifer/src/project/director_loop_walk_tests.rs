@@ -175,6 +175,11 @@ fn a_shot_changed_as_its_film_is_accepted_is_made_again() {
 fn render(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("render_shot", json!({"shot_id": shot, "reason": "It isn't yet as it should be."})) }
 fn watch(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("watch_shot", json!({"shot_id": shot})) }
 fn accept(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("accept_shot", json!({"shot_id": shot, "reason": GOOD, "differs": "nothing"})) }
+/// Each of `who`, a name and how they look, out of the film of shot `from` into shot `into`.
+fn takes_over(from: &str, into: &str, who: &[(&str, &str)]) -> (Option<(Method, String, Value)>, DirectorModelReply) {
+    let refs: Vec<Value> = who.iter().map(|(name, looks)| json!({"target": format!("<{from}:0s>"), "role": "character", "name": name, "looks": looks})).collect();
+    calls("edit_video_timeline", json!({"summary": "Whoever was there before.", "ops": [{"op": "upsert_shot", "id": into, "refs": refs}]}))
+}
 /// Both in one answer.
 fn and(mut one: (Option<(Method, String, Value)>, DirectorModelReply), other: (Option<(Method, String, Value)>, DirectorModelReply)) -> (Option<(Method, String, Value)>, DirectorModelReply) {
     one.1.calls.extend(other.1.calls);
@@ -189,7 +194,7 @@ fn an_accepted_shot_that_somebody_is_taken_over_into_is_made_again() {
         let film = Film::of(root.path()).await;
         film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara feeds the gulls over the bay.")).await;
         proposes(&film, &[S1, "s2"]).await;
-        let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
+        let mara = takes_over(S1, "s2", &[("Mara", "a woman in a red coat")]);
         let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render("s2"), watch("s2"), accept("s2"), and(accept(S1), mara), render("s2"), watch("s2"), accept("s2")]);
         let end = starts(&film, qwen4.clone()).await;
         film.makes(1).await;
@@ -213,7 +218,7 @@ fn a_film_is_watched_beside_whom_it_has_to_show() {
         let film = Film::of(root.path()).await;
         film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara feeds the gulls over the bay.")).await;
         proposes(&film, &[S1, "s2"]).await;
-        let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
+        let mara = takes_over(S1, "s2", &[("Mara", "a woman in a red coat")]);
         let silent = calls("accept_shot", json!({"shot_id": "s2", "reason": GOOD}));
         let differs = calls("accept_shot", json!({"shot_id": "s2", "reason": GOOD, "differs": "Her coat is a shade darker."}));
         let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(accept(S1), mara), render("s2"), watch("s2"), silent, differs]);
@@ -493,38 +498,18 @@ fn each_who_is_taken_over_is_named_to_h3() {
         let film = Film::of(root.path()).await;
         film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara Lind walks in as Mara waves.")).await;
         proposes(&film, &[S1, "s2"]).await;
-        let takes = |name: &str| calls("extract_subject_anchor", json!({"shot_id": S1, "label": name, "subject": format!("{name}, a woman in a coat"), "target_shot_ids": ["s2"]}));
-        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(accept(S1), and(takes("Mara"), takes("Mara Lind"))), render("s2"), watch("s2"), accept("s2")]);
+        let both = takes_over(S1, "s2", &[("Mara", "Mara, a woman in a coat"), ("Mara Lind", "Mara Lind, a woman in a coat")]);
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(accept(S1), both), render("s2"), watch("s2"), accept("s2")]);
         let end = starts(&film, qwen4.clone()).await;
         film.makes(1).await;
-        let still = still_at(root.path());
-        film.searched(2, Ok(Some(&still))).await;
-        film.searched(3, Ok(Some(&still))).await;
-        let sent = film.sent(4).await["prompt"].clone();
+        film.searched_for(2, 2, Ok(Some(&still_at(root.path())))).await;
+        let sent = film.sent(3).await["prompt"].clone();
         let key = |of: &str| sent["references"].as_array().unwrap().iter().find(|one| one["description"].as_str().unwrap().starts_with(of)).unwrap()["key"].as_str().unwrap().to_owned();
         let (lind, mara) = (key("Mara Lind,"), key("Mara,"));
         assert!(lind != mara && sent["text"].as_str().unwrap().starts_with(&format!("<{lind}> walks in as <{mara}> waves.")), "{sent}");
-        film.makes(4).await;
+        film.makes(3).await;
         let done = ends(&film, end).await;
-        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 4), "{}: {}", done.status_message, qwen4.told.lock().unwrap());
-        film.api.down().await.unwrap();
-    });
-}
-
-/// A shot that doesn't say the name gets nobody taken over into it, and nobody is looked for: H3 wouldn't look at the picture.
-#[test]
-fn nobody_is_looked_for_whom_the_shot_never_names() {
-    deep(async {
-        let root = tempfile::tempdir().unwrap();
-        let film = Film::of(root.path()).await;
-        proposes(&film, &[S1, "s2"]).await;
-        let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
-        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(accept(S1), mara)]);
-        let end = starts(&film, qwen4.clone()).await;
-        film.makes(1).await;
-        let done = ends(&film, end).await;
-        assert!(qwen4.was_told("never says `Mara`"), "{}", qwen4.told.lock().unwrap());
-        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Paused, 1), "somebody was looked for, and paid: {}", done.status_message);
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 3), "{}: {}", done.status_message, qwen4.told.lock().unwrap());
         film.api.down().await.unwrap();
     });
 }
@@ -678,7 +663,7 @@ fn an_older_loop_with_a_sum_opens_and_says_what_is_left() {
         proposes(&film, &[S1, "s2"]).await;
         let (id, _, _) = director_chat::resolve_video_box(&film.project, "Movie").unwrap();
         let mut old: Value = serde_json::from_str(&film.project.folder.director_loop(&id).unwrap().unwrap()).unwrap();
-        for new in ["searches_used", "times"] { old.as_object_mut().unwrap().remove(new); }
+        old.as_object_mut().unwrap().remove("times");
         let sum = json!({"status": "budget_reached", "max_usd_micros": 600_000, "spent_usd_micros": 580_000, "hourly_usd_micros": 2_000_000, "estimated_per_render_usd_micros": 30_000,
             "in_flight_reserved_usd_micros": 10, "uncounted_runs": ["run-1"], "is_local_machine": false, "target_rental": "rental-1", "other_machine": {"name": "second", "usd_micros_per_hour": 2_000_000}});
         old.as_object_mut().unwrap().extend(sum.as_object().unwrap().clone());
@@ -740,30 +725,6 @@ fn a_render_whose_search_failed_counts() {
         film.searched(2, Err(())).await;
         let done = ends(&film, end).await;
         assert_eq!((film.runs().await, done.renders_used, done.attempts_by_shot.get("s2")), (2, 2, Some(&1)), "it can be tried again and again: {}", done.status_message);
-        film.api.down().await.unwrap();
-    });
-}
-
-/// Searches cost no render, so they have a bound of their own: two for each render that was approved.
-#[test]
-fn searches_have_a_bound_of_their_own() {
-    deep(async {
-        let root = tempfile::tempdir().unwrap();
-        let film = Film::of(root.path()).await;
-        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara, Odile and Tomasz feed the gulls.")).await;
-        proposes(&film, &[S1, "s2"]).await;
-        let takes = |name: &str| calls("extract_subject_anchor", json!({"shot_id": S1, "label": name, "subject": "somebody in a coat", "target_shot_ids": ["s2"]}));
-        let qwen4 = Qwen4::says(&film, [render(S1), and(takes("Mara"), and(takes("Odile"), takes("Tomasz")))]);
-        let asked = DirectorLoopStart { max_renders: Some(1), ..Default::default() };
-        let (told, tells) = (qwen4.clone(), qwen4);
-        let end = director_loop::spawn_start_with(&film.api, &film.project, "Movie", asked, move |_, _, _, _, _| tells, Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap();
-        film.makes(1).await;
-        let still = still_at(root.path());
-        film.searched(2, Ok(Some(&still))).await;
-        film.searched(3, Ok(Some(&still))).await;
-        let done = ends(&film, end).await;
-        assert!(told.was_told("All 2 searches of this loop are used"), "{}", told.told.lock().unwrap());
-        assert_eq!(film.runs().await, 3, "a third search was sent: {}", done.status_message);
         film.api.down().await.unwrap();
     });
 }
@@ -866,17 +827,20 @@ fn a_loop_in_the_plan_is_refused_before_anybody_is_cut_out() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
-        film.changes(|plan| plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": S1, "selector": {"by": "last"}}])).await;
+        film.changes(|plan| {
+            plan["shots"][0]["prompt"] = json!("Mara waves as a ferry leaves the quay.");
+            plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": S1, "selector": {"by": "last"}}]);
+        }).await;
         proposes(&film, &[S1, "s2"]).await;
         let qwen4 = Qwen4::says(&film, [
             calls("render_shot", json!({"shot_id": S1})), calls("render_shot", json!({"shot_id": "s2"})),
-            calls("extract_subject_anchor", json!({"shot_id": "s2", "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": [S1]})),
+            takes_over("s2", S1, &[("Mara", "a woman in a red coat")]),
         ]);
         let end = starts(&film, qwen4.clone()).await;
         film.makes(1).await;
         film.makes(2).await;
         let done = ends(&film, end).await;
-        assert!(qwen4.was_told("would wait for each other"), "{}", qwen4.told.lock().unwrap());
+        assert!(qwen4.was_told("dag_cycle"), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Paused, 2), "somebody was looked for, and paid: {}", done.status_message);
         film.api.down().await.unwrap();
     });

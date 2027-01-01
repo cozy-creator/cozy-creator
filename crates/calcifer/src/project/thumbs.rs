@@ -250,12 +250,11 @@ fn next() -> Option<Drawing> {
 }
 
 /// Draws what's queued, `DRAWERS` at a time, and tells each project's pages of each it drew, or couldn't. What Calcifer kept before
-/// thumbnails were kept in their projects goes.
+/// thumbnails and clips were kept in their projects goes.
 pub(crate) fn previews(api: Arc<Api>) {
-    let old = api.machines.hubs.home().root().join("cache").join("thumbs");
-    tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_dir_all(old);
-    });
+    let home = api.machines.hubs.home();
+    let old = [home.cache_dir(), home.root().join("cache")].into_iter().flat_map(|cache| ["thumbs", "clips"].map(|made| cache.join(made))).collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || old.into_iter().for_each(|made| drop(std::fs::remove_dir_all(made))));
     for _ in 0..DRAWERS {
         let api = api.clone();
         tokio::spawn(async move {
@@ -334,11 +333,14 @@ fn kept(dir: &FsPath, name: &str) -> Option<PathBuf> {
     ["webp", "png", "jpg", "mp4", "flac"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|at| at.is_file())
 }
 
-/// An encrypted project keeps its thumbnails inside its store. What lies in its folder `root` instead goes: they're drawn again there. Only what's
-/// called as they are, and nothing that a link leads to.
+/// An encrypted project keeps its thumbnails and clips inside its store. What lies in its folder `root` instead goes: they're made again there.
+/// Only what's called as they are, and nothing that a link leads to.
 pub(super) fn clear_outside(root: &FsPath) {
+    let own = root.join(crate::private_io::OWN);
+    let there = |at: &FsPath| std::fs::symlink_metadata(at).is_ok_and(|meta| meta.is_dir());
+    if there(&own) && let Err(error) = std::fs::remove_dir_all(&own) { warn!(kind = %error.kind(), "clips outside their project's store stay"); }
     let dir = root.join(STORE);
-    if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) { return; }
+    if !there(&dir) { return; }
     let ours = |name: &str| name.starts_with(".making") || name.split_once('-').is_some_and(|(hex, _)| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         if entry.file_type().is_ok_and(|kind| kind.is_file()) && ours(&entry.file_name().to_string_lossy()) && let Err(error) = std::fs::remove_file(entry.path()) {
@@ -419,7 +421,7 @@ fn draw_image_fast(source: &FsPath, max_width: u32, dir: &FsPath, name: &str) ->
         downscale_rgba_area(&rgba, src_w as usize, src_h as usize, dst_w, dst_h)
     };
     let encoded = cozy_runtime::strassen_media::encode_webp_rgba(&resized, dst_w as u32, dst_h as u32).ok()?;
-    std::fs::create_dir_all(dir).ok()?;
+    let _place = crate::private_io::place(dir).ok()?;
     let mut part = tempfile::Builder::new().prefix(".making").suffix(".webp").tempfile_in(dir).ok()?;
     part.write_all(&encoded).ok()?;
     let at = dir.join(format!("{name}.webp"));
@@ -577,7 +579,7 @@ fn input(source: &str) -> Vec<OsString> {
 
 /// Draws `drawing` as the thumbnail called `name`, whole or not there at all.
 fn draw(ffmpeg: &FsPath, ffprobe: &FsPath, drawing: &Drawing, dir: &FsPath, name: &str) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let _place = crate::private_io::place(dir).map_err(|e| e.into_message())?;
     let source = drawing.source.to_string_lossy().into_owned();
     let width = drawing.width;
     let scale = format!("scale='min(iw,{width})':-2");
@@ -774,7 +776,11 @@ mod tests {
         for name in ours.iter().map(String::as_str).chain(others) { std::fs::write(store.join(name), b"x").unwrap(); }
         std::fs::write(root.join(format!("{hex}-512-0.webp")), b"x").unwrap();
         std::fs::create_dir(store.join(format!("{hex}-kept"))).unwrap();
+        let clips = root.join(crate::private_io::OWN).join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        std::fs::write(clips.join("cut.mp4"), b"x").unwrap();
         clear_outside(root);
+        assert!(!clips.parent().unwrap().exists());
         let left = |at: &FsPath| std::fs::read_dir(at).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(left(&store), others.iter().map(|name| (*name).to_owned()).chain([format!("{hex}-kept")]).collect());
         assert!(left(root).contains(&format!("{hex}-512-0.webp")));

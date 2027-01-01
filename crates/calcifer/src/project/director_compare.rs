@@ -20,7 +20,7 @@ pub(super) struct Beside {
 fn unreadable(why: impl std::fmt::Display) -> Error { Error::new(Kind::Validation, "watch_shot_beside", format!("Couldn't read a picture to compare the film with: {why}")) }
 
 /// What film `film_id` of shot `shot_id` is looked at beside. Nothing if it was made for something else than the shot says now: H3 was given other pictures.
-pub(super) fn beside(project: &Project, home: &platform::paths::Home, name: &str, shot_id: &str, film_id: &str) -> Result<Vec<Beside>, Error> {
+pub(super) fn beside(project: &Project, name: &str, shot_id: &str, film_id: &str) -> Result<Vec<Beside>, Error> {
     let folder = &project.folder;
     let (doc, lock) = (Doc::load(folder)?, folder.lock()?);
     let Some(i) = doc.find(name) else { return Ok(vec![]) };
@@ -34,7 +34,7 @@ pub(super) fn beside(project: &Project, home: &platform::paths::Home, name: &str
     if !film.and_then(|film| film.of_shot.as_ref()).is_some_and(suits) {
         return Ok(vec![]);
     }
-    let dir = cutouts::cutout_cache_dir(folder, home)?;
+    let dir = cutouts::cutout_cache_dir(folder)?;
     let mut all = Vec::new();
     for one in cutouts::wanted_for_shot(name, &plan, shot)? {
         let Some(ShotRef::ShotFrame { shot_id: from, .. }) = shot.refs.get(one.at) else { continue };

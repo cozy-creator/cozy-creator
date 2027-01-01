@@ -641,15 +641,12 @@ pub struct FunctionFile {
 pub struct WorkNow {
     /// The answer's id (`VersionPrefix::id`).
     pub answer: String,
-    /// What one of them asks a person first. Nothing goes on until they say (`WorkSay`).
+    /// What one of them asks a person first, until they say (`WorkSay`). It holds nothing up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<WorkAsks>,
-    /// It waits for a render they agreed to.
+    /// Its answer is over, and takes of its own renders are on their way: it goes on as they are.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renders: bool,
-    /// Its chat went on without a word on what it asks, which stays open and holds nothing up.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub open: bool,
 }
 
 /// What a call of a chat's would do once its person agrees (`Function::asks`).
@@ -1223,6 +1220,9 @@ pub struct VersionPrefix {
     /// A chat's that worked on the project: why it stopped here. It goes on if a person says so (`WorkSay::GoOn`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ended: String,
+    /// A chat's: takes of its own renders that its person stopped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<String>,
     /// The machine keeping its latents, when one does: the box warns before a pickup if that machine is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latents: Option<String>,
