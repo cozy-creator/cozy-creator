@@ -200,14 +200,32 @@ async fn shown(req: &mut Request<'_>, clip: Rows, rows: &[f32], [left, right]: &
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// By the maker's `FlowUniPCMultistepScheduler.set_timesteps(100, shift=7.0)`.
     #[test]
     fn the_schedule_is_the_makers() {
-        let (left, told) = super::schedule();
+        let (left, told) = schedule();
         assert_eq!((left.len(), told.len()), (101, 100));
         for (at, want) in [(0, 0.999_856_9), (50, 0.874_78), (99, 0.066_0)] {
             assert!((left[at] - want).abs() < 2e-3, "{at}: {}", left[at]);
         }
         assert!(told.iter().zip(&left).all(|(t, l)| t <= l && l - t < 1e-3 + 1e-6));
+    }
+
+    /// The maker's own sampler gives these numbers for the same velocity, which bends: with a straight one every solver agrees.
+    #[test]
+    fn samples_as_the_maker_does() {
+        use strassen::author::sampler::{UniPcState, step_unipc_f32};
+        let (left, told) = schedule();
+        let sampler = Sampler::new(SamplerKind::UniPc { order: 2, bh2: true }, Grid::sigmas(left, SigmaSpace::Flow).unwrap(), PredictionKind::Velocity).unwrap();
+        let mut state = UniPcState::with_variant(2, true).unwrap();
+        let mut x = [-1.7_f32, -0.6, 0.05, 0.4, 1.1, 2.3];
+        for (step, told) in sampler.steps().zip(told) {
+            let v = x.map(|x| (2.0 * x).sin() + 0.5 * (3.0 * x * told).cos() - 0.3 * x);
+            step_unipc_f32(&mut x, &v, step, &mut state).unwrap();
+        }
+        let maker = [-3.013291, -0.347141, -0.232552, -0.155655, 0.477777, 3.389678];
+        assert!(x.iter().zip(maker).all(|(ours, maker)| (ours - maker).abs() < 1e-4), "{x:?}");
     }
 }
