@@ -101,9 +101,9 @@ pub fn references(prompt: &Value) -> Vec<Value> {
 }
 
 /// Whether `spec`'s model knows its references by their numbers alone (`image 2`), so that two names may mean one of them. H3 and the language
-/// models read the names themselves, and attach a file once under both.
+/// models read the names themselves, and attach a file once under both. A model of one picture has nothing to tell apart.
 pub fn by_number(spec: &PromptSpec) -> bool {
-    !spec.labels.is_empty() && spec.labels.iter().all(|rule| (rule.template.contains("{n}") || rule.template.contains("{i}")) && !rule.template.contains("{name}"))
+    spec.max == Some(1) || !spec.labels.is_empty() && spec.labels.iter().all(|rule| (rule.template.contains("{n}") || rule.template.contains("{i}")) && !rule.template.contains("{name}"))
 }
 
 /// The reference that `one` is the same as among `held`: the same file, by `content`, for the same place in the picture.

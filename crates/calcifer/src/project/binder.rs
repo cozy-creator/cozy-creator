@@ -3735,6 +3735,50 @@ mod tests {
         }
     }
 
+    /// A Character's own sheet, named as a picture too, is that sheet and goes once, whichever comes first. Two names of one file are one picture to
+    /// Orbit as well, which takes no second.
+    #[test]
+    fn a_characters_own_sheet_and_a_copy_go_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in 'a'..='c' {
+            lock.files.insert(hash(c), folder::File { sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default() });
+        }
+        let boxed = |name: &str, character: Option<Value>| Boxed {
+            name: name.into(), id: format!("{name}-id"), at: None,
+            fields: [("node_kind".into(), json!("image"))].into_iter().chain(character.map(|held| ("character".into(), held))).collect(),
+        };
+        let looks = json!({"raws": [], "looks": [{"id": "default", "name": "Default", "approved": "first",
+            "takes": [{"id": "first", "face": hash('a'), "body": hash('b'), "description": "distinct coat"}]}]});
+        let written = Written { head: vec![], boxes: vec![boxed("Alice", Some(looks)), boxed("portrait", None), boxed("hero", None), boxed("hero_copy", None)] };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let picture = |c| Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash(c))])), ..Default::default() };
+        let stand = vec![Standing::default(), picture('a'), picture('c'), picture('c')];
+        let sent = |model: &str, function: &str, prompt: &str| {
+            let builtin = api::builtins::find(model).unwrap();
+            let interface = builtin.interface();
+            let callable = interface.callables.iter().find(|callable| callable.name == function).unwrap();
+            let fields = Map::from_iter([("prompt".to_owned(), json!(prompt))]);
+            let bound = bind(&Call {
+                name: "shot", tool: model, package: builtin.package, title: builtin.spec.title, callable, fields: &fields, reserved: &[], doc: &doc, own: None, lock: &lock,
+                stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
+            }).unwrap();
+            let prompt = &bound.payload["prompt"];
+            let mut files: Vec<String> = prompt["references"].as_array().unwrap().iter().map(|held| held["file"].as_str().unwrap().to_owned()).collect();
+            files.sort();
+            (prompt["text"].as_str().unwrap().to_owned(), files)
+        };
+        for (model, label) in [("qwen-image-2", "<image1>"), ("flux.3-klein", "image 1")] {
+            for prompt in ["<Alice> smiles as in <portrait>.", "As in <portrait>, <Alice> smiles."] {
+                let (text, files) = sent(model, "image", prompt);
+                assert_eq!(files, [hash('a'), hash('b')], "{model} {text}");
+                assert!(text.contains(&format!("facial features from {label}")) && text.to_lowercase().contains(&format!("as in {label}")), "{model} {text}");
+            }
+        }
+        assert_eq!(sent("orbit", "orbit", "<hero>, and <hero_copy>").1, [hash('c')]);
+    }
+
     /// Orbit turns around one picture. A Character is two, so it's refused with the reason, not turned around as its face sheet alone. A second
     /// picture is struck through on its box, not lost without a word.
     #[test]

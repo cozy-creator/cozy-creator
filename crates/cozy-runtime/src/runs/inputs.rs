@@ -950,6 +950,22 @@ mod tests {
         assert!(err.message.contains("pickup.bogus_key"), "{}", err.message);
     }
 
+    /// Whoever makes the request: a file that came in twice, here under two inputs' names, is one picture to the model (Paul, 2027-01-01).
+    #[test]
+    fn a_file_that_came_in_twice_is_one_reference() {
+        let klein = api::builtins::find("flux.3-klein").unwrap().interface_value();
+        let entry = api::interface::entrypoint(&klein, "image").unwrap();
+        let (one, copy, other) = (sample_input("prompt.references.0.file", 'a'), sample_input("prompt.references.1.file", 'a'), sample_input("prompt.references.2.file", 'b'));
+        let reference = |key: &str, file: &str| json!({"key": key, "type": "image", "file": file});
+        let mut asked = json!({"prompt": {"text": "<hat> on <ana>, as in <ana2>.", "references": [
+            reference("ana", &one.digest), reference("ana2", &copy.input_id), reference("hat", &other.digest)
+        ]}});
+        validate_and_normalize_request(entry, &mut asked, &[one.clone(), copy, other.clone()]).unwrap();
+        assert_eq!(asked["prompt"]["text"], "image 2 on image 1, as in image 1.");
+        let files: Vec<&str> = asked["prompt"]["references"].as_array().unwrap().iter().map(|one| one["file"].as_str().unwrap()).collect();
+        assert_eq!(files, [&one.digest, &other.digest]);
+    }
+
     #[test]
     fn refuses_orbit_missing_subject_image_at_admission_before_weight_load() {
         let orbit_iface = api::builtins::find_by_application("orbit:app")
