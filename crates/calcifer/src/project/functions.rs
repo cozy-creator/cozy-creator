@@ -150,8 +150,8 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "read_guide",
-            description: "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
-            parameters: takes(json!({"name": {"type": "string", "description": "film, or a model's id"}}), &["name"]),
+            description: "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. clip: how to change a clip that's there: put somebody else in it, take over its movements, another look, something in it changed or gone, some seconds anew, larger. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
+            parameters: takes(json!({"name": {"type": "string", "description": "film, clip, or a model's id"}}), &["name"]),
             asks: false,
             does: "read the guide {}",
             run: |_, args| Box::pin(async move { read_guide(args) }),
@@ -816,9 +816,11 @@ fn list_boxes(at: &At<'_>) -> Result<Doing, Error> {
 /// The guide that a rewrite before a render follows too, or how a film is made with the model whose guide stands below it.
 fn read_guide(args: &Args<'_>) -> Result<Doing, Error> {
     let name = args.name("name")?;
-    let guide = match name.trim().eq_ignore_ascii_case("film") {
-        true => ::api::guides::whole("minimax-h3", Some("generate")).map(|whole| format!("{}\n---\n\n{whole}", include_str!("film_guide.md"))),
-        false => ::api::guides::whole(name, None),
+    let of_h3 = |first: &str, functions: &[&str]| ::api::guides::whole("minimax-h3", functions).map(|whole| format!("{first}\n---\n\n{whole}"));
+    let guide = match name.trim().to_lowercase().as_str() {
+        "film" => of_h3(include_str!("film_guide.md"), &["generate"]),
+        "clip" => of_h3(include_str!("clip_guide.md"), &["edit", "retake", "upscale"]),
+        _ => ::api::guides::whole(name, &[]),
     };
     let guide = guide.ok_or_else(|| wrong(format!("There's no guide for {name}. Write to it in plain sentences that say all that's seen.")))?;
     Ok(Doing::read(guide, format!("Read the guide for {name}")))

@@ -3610,7 +3610,7 @@ mod tests {
                 let files: Vec<String> = prompt["references"].as_array().into_iter().flatten().map(|held| held["file"].as_str().unwrap().to_owned()).collect();
                 (prompt["text"].as_str().or(prompt.as_str()).unwrap().to_owned(), files)
             };
-            let whole = api::guides::whole(model, None).unwrap();
+            let whole = api::guides::whole(model, &[]).unwrap();
             let examples: Vec<&str> = whole.split_once("## Whole examples").unwrap().1.split("```").skip(1).step_by(2).map(str::trim).collect();
             assert!(!examples.is_empty(), "{model}");
             for example in examples {

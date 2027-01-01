@@ -2875,11 +2875,29 @@ fn a_shot_says_how_it_follows() {
         assert_eq!(chat.field("Walk", "prompt"), "<first-frame:Quay:last> summary:\nShe walks on.");
         assert!(did[3].output.contains("Walk: begins on the last picture of Quay") && did[5].failed, "{did:?}");
         // One guide: planning a film, H3's own form, all that H3 can be set to, by its package's own description, and whole examples.
-        for part in ["# A film", "## How its prompts are written", "exactly these six sections", "`retention_analysis`", "`<first-frame:Name>`", "`<pickup:Name>`", "`<Motion:Name>`", "- `duration_s`: 5-", "at most 9 pictures, 3 videos", "## Whole examples"] {
+        for part in ["# A film", "## How its prompts are written", "exactly these six sections", "`retention_analysis`", "`<first-frame:Name>`", "`<pickup:Name>`", "- `duration_s`: 5-", "at most 9 pictures, 3 videos", "## Whole examples"] {
             assert!(did[4].output.contains(part), "{part}: {}", did[4].output);
         }
         chat.api.down().await.unwrap();
     });
+}
+
+/// Each kind of change that the clip guide shows is what its example asks for, by the word and the model that stand there.
+#[test]
+fn the_clip_guides_examples_ask_for_what_they_say() {
+    use ::api::workflow::{Mentioned, Workflows};
+    let h3 = Workflows::builtin("minimax-h3").unwrap();
+    let rows = include_str!("clip_guide.md").lines().filter(|line| line.contains("`<")).map(|line| line.split(" | ").last().unwrap());
+    let asks: Vec<String> = rows.map(|example| {
+        let words: Vec<Mentioned> = super::graph::mentions(example.split('`').nth(1).unwrap()).into_iter().map(|inner| {
+            let (prefix, name) = inner.split_once(':').map_or((None, inner), |(prefix, name)| (Some(prefix), name));
+            Mentioned { prefix, name, kind: if name == "Street" { "video" } else { "image" } }
+        }).collect();
+        let named = example.split("The model is minimax-h3/").nth(1).map(|rest| rest.split(',').next().unwrap());
+        let runs = h3.runs("video", named, &words, None).unwrap().unwrap();
+        format!("{} {}", runs.function, runs.flow.map_or(Value::Null, |(flow, _)| flow.workflow.sets.get("edit").cloned().unwrap_or_default()))
+    }).collect();
+    assert_eq!(asks, [r#"edit "character_swap""#, r#"edit "motion_transfer""#, r#"edit "style_transfer""#, "edit null", "retake null", "upscale null"]);
 }
 
 /// Between two asks of a message its machine keeps the GPU, and for nothing else: neither while it waits for its person, nor once it's through.
