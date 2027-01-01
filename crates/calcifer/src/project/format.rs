@@ -839,7 +839,7 @@ impl Doc {
             if asset.tool.is_none() && asset.kind == "image" && asset.character().is_some() {
                 continue;
             }
-            if asset.hollow && asset.pin.is_none() && asset.description.is_empty() && asset.text.is_none() && lock.asset(&asset.name).is_none_or(|held| !held.has_succeeded()) {
+            if asset.hollow && asset.node_kind.as_deref() != Some(SCENE) && asset.pin.is_none() && asset.description.is_empty() && asset.text.is_none() && lock.asset(&asset.name).is_none_or(|held| !held.has_succeeded()) {
                 let (name, said) = (doc.assets[i].name.clone(), doc.nothing_to_make(i));
                 doc.warn(&name, said);
             }
