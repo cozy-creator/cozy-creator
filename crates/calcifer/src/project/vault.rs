@@ -1093,7 +1093,7 @@ pub(super) fn view(root: &FsPath) -> Result<PathBuf, Error> {
 
 /// The conversion flag and filesystem classification are one observation. In
 /// particular listing cannot retire the index while its directory is renamed.
-pub(super) fn keeps_index(root: &FsPath) -> bool {
+pub(crate) fn keeps_index(root: &FsPath) -> bool {
     let guarded = guarded(root);
     let converting = CONVERTING.lock().expect("vault conversions");
     converting.contains(&guarded) || receipt_path(root).is_file() || super::Folder::is_project(root) || encrypted(root)

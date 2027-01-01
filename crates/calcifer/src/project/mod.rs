@@ -9535,7 +9535,7 @@ impl Walk {
         }
         let home = self.host.home();
         let scope = crate::private_io::of_path(&self.project.folder.dir).map_err(|e| e.into_message())?;
-        let dir = crate::private_io::clips(scope.as_ref()).map_err(|e| e.into_message())?;
+        let dir = crate::private_io::clips(scope.as_ref()).map_err(|e| e.into_message())?.to_path_buf();
         let clips = crate::runs::clip::Clips { dir, home: home.clone() };
         let mut cut = vec![];
         for range in &bound.cuts {

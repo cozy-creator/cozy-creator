@@ -3833,6 +3833,7 @@ impl Folder {
     /// `source`, a file a run saved, kept: copied whole before it is named, once per content, and in the lock's table.
     pub(crate) fn keep(&self, source: &Path) -> Result<String, Error> {
         drop(self.held()?);
+        let _place = self.files()?;
         let held = self.collecting();
         let sha256 = hash(source)?;
         let path = file_of(&sha256, source);
@@ -3877,6 +3878,7 @@ impl Folder {
     /// else its own extension: a hard link with `link`, else a copy. Answers its path, to be made `sure`.
     pub(crate) fn keep_given(&self, source: &Path, sha256: &str, link: bool) -> Result<String, Error> {
         drop(self.held()?);
+        let _place = self.files()?;
         let _held = self.collecting();
         if let Some(there) = self.lock()?.files.remove(sha256).filter(|file| self.file_exists(&file.path)) {
             return Ok(there.path);
@@ -3894,6 +3896,7 @@ impl Folder {
     /// `source`, a file Calcifer made beside the project, moved into `files/` under its hash, and in the lock's table.
     pub(crate) fn take(&self, source: &Path) -> Result<String, Error> {
         drop(self.held()?);
+        let _place = self.files()?;
         let held = self.collecting();
         let sha256 = hash(source)?;
         let path = file_of(&sha256, source);
@@ -3922,6 +3925,7 @@ impl Folder {
             return Ok((None, vec![], None));
         }
         let (path, old, unlisted) = {
+            let _place = self.files()?;
             let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
             let path = file_of(digest, dest);
             let at = self.path(&path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file digest {digest}")))?;
@@ -4096,13 +4100,11 @@ impl Folder {
         if !is_url(source) {
             return Err(Some("it isn't an uploaded file's sha256:<hex>, a file in this project, or an http(s) link".into()));
         }
-        let files_dir = self.dir.join(FILES);
-        let temp = tokio::task::spawn_blocking(move || -> Result<tempfile::NamedTempFile, String> {
-            crate::private_io::place(&files_dir).map_err(|e| e.into_message())?;
+        // On this task, whose own read of the project it's asked beside.
+        let temp = crate::store::blocking(|| {
+            let files_dir = self.files().map_err(|e| e.into_message())?;
             tempfile::Builder::new().prefix(".import-").suffix(".part").tempfile_in(&files_dir).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        })?;
         let fetched = tokio::select! {
             fetched = fetch_url_to_file(source, temp, told) => fetched?,
             // What came goes with its file under way (`NamedTempFile`).
@@ -4134,6 +4136,7 @@ impl Folder {
         field: &'static str,
         write: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<Kept, String> {
+        let _place = self.files().map_err(|e| e.into_message())?;
         let held = self.collecting();
         if let Some(kept) = self.own(&sha256).filter(|kept| self.file_exists(&kept.file.path)) {
             drop(held);
@@ -4155,8 +4158,7 @@ impl Folder {
         if valid_cas_file(&at) {
             return Ok(false);
         }
-        let dir = self.dir.join(FILES);
-        crate::private_io::place(&dir)?;
+        let dir = self.files()?;
         if let Ok(meta) = std::fs::symlink_metadata(&at) {
             if meta.file_type().is_symlink() {
                 let _ = std::fs::remove_file(&at);
@@ -4188,8 +4190,7 @@ impl Folder {
         if valid_cas_file(&at) {
             return Ok(false);
         }
-        let dir = self.dir.join(FILES);
-        crate::private_io::place(&dir)?;
+        let dir = self.files()?;
         let part = dir.join(format!(".{}.part", at.file_name().expect("a name").to_string_lossy()));
         let _ = std::fs::remove_file(&part);
         let placed = write(&part).and_then(|()| {
@@ -4508,6 +4509,9 @@ impl Folder {
         // Gone once nothing is left in it.
         let _ = std::fs::remove_dir(self.dir.join(RUNS));
     }
+
+    /// `files/`, for who writes there: asked before `collecting`, which who reads the project may wait for.
+    fn files(&self) -> Result<crate::private_io::Place, Error> { crate::private_io::place(&self.dir.join(FILES)) }
 
     /// Held while files are deleted: a file isn't kept between.
     pub(super) fn collecting(&self) -> MutexGuard<'_, ()> {

@@ -335,6 +335,12 @@ async fn a_place_from_before_an_encryption_takes_nothing() {
     assert!(clips.cut("start", &film, Range::Frame(3), 8.0, &mut vec![], ffmpeg, access).await.is_err());
     assert!(private_io::place(&root.join("made-up/deeper")).is_err());
     assert_eq!(lies(), was);
-    private_io::place(&view.join("made-up")).unwrap();
+    // Where the project is now it's written, and no change of its storage comes before that's done.
+    let place = private_io::place(&view.join("made-up")).unwrap();
     assert!(view.join("made-up").is_dir());
+    let other = root.clone();
+    assert!(std::thread::spawn(move || try_transition(&other).is_none()).join().unwrap());
+    drop(place);
+    let other = root.clone();
+    assert!(std::thread::spawn(move || try_transition(&other).is_some()).join().unwrap());
 }

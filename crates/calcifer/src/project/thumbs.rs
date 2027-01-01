@@ -338,10 +338,7 @@ fn kept(dir: &FsPath, name: &str) -> Option<PathBuf> {
 pub(super) fn clear_outside(root: &FsPath) {
     let own = root.join(crate::private_io::OWN);
     let there = |at: &FsPath| std::fs::symlink_metadata(at).is_ok_and(|meta| meta.is_dir());
-    if there(&own) && there(&own.join("clips")) {
-        if let Err(error) = std::fs::remove_dir_all(own.join("clips")) { warn!(kind = %error.kind(), "clips outside their project's store stay"); }
-        let _ = std::fs::remove_dir(&own);
-    }
+    if there(&own) && let Err(error) = std::fs::remove_dir_all(&own) { warn!(kind = %error.kind(), "clips outside their project's store stay"); }
     let dir = root.join(STORE);
     if !there(&dir) { return; }
     let ours = |name: &str| name.starts_with(".making") || name.split_once('-').is_some_and(|(hex, _)| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -424,7 +421,7 @@ fn draw_image_fast(source: &FsPath, max_width: u32, dir: &FsPath, name: &str) ->
         downscale_rgba_area(&rgba, src_w as usize, src_h as usize, dst_w, dst_h)
     };
     let encoded = cozy_runtime::strassen_media::encode_webp_rgba(&resized, dst_w as u32, dst_h as u32).ok()?;
-    crate::private_io::place(dir).ok()?;
+    let _place = crate::private_io::place(dir).ok()?;
     let mut part = tempfile::Builder::new().prefix(".making").suffix(".webp").tempfile_in(dir).ok()?;
     part.write_all(&encoded).ok()?;
     let at = dir.join(format!("{name}.webp"));
@@ -582,7 +579,7 @@ fn input(source: &str) -> Vec<OsString> {
 
 /// Draws `drawing` as the thumbnail called `name`, whole or not there at all.
 fn draw(ffmpeg: &FsPath, ffprobe: &FsPath, drawing: &Drawing, dir: &FsPath, name: &str) -> Result<PathBuf, String> {
-    crate::private_io::place(dir).map_err(|e| e.into_message())?;
+    let _place = crate::private_io::place(dir).map_err(|e| e.into_message())?;
     let source = drawing.source.to_string_lossy().into_owned();
     let width = drawing.width;
     let scale = format!("scale='min(iw,{width})':-2");

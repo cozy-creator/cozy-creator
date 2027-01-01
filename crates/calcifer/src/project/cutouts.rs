@@ -53,7 +53,7 @@ impl Wanted {
 }
 
 /// Where the pictures cut out of the project's films are kept.
-pub(super) fn cutout_cache_dir(folder: &folder::Folder) -> Result<PathBuf, Error> {
+pub(super) fn cutout_cache_dir(folder: &folder::Folder) -> Result<crate::private_io::Place, Error> {
     crate::private_io::clips(crate::private_io::of_path(&folder.dir)?.as_ref())
 }
 
@@ -304,8 +304,8 @@ pub(super) fn keep_found<'a>(name: &str, run: &Run, dir: &Path, whom: impl Fn(us
 
 /// `file` as `dir/<name>`, with its own ending, whole or not at all.
 pub(super) fn keep_cutout(dir: &Path, name: &str, file: &Path) -> std::io::Result<()> {
-    crate::private_io::place(dir).map_err(|e| std::io::Error::other(e.into_message()))?;
-    let mut whole = tempfile::NamedTempFile::new_in(dir)?;
+    let dir = crate::private_io::place(dir).map_err(|e| std::io::Error::other(e.into_message()))?;
+    let mut whole = tempfile::NamedTempFile::new_in(&dir)?;
     std::io::copy(&mut std::fs::File::open(file)?, &mut whole)?;
     let ending = file.extension().and_then(|ending| ending.to_str()).filter(|ending| ["png", "webp", "jpg"].contains(ending)).unwrap_or("png");
     whole.persist(dir.join(name).with_extension(ending)).map(drop).map_err(|error| error.error)

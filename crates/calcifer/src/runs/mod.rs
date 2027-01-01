@@ -1996,7 +1996,7 @@ async fn call(
     let scope = crate::private_io::current();
     let digests = crate::private_io::cache(scope.as_ref(), cache.join("digests"), "digests")?;
     // Without a project nothing is cut (`project_of`).
-    let clips = scope.as_ref().map_or_else(|| Ok(PathBuf::new()), |scope| crate::private_io::clips(Some(scope)))?;
+    let clips = scope.as_ref().map_or_else(|| Ok(PathBuf::new()), |scope| crate::private_io::clips(Some(scope)).map(|place| place.to_path_buf()))?;
     let terms = Terms {
         input: ask.input.clone(),
         inputs: ask.terms.clone(),

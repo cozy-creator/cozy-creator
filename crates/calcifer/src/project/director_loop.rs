@@ -1051,7 +1051,7 @@ pub(super) async fn execute_propose_loop(
 /// `.vault-calcifer/clips` in the project, encrypted or not (`0o700`; an encrypted one's vanishes on lock).
 pub(super) fn watch_cache_dir(
     folder: &Folder,
-) -> Result<PathBuf, Error> {
+) -> Result<crate::private_io::Place, Error> {
     let scope = crate::private_io::of_path(&folder.dir)?;
     crate::private_io::clips(scope.as_ref())
 }

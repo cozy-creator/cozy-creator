@@ -462,7 +462,7 @@ impl Review {
         let dest = self
             .cache
             .join(format!("{}-inspect-{suffix}.png", self.digest));
-        crate::private_io::place(&self.cache)?;
+        let _place = crate::private_io::place(&self.cache)?;
         if !fs::symlink_metadata(&self.cache).map_err(failed)?.is_dir() {
             return Err(media_error(
                 "The project preview store must be a local directory.",

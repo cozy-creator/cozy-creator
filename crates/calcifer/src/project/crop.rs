@@ -378,11 +378,11 @@ fn crop_image(
 /// `bytes` in a file of their own in `files_dir`, for `Folder::take_staged`, and their digest.
 fn stage_webp_bytes(files_dir: &FsPath, bytes: &[u8]) -> Result<(tempfile::NamedTempFile, String), Error> {
     let failed = |what: &str, e: std::io::Error| Error::new(Kind::Unavailable, "crop_io", format!("Cozy couldn't {what}: {e}."));
-    crate::private_io::place(files_dir)?;
+    let files_dir = crate::private_io::place(files_dir)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".crop-")
         .suffix(".webp")
-        .tempfile_in(files_dir)
+        .tempfile_in(&files_dir)
         .map_err(|e| failed("save the cropped image", e))?;
     temp.write_all(bytes).and_then(|()| temp.flush()).map_err(|e| failed("write the cropped image", e))?;
     Ok((temp, format!("sha256:{}", hex::encode(Sha256::digest(bytes)))))

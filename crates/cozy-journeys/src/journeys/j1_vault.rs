@@ -274,11 +274,12 @@ fn encrypted_with_its_pieces(config: &HarnessConfig, runner: &CozyRunner) -> Res
     user.begin()?;
     let film = scratch.support_dir.join("film.mp4");
     tool("ffmpeg", &["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=3,noise=alls=30:allf=t", "-f", "lavfi", "-i", "sine=d=3", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"].map(std::ffi::OsStr::new).into_iter().chain([film.as_os_str()]).collect::<Vec<_>>())?;
-    let (paint, film) = (format!("journeys/paint-{}/paint", user.package), film.display());
+    let film = film.display();
     runner.run_ok_stdin("a film, and what's made of it", &["apply", "-f", "-", "--json"], &scratch.path, &format!(
-        "film_{word}:\n  kind: video\n  takes:\n    - file: {film}\npiece_{word}:\n  kind: image\n  {paint}:\n    input: {word} prompt\n    file: \"<film_{word}:30>\"\ncut_{word}:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: \"<film_{word}>\"\n              in: 12\n              out: 60\n"
+        "film_{word}:\n  kind: video\n  takes:\n    - file: {film}\ncut_{word}:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: \"<film_{word}>\"\n              in: 12\n              out: 60\n"
     ))?;
-    for made in ["piece", "cut"] { runner.run_ok("render it", &["render", &format!("{made}_{word}"), "-n", "1", "--on", "local"], &scratch.path)?; }
+    if !user.run(&format!("./paint-{}/paint", user.package), &format!("input={word} prompt"), &[&format!("file=<film_{word}:30>")])? { return Err(failed("no run took a frame of the film")); }
+    runner.run_ok("render the cut", &["render", &format!("cut_{word}")], &scratch.path)?;
 
     let store = scratch.path.join("project.vault.data");
     let media = |file: &std::path::Path| {
