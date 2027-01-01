@@ -135,6 +135,29 @@ mod attention_key_bias;
 mod follow;
 #[cfg(feature = "cuda")]
 mod moe_int8;
+/// On the check branch only: the time of each operation, each waited for.
+pub mod op_clock {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    type All = (Option<(String, Instant)>, BTreeMap<String, (u32, f64)>);
+    static ALL: Mutex<All> = Mutex::new((None, BTreeMap::new()));
+    pub fn on() -> bool {
+        std::env::var_os("OPS").is_some()
+    }
+    pub fn next(label: Option<String>) {
+        let mut all = ALL.lock().unwrap();
+        if let Some((label, begun)) = all.0.take() {
+            let of = all.1.entry(label).or_default();
+            of.0 += 1;
+            of.1 += begun.elapsed().as_secs_f64() * 1e3;
+        }
+        all.0 = label.map(|label| (label, Instant::now()));
+    }
+    pub fn take() -> BTreeMap<String, (u32, f64)> {
+        std::mem::take(&mut ALL.lock().unwrap().1)
+    }
+}
 mod residency;
 #[cfg(feature = "cuda")]
 use follow::{DirectInputs, Trace};
@@ -5089,6 +5112,18 @@ impl LiveExecBackend {
         let run_res: Result<(), ExecError> = (|| {
             for (rel_idx, op) in plan.schedule[start_op..end_op].iter().enumerate() {
                 let op_idx = start_op + rel_idx;
+                if op_clock::on() {
+                    let label = match op {
+                        ScheduleOp::ComputeNode { node_id, kernel_id, .. } => graph.node(*node_id).map(|node| {
+                            let shape = |v: &ValId| live_desc(*v).map_or_else(String::new, |d| format!("{:?}{:?}", d.dtype, d.shape));
+                            let name: String = node.name.split('.').filter(|part| part.parse::<usize>().is_err()).collect::<Vec<_>>().join(".");
+                            format!("{kernel_id} {name} {} -> {}", node.inputs.iter().map(shape).collect::<Vec<_>>().join(" "), node.outputs.iter().map(shape).collect::<Vec<_>>().join(" "))
+                        }),
+                        _ => None,
+                    };
+                    self.engine.cuda_inner().and_then(|c| c.sync_compute_stream()).map_err(|e| map_strassen_err("op_clock", 0, e))?;
+                    op_clock::next(label);
+                }
                 if rel_idx > 0 {
                     outputs_leave(self, &graph.leaving, &plan.schedule[op_idx - 1])?;
                 }
@@ -5713,6 +5748,10 @@ impl LiveExecBackend {
             }
             Ok(())
         })();
+        if op_clock::on() {
+            let _ = self.engine.cuda_inner().and_then(|c| c.sync_compute_stream());
+            op_clock::next(None);
+        }
         self.trace_next(None);
         if fused_prologues > 0 {
             tracing::debug!(

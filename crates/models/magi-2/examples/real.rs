@@ -135,8 +135,18 @@ fn main() {
                         Err(e) => println!("REAL {way}: FAILED {e:?}"),
                     }
                     println!("REAL run {run}, {way}: {:.2} s", begun.elapsed().as_secs_f64());
+                    if run == 0 {
+                        strassen::exec::cuda_backend::op_clock::take();
+                    }
                 }
                 let Some(out) = out else { continue };
+                // OPS=1: what each operation took, over all runs.
+                let mut ops: Vec<_> = strassen::exec::cuda_backend::op_clock::take().into_iter().collect();
+                ops.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+                println!("OPS {way}: {:.0} ms in all", ops.iter().map(|op| op.1.1).sum::<f64>());
+                for (what, (times, ms)) in ops.iter().take(90) {
+                    println!("OPS {ms:9.1} ms {times:6} x {:8.3}  {what}", ms / f64::from(*times));
+                }
                 let mut line = format!("REAL {} {}, attention in {way}:", film.file_name().unwrap().to_str().unwrap(), path.file_stem().unwrap().to_str().unwrap());
                 for (i, name) in ["cond_video", "cond_audio", "uncond_video", "uncond_audio"].iter().enumerate() {
                     let ours = floats(&out[&graph.outputs[i]]);
