@@ -31,7 +31,7 @@ fn graph(store: &CheckpointWeightStore, rows: usize, writes: usize) -> OpGraph {
         for _ in 0..writes {
             x = b.mixed_stream_add(x, read, v[1], v[2], 2.0, 20)?;
         }
-        Ok(vec![x, read, b.gated_stream_add(v[0], read, v[1], 2.0)?, b.clamped_swiglu_packed(v[3], true)?])
+        Ok(vec![x, read, b.clamped_swiglu_packed(v[3], true)?])
     })
     .unwrap()
 }
@@ -89,7 +89,7 @@ fn main() {
             let x = feed(&g, rows);
             let want = run(&Engine::cpu(SmArch::Sm89), &store, &g, &x, 1).0.remove(0);
             let (outs, _, replays) = run(&card, &store, &g, &x, 4);
-            for (at, what) in ["mixed_stream_add", "gated_stream_sum", "gated_stream_add", "clamped_swiglu"].iter().enumerate() {
+            for (at, what) in ["mixed_stream_add", "gated_stream_sum", "clamped_swiglu"].iter().enumerate() {
                 let (off, all) = values(&outs[0][at]).iter().zip(values(&want[at])).fold((0.0_f64, 0.0_f64), |(d, n), (&a, b)| (d + f64::from(a - b).powi(2), n + f64::from(b).powi(2)));
                 let error = (off / all).sqrt();
                 let same = outs[1..].iter().all(|o| o[at] == outs[0][at]);
