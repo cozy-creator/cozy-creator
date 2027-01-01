@@ -5,7 +5,7 @@
 //! 1. Strictly scoped to video box Director Chat (never ordinary chats).
 //! 2. Never begins by itself — explicit HTTP click approval with `Idempotency-Key` only.
 //! 3. Pending proposal exposes exact shot scope, max renders, and the machine before Start; no price anywhere.
-//! 4. The limits are numbers, kept across restarts: renders, retries, searches.
+//! 4. The limits are numbers, kept across restarts: renders, retries.
 //! 5. Strict single-box (`box_id`) & non-empty `allowed_shots` isolation; new user message revokes
 //!    active/paused grants.
 //! 6. Never rents (`allow_rent: false`); stops cleanly with explicit message when no ready GPU.
@@ -30,7 +30,7 @@ use api::{
             Called, DirectorLoopResume, DirectorLoopStart, DirectorLoopStatus, DirectorThread,
         },
     },
-    error::{Error, Kind},
+    error::Error,
     ids::RunId,
     machine as v1,
 };
@@ -43,10 +43,10 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
 use super::{
-    Project, assets, cutouts,
+    Project, assets,
     director_chat::{self, DirectorModel, DirectorModelReply, DirectorModelRequest},
     director_loop::{
-        self, CalciferLoopExecutor, CutoutOutcome, LoopExecutor, NO_READY_MACHINE_MSG, OnRunBegan,
+        self, CalciferLoopExecutor, LoopExecutor, NO_READY_MACHINE_MSG, OnRunBegan,
         ShotRenderOutcome,
     },
     format::VIDEO_TIMELINE,
@@ -121,25 +121,6 @@ fn make_clip_mp4(path: &Path) {
     filmed(path, "testsrc2=", 5);
 }
 
-fn filmed_still(path: &Path, pattern: &str) {
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            pattern,
-            "-frames:v",
-            "1",
-        ])
-        .arg(path)
-        .status()
-        .expect("ffmpeg available");
-    assert!(status.success(), "ffmpeg failed to create test still");
-}
-
 fn three_shot_timeline() -> Value {
     json!({
         "version": 2,
@@ -190,38 +171,27 @@ enum MockShotBehavior {
 
 struct MockLoopExecutor {
     clip_path: PathBuf,
-    still_path: Option<PathBuf>,
     behaviors: Mutex<VecDeque<MockShotBehavior>>,
     dispatched_shots: Mutex<Vec<String>>,
-    cutout_dispatches: Mutex<u32>,
 }
 
 impl MockLoopExecutor {
     fn succeeding(clip_path: PathBuf, count: usize) -> Self {
         Self {
             clip_path,
-            still_path: None,
             behaviors: Mutex::new(
                 std::iter::repeat_n(MockShotBehavior::Succeed, count).collect(),
             ),
             dispatched_shots: Mutex::new(Vec::new()),
-            cutout_dispatches: Mutex::new(0),
         }
     }
 
     fn with_behaviors(clip_path: PathBuf, behaviors: impl IntoIterator<Item = MockShotBehavior>) -> Self {
         Self {
             clip_path,
-            still_path: None,
             behaviors: Mutex::new(behaviors.into_iter().collect()),
             dispatched_shots: Mutex::new(Vec::new()),
-            cutout_dispatches: Mutex::new(0),
         }
-    }
-
-    fn with_still(mut self, still_path: PathBuf) -> Self {
-        self.still_path = Some(still_path);
-        self
     }
 
     fn dispatched(&self) -> Vec<String> {
@@ -339,60 +309,6 @@ impl LoopExecutor for MockLoopExecutor {
                     })
                 }
             }
-        })
-    }
-
-    fn extract_cutout<'a>(
-        &'a self,
-        api: &'a Arc<Api>,
-        project: &'a Arc<Project>,
-        _box_name: &'a str,
-        _shot_id: &'a str,
-        film_sha256: &'a str,
-        label: &'a str,
-        subject: &'a str,
-        from_s: f64,
-        until_s: f64,
-        place_flag: bool,
-        _target_on: &'a [On],
-        _hub: &'a str,
-        _cancel: watch::Receiver<bool>,
-        _active_run: Arc<Mutex<Option<RunId>>>,
-        on_run_began: OnRunBegan,
-    ) -> BoxFuture<'a, Result<CutoutOutcome, Error>> {
-        Box::pin(async move {
-            let look = json!({
-                "looks": format!("{label}: {subject}"),
-                "place": place_flag,
-                "from_s": from_s,
-                "until_s": until_s,
-            });
-            let key = cutouts::cutout_key(film_sha256, &look);
-            let dir = cutouts::cutout_cache_dir(&project.folder, api.machines.hubs.home())?;
-            if let Some((sha, _)) = cutouts::find_cached_cutout(&dir, &key)? {
-                return Ok(CutoutOutcome {
-                    sha256: Some(sha),
-                    cached: true,
-                    failed_message: None,
-                    canceled: false,
-                });
-            }
-            *self.cutout_dispatches.lock().unwrap() += 1;
-            on_run_began("mock-cutout-run");
-            let src = self
-                .still_path
-                .as_ref()
-                .expect("still_path configured for cutout test");
-            cutouts::keep_cutout(&dir, &key, src)
-                .map_err(|e| Error::new(Kind::Internal, "cutout_keep", e.to_string()))?;
-            let (sha, _) = cutouts::find_cached_cutout(&dir, &key)?
-                .expect("cached cutout readable");
-            Ok(CutoutOutcome {
-                sha256: Some(sha),
-                cached: false,
-                failed_message: None,
-                canceled: false,
-            })
         })
     }
 }
@@ -1477,12 +1393,10 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
         let canary_diag = "CanaryVaultDiagnosis992";
 
         let clip = root.path().join("source_clip.mp4");
-        let still = root.path().join("source_still.png");
-        // A film and a picture that no other test has.
+        // A film that no other test has.
         let mut seed = [0u8; 4];
         getrandom::fill(&mut seed).unwrap();
         filmed(&clip, &format!("gradients=seed={}:", u32::from_le_bytes(seed) >> 1), 5);
-        filmed_still(&still, &format!("color=c=0x{:02x}{:02x}{:02x}:s=64x64", seed[0], seed[1], seed[2]));
         let mut plan = three_shot_timeline();
         plan["shots"][1]["prompt"] = json!(plan["shots"][1]["prompt"].as_str().unwrap().replace("Gulls circle", "Mara watches as gulls circle"));
         create_video_box(&api, &project, canary_box, plan).await;
@@ -1493,7 +1407,7 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
         let before_cache = snapshot_tree_files(&global_cache);
         let before_tmp = snapshot_tree_files(&tmp_dir);
 
-        // Propose & run render_shot -> watch_shot -> extract_subject_anchor -> accept_shot!
+        // Propose & run render_shot -> watch_shot -> accept_shot!
         let prop = director_chat::run_director_turn(
             &api,
             &project,
@@ -1509,7 +1423,7 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
                             "shot_ids": ["s1", "s2"],
                             "max_renders": 4,
                             "max_retries_per_shot": 1,
-                            "rationale": "Render s1, extract character cutout, accept."
+                            "rationale": "Render s1, accept."
                         }),
                     )],
                     ..Default::default()
@@ -1536,20 +1450,6 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
             },
             DirectorModelReply {
                 calls: vec![call(
-                    "x1",
-                    "extract_subject_anchor",
-                    json!({
-                        "shot_id": "s1",
-                        "label": "Mara",
-                        "subject": "woman in red coat",
-                        "at_s": 1.0,
-                        "target_shot_ids": ["s2"]
-                    }),
-                )],
-                ..Default::default()
-            },
-            DirectorModelReply {
-                calls: vec![call(
                     "a1",
                     "accept_shot",
                     json!({
@@ -1568,7 +1468,7 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
 
         let asked = loop_model.clone();
         let executor = Arc::new(
-            MockLoopExecutor::succeeding(clip.clone(), 2).with_still(still.clone()),
+            MockLoopExecutor::succeeding(clip.clone(), 2),
         );
         let (_, rx) = director_loop::spawn_start_with(
             &api,
@@ -1611,7 +1511,7 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
             .map(|sha| sha.as_str().unwrap().trim_start_matches("sha256:").to_owned()).collect();
         assert_eq!(watched.len(), 3, "the frames that were watched");
         let mut marks = Marks { hashes: watched.clone(), words: vec![canary_box, canary_note, canary_diag] };
-        marks.hashes.extend([&clip, &still].map(|file| Marks::hash(&std::fs::read(file).unwrap())));
+        marks.hashes.insert(Marks::hash(&std::fs::read(&clip).unwrap()));
         let view = project.folder.dir.clone();
         let leaks = marks.found(snapshot_tree_files(&tmp_dir), &before_tmp, &[&view]);
         assert!(leaks.is_empty(), "encrypted project leaked files into {} while open: {leaks:?}", tmp_dir.display());
