@@ -176,7 +176,7 @@ impl Does {
     }
 
     fn said(&self) -> String {
-        let spot = |to: &Spot| [("where", &to.at), ("of", &to.of), ("pose", &to.pose), ("facing", &to.facing)].into_iter().filter_map(|(key, value)| Some(format!(", {key}: {}", value.as_ref()?))).collect::<String>();
+        let spot = |to: &Spot| [("where", &to.at), ("of", &to.of), ("facing", &to.facing), ("pose", &to.pose)].into_iter().filter_map(|(key, value)| Some(format!(", {key}: {}", value.as_ref()?))).collect::<String>();
         let with = |key: &str, value: &Option<String>| value.as_ref().map_or_else(String::new, |value| format!(", {key}: {value}"));
         match self {
             Self::Go { who, to, from, story } => format!("go who: {who}{}{} ({story})", spot(to), with("from", from)),
@@ -268,6 +268,10 @@ impl Plan {
     fn film_to(&self, last: Option<&At>) -> Film {
         let mut film = Film { told: vec![], teller: Teller::default() };
         for (at, call) in self.calls() {
+            // What's put for a shot isn't there in the one before.
+            if matches!(at, At::Begins(..) | At::Next(_)) {
+                film.teller.close();
+            }
             let said = film.teller.call(&call);
             let is_last = last == Some(&at);
             film.told.push((at, said));

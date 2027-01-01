@@ -221,7 +221,7 @@ impl Teller {
     }
 
     /// What was told of a shot is settled as the next thing begins.
-    fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         if let Some(shot) = self.current.take() {
             self.state = shot.worked.after.clone();
             self.shots.push(shot);
