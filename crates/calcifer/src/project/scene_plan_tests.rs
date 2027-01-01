@@ -161,7 +161,7 @@ async fn a_scene_is_told_through_the_functions() {
         ("put_thing", json!({"name": "counter", "kind": "counter", "place": "Kiosk", "where": "in the middle"}), "counter is in the middle in Kiosk."),
         ("put_person", json!({"name": "Orla", "place": "Kiosk", "where": "behind", "of": "counter", "pose": "stands", "facing": "us", "colour": "#c8b090"}), "Orla stands at counter in Kiosk, faces counter. Orla is there from the first picture on."),
         ("put_thing", json!({"name": "umbrella", "kind": "umbrella", "place": "Kiosk", "where": "held by", "of": "Bastian"}), "umbrella is held by Bastian in Kiosk."),
-        ("shot", json!({"name": "He comes", "place": "Kiosk", "seconds": 10, "begins": "cut", "shows": ["Orla", "Bastian"], "size": "wide", "view": "any"}), "Shot He comes begins, the film is 10 of 14 seconds long. Bastian isn't in Kiosk now."),
+        ("shot", json!({"name": "He comes", "place": "Kiosk", "seconds": 10, "begins": "cut", "shows": ["Orla", "Bastian"], "size": "wide", "view": "any"}), "Shot He comes begins, the film is 10 of 14 seconds long. Bastian isn't in Kiosk now. The picture shows Orla's head, counter."),
         ("go", json!({"who": "Bastian", "where": "in front of", "of": "counter", "facing": "Orla", "story": "Bastian comes in"}), "Bastian stands at counter in Kiosk, faces Orla, holds umbrella."),
         ("lay", json!({"who": "Bastian", "thing": "umbrella", "where": "on", "of": "counter", "story": "He lays the umbrella down"}), "Bastian stands at counter in Kiosk, faces Orla."),
     ];
@@ -181,7 +181,7 @@ async fn a_scene_is_told_through_the_functions() {
 
     // What it looks like from above, as a file of the project's.
     let looked = functions::call(State(api.clone()), Path((project.id.clone(), "look_at".to_owned())), Ok(Bytes::from(json!({"arguments": {"name": "Morning"}}).to_string()))).await.map_err(|why| why.0.message.to_string()).unwrap().0;
-    assert!(looked.output.starts_with("Morning, shot 1 \"He comes\" in Kiosk, from above as it ends."), "{}", looked.output);
+    assert!(looked.output.starts_with("Morning, shot 1 \"He comes\" in Kiosk, four pictures: as it begins,"), "{}", looked.output);
     let picture = std::fs::read(project.folder.dir.join(looked.file.unwrap().path)).unwrap();
     assert_eq!(strassen_media::image::try_decode_png(&picture, false).map(|(width, height, _)| (width, height)), Some((1280, 720)));
     assert!(call("look_at", json!({"name": "he comes"})).await.unwrap().starts_with("Morning, shot 1"), "by the shot's name");

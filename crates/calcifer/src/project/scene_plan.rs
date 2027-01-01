@@ -43,7 +43,7 @@ pub(super) async fn drawn(project: &Project, name: &str, scene: &Value, number: 
     let access = vault::admit_work(project).await?;
     let (number, shot, place, sha256) = tokio::task::block_in_place(|| {
         let _read = access.here();
-        let (number, shot, place, picture) = plan.above(number.map(|number| number as usize), 1280, 720).map_err(|why| wrong(format!("{name}: {why}")))?;
+        let (number, shot, place, picture) = plan.picture(number.map(|number| number as usize), 640, 360).map_err(|why| wrong(format!("{name}: {why}")))?;
         let png = encode_png_rgb(&picture.data, picture.width as u32, picture.height as u32).map_err(|why| Error::new(Kind::Internal, "scene_picture", why.to_string()))?;
         // Beside its other files and nowhere else: an encrypted project's are encrypted there.
         let dir = &project.folder.dir;

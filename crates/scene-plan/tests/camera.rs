@@ -62,7 +62,7 @@ fn what_the_picture_shows_is_said() {
     ]);
     let plan = told(&calls);
     let call = |plan: &Plan, name: &str, args: Value| plan.call(name, args.as_object().unwrap());
-    let (plan, said) = call(&plan, "shot", json!({"name": "a", "place": "Shed", "seconds": 6, "begins": "cut", "shows": ["Petra", "bench"], "size": "medium", "view": "any"})).unwrap();
+    let (plan, said) = call(&plan, "shot", json!({"name": "a", "place": "Shed", "seconds": 6, "begins": "cut", "shows": ["Petra", "bench"], "size": "wide", "view": "any"})).unwrap();
     assert!(said.ends_with("The picture shows Petra's head, bench."), "{said}");
     assert!(call(&plan, "camera", json!({"shows": ["Joris"], "size": "close", "view": "face"})).unwrap_err().starts_with("Nobody and nothing of Joris is here"));
     let (plan, said) = call(&plan, "camera", json!({"shows": ["Petra"], "size": "close", "view": "face"})).unwrap();
