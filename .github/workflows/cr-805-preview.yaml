@@ -17,7 +17,7 @@ jobs:
           cargo check -p magi-2 -p tensorfs-tools -p gpu-worker -p api --keep-going > /tmp/log 2>&1; x=$?; grep -A16 -E '^error' /tmp/log | head -150; exit $x
       - run: cargo test -p magi-2 -p tensorfs-tools -p cozy-model-catalog --lib 2>&1 | grep -vE '^test .* ok$|Compiling' | tail -80
       - if: always()
-        run: git diff Cargo.lock | head -60; cargo run -q -p cozy-codegen 2>&1 | tail -5; git diff --stat | cat; git diff > /tmp/generated.patch
+        run: git diff Cargo.lock | head -60; cargo run -q -p cozy-codegen -- --write 2>&1 | tail -5; git diff --stat | cat; git diff > /tmp/generated.patch
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: generated, path: /tmp/generated.patch }
