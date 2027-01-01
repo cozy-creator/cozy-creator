@@ -1,0 +1,133 @@
+//! On the check branch only: one step of the real Preview on a card, beside the maker's own code.
+//! real <store> <local/name> <film>...: each film is a folder with inputs.safetensors and step_*.safetensors of the maker's. STEADY=n: so many runs of the first step, for its time.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use magi_2::model::{Branch, transformer};
+use magi_2::{TransformerConfig, positions::Rows};
+use strassen::author::CheckpointWeightStore;
+use strassen::author::pipeline::compile_plan_for;
+use strassen::engine::EngineConfig;
+use strassen::exec::{LiveBackendConfig, LiveExecBackend};
+use strassen::prelude::*;
+use strassen::{Engine, HardwareBudget};
+
+type Held = BTreeMap<String, (Vec<usize>, Vec<u8>)>;
+
+fn read(path: &std::path::Path) -> Held {
+    let all = std::fs::read(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let n = u64::from_le_bytes(all[..8].try_into().unwrap()) as usize;
+    let head: serde_json::Value = serde_json::from_slice(&all[8..8 + n]).unwrap();
+    let part = |v: &serde_json::Value| -> Vec<usize> { v.as_array().unwrap().iter().map(|n| n.as_u64().unwrap() as usize).collect() };
+    head.as_object().unwrap().iter().filter(|(k, _)| *k != "__metadata__").map(|(k, v)| {
+        assert_eq!(v["dtype"], "F32", "{k}");
+        let at = part(&v["data_offsets"]);
+        (k.clone(), (part(&v["shape"]), all[8 + n + at[0]..8 + n + at[1]].to_vec()))
+    }).collect()
+}
+
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+}
+
+fn bytes(x: &[f32]) -> Vec<u8> {
+    x.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// `[channels, frames, lines, columns]` as rows.
+fn rows_of(x: &[f32], channels: usize) -> Vec<f32> {
+    let n = x.len() / channels;
+    (0..n).flat_map(|i| (0..channels).map(move |c| x[c * n + i])).collect()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let store = tensorfs::store::ReadOnlyStore::open(&args[1]).unwrap();
+    let model = store.get_ref(&args[2]).unwrap().expect("no model of that name");
+    let header = model.checkpoints.last().expect("no checkpoint").clone();
+    let checkpoint = Arc::new(store.at_checkpoint(&header).or_else(|_| store.checkpoint(&header)).unwrap());
+    let c: TransformerConfig = serde_json::from_value(serde_json::to_value(&checkpoint.component("transformer").unwrap().config).unwrap()).unwrap();
+    println!("REAL {c:?}");
+    let weights = Arc::new(CheckpointWeightStore::from_checkpoint("model", checkpoint, "transformer").unwrap());
+    let engine = Engine::cuda(EngineConfig::default()).expect("a card with its kernels");
+    let room = 27_u64 << 30;
+    let budget = HardwareBudget { usable_vram_bytes: room, vram_cap_bytes: Some(room), steps: 100 };
+    let f32s = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
+    for film in &args[3..] {
+        let film = std::path::Path::new(film);
+        let text = read(&film.join("inputs.safetensors"));
+        let mut steps: Vec<_> = std::fs::read_dir(film).unwrap().map(|f| f.unwrap().path()).filter(|f| f.file_name().unwrap().to_str().unwrap().starts_with("step_")).collect();
+        steps.sort();
+        for (at, path) in steps.iter().enumerate() {
+            let given = read(path);
+            let shape = &given["video_latent"].0;
+            let mut inputs = vec![("noise".to_owned(), f32s(&[1]))];
+            let mut feed = vec![given["time"].1[..4].to_vec()];
+            let mut clips = Vec::new();
+            for name in ["prompt_embeds", "null_prompt_embeds"] {
+                let rows = Rows { picture: [shape[1], shape[2], shape[3]], sound: given["audio_latent"].0[0], text: text[name].0[0] };
+                let [cos, sin] = rows.turns(c.head_dim).unwrap();
+                for (what, count, channels, x) in [
+                    ("video", rows.by_kind()[0], c.channels[0], bytes(&rows_of(&floats(&given["video_latent"].1), c.channels[0]))),
+                    ("audio", rows.sound, c.channels[1], given["audio_latent"].1.clone()),
+                    ("text", rows.text, c.channels[2], text[name].1.clone()),
+                ] {
+                    inputs.push((format!("{name}.{what}"), f32s(&[1, count, channels])));
+                    feed.push(x);
+                }
+                for (what, table) in [("cos", cos), ("sin", sin)] {
+                    inputs.push((format!("{name}.{what}"), table.desc().clone()));
+                    feed.push(table.bytes().to_vec());
+                }
+                clips.push(rows);
+            }
+            let named: Vec<(&str, TensorDesc)> = inputs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+            for (way, approx) in [("8 bits", Approx::Int8Dense), ("16 bits", Approx::Exact)] {
+                if at > 0 && way == "16 bits" {
+                    continue;
+                }
+                let graph = Ops::record_multi(&named, weights.as_ref(), |ops, v| {
+                    let branches: Vec<Branch<'_>> = clips.iter().enumerate().map(|(i, rows)| {
+                        let v = &v[1 + 5 * i..];
+                        Branch { given: [v[0], v[1], v[2]], turns: [v[3], v[4]], rows: *rows }
+                    }).collect();
+                    let heads = Attn { approx, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
+                    let made = transformer(ops, &c, &branches, v[0], |b, q, kv, sinks| b.attention_with_sinks(q, kv, sinks, &heads))?;
+                    Ok(made.into_iter().flatten().collect())
+                }).unwrap();
+                let mut be = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig::default());
+                be.bind_weight_source(weights.clone());
+                let plan = match compile_plan_for(&graph, &be, &budget).and_then(|ladder| ladder.primary().cloned()) {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        println!("REAL {film:?} {way}: NO PLAN {e:?}");
+                        continue;
+                    }
+                };
+                println!("REAL plan {way}: {:?}, peak {:.2} GiB", plan.residency_mode, plan.peak_total_vram_bytes as f64 / f64::from(1 << 30));
+                let fed: BTreeMap<_, _> = graph.inputs.iter().copied().zip(feed.iter().cloned()).collect();
+                let runs = if at == 0 && way == "8 bits" { std::env::var("STEADY").ok().and_then(|n| n.parse().ok()).unwrap_or(1) } else { 1 };
+                let mut out = None;
+                for run in 0..runs {
+                    let begun = Instant::now();
+                    match be.execute_plan_with_graph_capture(&graph, &plan, &fed) {
+                        Ok(made) => out = Some(made.outputs),
+                        Err(e) => println!("REAL {way}: FAILED {e:?}"),
+                    }
+                    println!("REAL run {run}, {way}: {:.2} s", begun.elapsed().as_secs_f64());
+                }
+                let Some(out) = out else { continue };
+                let mut line = format!("REAL {} {}, attention in {way}:", film.file_name().unwrap().to_str().unwrap(), path.file_stem().unwrap().to_str().unwrap());
+                for (i, name) in ["cond_video", "cond_audio", "uncond_video", "uncond_audio"].iter().enumerate() {
+                    let ours = floats(&out[&graph.outputs[i]]);
+                    let theirs = floats(&given[*name].1);
+                    let theirs = if name.ends_with("video") { rows_of(&theirs, c.channels[0]) } else { theirs };
+                    let off = (ours.iter().zip(&theirs).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / theirs.iter().map(|b| b * b).sum::<f32>()).sqrt() * 100.0;
+                    line += &format!(" {name} {off:.2} %");
+                }
+                println!("{line}");
+            }
+        }
+    }
+}
