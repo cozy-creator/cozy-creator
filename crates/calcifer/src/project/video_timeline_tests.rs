@@ -2302,6 +2302,15 @@ fn edit_plate_matches_shot_ids_canonically_for_film_invalidation() {
             })
             .unwrap();
 
+        // A film of it is made, and its render still owes the others: it's begun.
+        let owes = |key: &str| {
+            let take = super::folder::Take { key: key.into(), ..Default::default() };
+            project.folder.update_walk(|walk| { walk.walk.asks.clear(); walk.walk.asks.push(super::folder::Ask { takes: vec![take.clone()].into(), ..Default::default() }) }).unwrap();
+            project.folder.lock().unwrap().has_a_film_begun()
+        };
+        assert!(owes("ask-1") && !owes("ask-2"));
+        project.folder.update_walk(|walk| walk.walk.asks.clear()).unwrap();
+
         let lock1 = project.folder.lock().unwrap();
         let same_src = super::video_timeline::shots_now(
             &tl_a,

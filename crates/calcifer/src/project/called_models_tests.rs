@@ -1447,6 +1447,7 @@ fn a_segment_that_is_made_isnt_sent_again_with_another_run() {
                 made(&api, &project, &told, &dog(n)).await;
                 sent_so_far(&project, &told, 2 + n).await;
             }
+            assert_eq!(api.calcifer.film_begun("rental"), held > 1, "an update waits for a film once a part of it is made");
             told.slow.send_modify(|slow| drop(slow.insert((dog(held), "video".into()))));
             made(&api, &project, &told, &dog(held)).await;
             let store = api.projects.store(&api, &project.id).await.unwrap();
@@ -1456,8 +1457,17 @@ fn a_segment_that_is_made_isnt_sent_again_with_another_run() {
             let sent = sent_so_far(&project, &told, 2 + held).await;
             assert_eq!(sent[1 + held..].iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 2"], "{held}: {sent:?}");
             assert!(waits());
+            assert!(api.calcifer.film_begun("rental") && !api.calcifer.film_begun("local"));
+            // An update asked by hand lets both films go on to their ends, and goes then by itself.
+            let by_hand = api::calcifer::MachineUpdate { gpu_memory_limit: Some(0), ..Default::default() };
+            api.machines.update("by-hand", "rental", by_hand).await.unwrap();
+            let update = || api.calcifer.maintenance_store().keyed("by-hand").unwrap().unwrap();
+            let lets_them_end = || api.calcifer.record(&update()).unwrap().waiting.is_some_and(|why| why.contains("a film to be finished"));
+            comes(&project, "the update's wait", async { while !lets_them_end() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
             told.slow.send_modify(|slow| slow.clear());
             to_their_ends(&api, &project, &told).await;
+            comes(&project, "the update", async { while update().state == crate::store::State::Queued { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+            assert!(!api.calcifer.film_begun("rental"));
             api.down().await.unwrap();
         }
     });

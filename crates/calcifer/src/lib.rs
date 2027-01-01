@@ -1452,6 +1452,25 @@ impl Calcifer {
         Ok(self.each_store(|store| store.busy(machine))?.into_iter().sum())
     }
 
+    /// Whether anything goes on in an open project, as between two parts of a film, or one is under a lock, which keeps its runs unseen.
+    pub(crate) fn at_work(&self) -> bool {
+        let locked = |owner: &project::RunOwner| matches!(owner.try_store(), Err(StoreError::Locked(_)));
+        self.api.get().and_then(Weak::upgrade).is_some_and(|api| project::any_at_work(&api)) || self.owners().iter().any(locked)
+    }
+
+    /// Whether update `id` of `machine`, asked by a person and not sent yet, waits for a film that's begun. What the film needs goes meanwhile.
+    fn lets_a_film_end(&self, id: &str, machine: &str) -> bool {
+        self.store.key(id).ok().flatten().is_some_and(|key| !rc::calcifers(&key)) && self.film_begun(machine)
+    }
+
+    /// Whether some parts of a film are made and others aren't: of one run, which is in line for `machine` between two of them, or of a
+    /// timeline, each a run of its own.
+    pub(crate) fn film_begun(&self, machine: &str) -> bool {
+        let begun = |run: &RunRow| run.machine.as_deref() == Some(machine) && self.prompt(run).is_ok_and(|prompt| prompt.goes.is_some_and(|goes| !goes.made.is_empty()));
+        let runs = self.each_store(|store| store.unsettled()?.iter().map(|id| store.run(id.as_str())).collect::<store::Result<Vec<_>>>());
+        runs.is_ok_and(|runs| runs.iter().flatten().flatten().any(begun)) || self.api.get().and_then(Weak::upgrade).is_some_and(|api| project::any_film_begun(&api))
+    }
+
     /// Ends `machine`'s moves to the open RC not sent yet (`Store::yield_moves`, cl-1201): work came for it, which goes first. Whether
     /// one ended.
     pub(crate) fn yield_moves(&self, machine: &str) -> bool {
@@ -3668,12 +3687,27 @@ impl Calcifer {
             if run.state == State::Queued && run.kind == ::api::calcifer::Kind::Update && self.yields(&run, &name) {
                 continue;
             }
+            if run.state == State::Queued && run.kind == ::api::calcifer::Kind::Update {
+                let (mut edits, mut closed, mut runs) = (events::edits(), project::closings(), self.subscribe());
+                if self.lets_a_film_end(id.as_str(), &name) {
+                    self.waiting(id, "waiting for a film to be finished".into());
+                    let settled = async { while let Ok((_, event)) = runs.recv().await && !matches!(event, Event::Completed { .. } | Event::Failed { .. } | Event::Canceled { .. }) {} };
+                    tokio::select! {
+                        _ = edits.changed() => {}
+                        _ = closed.changed() => {}
+                        () = settled => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
+            }
             // Sent now, it would run on what the machine is leaving, or go as it restarts. An update already with the machine
             // finishes what it has first, and what's held here goes to what it became. A move to the open RC not sent yet yields to it
             // instead (cl-1201): only one already sent is waited for.
             if run.state == State::Queued && run.kind != ::api::calcifer::Kind::Update {
                 let mut settled = self.machine_watch(&name);
                 match self.store.updating(&name) {
+                    Ok(true) if self.store.update_going(&name).is_ok_and(|update| update.is_some_and(|update| update.state == State::Queued && self.lets_a_film_end(update.id.as_str(), &name))) => {}
                     Ok(true) => {
                         if self.yield_moves(&name) {
                             continue;

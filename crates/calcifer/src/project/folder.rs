@@ -1437,6 +1437,12 @@ impl Lock {
         !self.walk.asks.is_empty() || !self.pending.is_empty() || !self.walk.renames.is_empty() || !self.walk.runs.is_empty()
     }
 
+    /// Whether a render it owes has a part of its film made already, so that the rest should be made by the same build.
+    pub(crate) fn has_a_film_begun(&self) -> bool {
+        let owed: std::collections::HashSet<&str> = self.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| take.key.as_str()).collect();
+        !owed.is_empty() && self.assets.values().flat_map(|held| &held.films).any(|film| film.of_shot.as_ref().is_some_and(|of| owed.contains(of.asked.as_str())))
+    }
+
     /// The number `version` of `name` lands with: the one it was asked with, else the next, as when another computer's version took that
     /// one meanwhile.
     pub(crate) fn number_for(&mut self, name: &str, kind: &str, version: &Version) -> u32 {

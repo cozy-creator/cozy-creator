@@ -216,7 +216,7 @@ impl Api {
     }
 
     /// Puts the cozy `staged` in place for update `run` and stops this Calcifer for it, which starts it (`serve::main`). False: something began
-    /// meanwhile, `run` was canceled, or another cozy has the kernels' folder, and nothing has changed. No request that changes anything is let
+    /// meanwhile or `run` was canceled, and nothing has changed. No request that changes anything is let
     /// in while it looks and does it, and none waits behind it: it's now or not at all.
     pub(crate) async fn restart_on(self: &Arc<Self>, staged: &mut Option<::api::update::Staged>, run: &RunId) -> Result<bool, Error> {
         crate::project::vault::save_open().await;
@@ -225,12 +225,8 @@ impl Api {
         if canceled || self.busy().await? {
             return Ok(false);
         }
-        let home = &self.machines.home;
-        if let Some(staged) = staged.as_mut() && !staged.ready(home)? {
-            return Ok(false);
-        }
         if let Some(staged) = staged.take() {
-            staged.activate(home).await?;
+            staged.activate(&self.machines.home).await?;
         }
         *stopping = true;
         self.updated.store(true, Ordering::Relaxed);

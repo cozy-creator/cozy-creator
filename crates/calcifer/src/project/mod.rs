@@ -89,6 +89,7 @@ pub(crate) mod key;
 pub(crate) use db::BusyTimeoutGuard;
 pub(crate) use db::by_disk;
 pub(crate) use folder::DISK_FAILED;
+pub(crate) use guess::closings;
 pub(crate) use journal::{OpenProject, ProjectStore, RunOwner, UNSAID};
 mod keyed;
 mod media_refs;
@@ -1782,6 +1783,11 @@ fn at_work(api: &Api, open: &Project) -> bool {
 pub(crate) fn any_at_work(api: &Api) -> bool {
     let busy = |open: &Arc<Project>| at_work(api, open) || open.moving.try_lock().is_err() || open.cutting.try_lock().is_err() || open.folder.lock().is_ok_and(|lock| lock.owes());
     api.projects.now_open().iter().any(busy)
+}
+
+/// Whether an open project has a film of which some parts are made and others aren't.
+pub(crate) fn any_film_begun(api: &Api) -> bool {
+    api.projects.now_open().iter().any(|open| open.folder.lock().is_ok_and(|lock| lock.has_a_film_begun()))
 }
 
 /// Where the folder of a project at work is now, wherever it was moved: None if that can't be told.
