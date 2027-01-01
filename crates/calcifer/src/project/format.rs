@@ -1278,10 +1278,14 @@ impl Doc {
                         }
                     }
                     Some((j, None)) => {
+                        let after = graph::mention(&mention).is_some_and(|read| read.comes_after());
+                        let said = if after || self.assets[j].character().is_some() { mention } else { self.assets[j].name.clone() };
                         if j != i && !upstream[i].contains(&j) {
                             upstream[i].push(j);
-                            let said = if self.assets[j].character().is_some() { mention } else { self.assets[j].name.clone() };
                             reads[i].push(Reading { asset: j, number: None, said });
+                        } else if !after && let Some(read) = reads[i].iter_mut().find(|read| read.asset == j && read.number.is_none()) {
+                            // Named for itself as well, it's needed.
+                            read.said = said;
                         }
                     }
                 }
@@ -1851,7 +1855,8 @@ impl Doc {
             }
             match &done[j].files {
                 Some(files) => reads.push(ReadNow { name, asset: j, files: files.clone(), number: None }),
-                None if tool => {}
+                // What it only comes after isn't needed: it's made without.
+                None if tool || graph::mention(&read.said).is_some_and(|read| read.comes_after()) => {}
                 None => return None,
             }
         }
