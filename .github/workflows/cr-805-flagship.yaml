@@ -1,0 +1,33 @@
+name: cr-805-flagship
+# Lives on this check branch only: a small Flagship with random weights by the maker's own code, imported and computed by this crate, and the programs for a card.
+on:
+  push:
+    branches: [check/cr-805-flagship]
+permissions:
+  contents: read
+jobs:
+  toy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test -p magi-2 -p tensorfs-tools --lib magi 2>&1 | grep -E '^error|^test |panicked|result' -A12 | head -80
+      - run: cargo build --release -p magi-2 --example flagship 2>&1 | grep -A14 -E '^error' | head -80; cargo build --release -p tensorfs-tools --bin tfs 2>&1 | grep -A14 -E '^error' | head -40; ls target/release/examples/flagship target/release/tfs
+      - run: |
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
+          uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy safetensors pydantic pydantic-settings einops tqdm diffusers transformers scipy pillow unfoldNd ftfy regex
+          set -e; git clone -q https://github.com/SandAI-org/MAGI-2 /tmp/up && git -C /tmp/up checkout -q 7d76568cc9; export MAGI2_FLAGSHIP_UPSTREAM=/tmp/up; mkdir -p /tmp/t/film
+          /tmp/v/bin/python toy/toy.py /tmp/t | tail -3; /tmp/v/bin/python toy/toy.py /tmp/t --in32; /tmp/v/bin/python toy/step.py /tmp/t; ls -la /tmp/t /tmp/t/weights
+      - run: |
+          export HOME=/tmp/h; mkdir -p /tmp/h; T=target/release/tfs; $T import /tmp/t/weights --name local/toy 2>&1 | tail -8; $T inspect local/toy 2>&1 | head -c 1800; echo; S=$(dirname "$(find /tmp/h -type d -name refs | head -1)"); echo "store $S"
+          free -g | head -2; time timeout 3000 target/release/examples/flagship "$S" local/toy /tmp/t/film
+  program:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release -p magi-2 -p strassen-kernels --features magi-2/cuda,strassen-kernels/dev-unpinned-kernels --example flagship; cargo build --release -p tensorfs-tools --bin tfs; mkdir -p out; cp target/release/examples/flagship target/release/tfs out/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: flagship, path: out }
