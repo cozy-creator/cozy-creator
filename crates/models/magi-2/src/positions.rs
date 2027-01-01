@@ -1,11 +1,11 @@
 //! Where each row lies, as the turns that its queries and keys take.
 //!
-//! A row has a place in time, line and column. Each of the three turns `head_dim / 8` pairs of a head's numbers, so the last quarter of
-//! them isn't turned. Lines and columns count from the picture's middle. The sound's rows lie along the picture's latent frames, eight to
+//! A row has a place in time, line and column. Each of the three turns an eighth as many pairs as a row has numbers for each head, so the
+//! last quarter of a head's numbers isn't turned. Lines and columns count from the picture's middle. The sound's rows lie along the picture's latent frames, eight to
 //! one, and the words before them.
 //!
-//! The Flagship's rows have a fourth place, in front: 0 for the picture, 1 for the sound, and the words one after another behind them. Then
-//! all of a head's numbers are turned. Picture and sound share a clock there.
+//! The Flagship's rows have a fourth place, in front: 0 for the picture, 1 for the sound, and the words one after another behind them. Its
+//! heads have more numbers than their share of a row, so a quarter stays as it is there too. Picture and sound share a clock there.
 
 use strassen::prelude::*;
 
@@ -72,19 +72,19 @@ impl Rows {
         places
     }
 
-    /// `[cos, sin]`, each `[rows, 3 * head_dim / 8]` in F32.
-    pub fn turns(&self, head_dim: usize) -> Result<[HostTensor; 2]> {
-        tables(&self.places(), head_dim)
+    /// `[cos, sin]`, each `[rows, 3 * share / 8]` in F32. `share` is how many of a row's numbers come to each head.
+    pub fn turns(&self, share: usize) -> Result<[HostTensor; 2]> {
+        tables(&self.places(), share)
     }
 
-    /// `[cos, sin]`, each `[rows, head_dim / 2]` in F32.
-    pub fn flagship_turns(&self, fps: f32, head_dim: usize) -> Result<[HostTensor; 2]> {
-        tables(&self.flagship_places(fps), head_dim)
+    /// `[cos, sin]`, each `[rows, share / 2]` in F32.
+    pub fn flagship_turns(&self, fps: f32, share: usize) -> Result<[HostTensor; 2]> {
+        tables(&self.flagship_places(fps), share)
     }
 }
 
-fn tables<const N: usize>(places: &[[f32; N]], head_dim: usize) -> Result<[HostTensor; 2]> {
-    let bands = head_dim / 8;
+fn tables<const N: usize>(places: &[[f32; N]], share: usize) -> Result<[HostTensor; 2]> {
+    let bands = share / 8;
     let slowness: Vec<f32> = (0..bands).map(|i| 1.0 / 10_000_f32.powf(i as f32 / bands as f32)).collect();
     let angles: Vec<f32> = places.iter().flatten().flat_map(|place| slowness.iter().map(move |s| place * s)).collect();
     let table = |of: fn(f32) -> f32| HostTensor::from_f32(&angles.iter().map(|a| of(*a)).collect::<Vec<_>>(), [places.len(), N * bands]);
