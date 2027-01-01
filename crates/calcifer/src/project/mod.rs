@@ -1230,6 +1230,36 @@ pub(crate) fn private_upload_root(api: &Arc<Api>, named: &str) -> Result<(String
     Ok((project.id.clone(), project.folder.dir.clone()))
 }
 
+/// The `part` (`frames 48-120`) of `clip`, a file of `project`, held with its uploads: for a run that only looks at it. The render cuts the
+/// same one, or finds it cut.
+pub(crate) async fn held_part(api: &Arc<Api>, project: &str, clip: &str, part: &str) -> Result<String, Error> {
+    let project = api.projects.get(api, project).map_err(|e| e.0)?;
+    let gone = || Error::new(Kind::NotFound, "clip_unreadable", "The clip isn't on this computer, or isn't measured.");
+    let file = project.folder.lock()?.files.get(clip).cloned().filter(|file| file.fps > 0.0).ok_or_else(gone)?;
+    let (path, range) = (project.folder.path(&file.path).ok_or_else(gone)?, crate::runs::clip::Range::frames(part).ok_or_else(gone)?);
+    let (cut, _) = cut_range(&project, api.machines.hubs.home(), &path, range, file.fps).await?;
+    let access = vault::admit_work(&project).await?;
+    let (api, id) = (api.clone(), project.id.clone());
+    let held = tokio::task::spawn_blocking(move || {
+        let _access = access.here();
+        let bytes = std::fs::read(&cut).map_err(|e| Error::internal("clip_unreadable", e.to_string()))?;
+        crate::runs::files::hold_in(&api, &id, &bytes)
+    });
+    Ok(held.await.map_err(|e| Error::internal("clip_unreadable", e.to_string()))??.to_string())
+}
+
+/// `range` of the film at `path`, whose rate is `fps`, cut with cozy's ffmpeg into `project`'s own clips, and what's to be said of it.
+async fn cut_range(project: &Project, home: &platform::paths::Home, path: &FsPath, range: crate::runs::clip::Range, fps: f64) -> Result<(PathBuf, Vec<api::calcifer::Note>), Error> {
+    let scope = crate::private_io::of_path(&project.folder.dir)?;
+    let dir = crate::private_io::cache(scope.as_ref(), home.cache_dir().join("clips"), "clips")?;
+    let clips = crate::runs::clip::Clips { dir, home: home.clone() };
+    let mut notes = vec![];
+    let ffmpeg = clips.ffmpeg().await?;
+    let access = vault::admit_work(project).await?;
+    let made = clips.cut(&range.to_string(), path, range, fps, &mut notes, ffmpeg, access).await?;
+    Ok((made.clip, notes))
+}
+
 /// A message set inside another sentence: without its closing period.
 pub(crate) fn inner(said: &str) -> &str {
     said.trim_end_matches('.')
@@ -9482,10 +9512,6 @@ impl Walk {
         if bound.cuts.is_empty() {
             return Ok(());
         }
-        let home = self.host.home();
-        let scope = crate::private_io::of_path(&self.project.folder.dir).map_err(|e| e.into_message())?;
-        let dir = crate::private_io::cache(scope.as_ref(), home.cache_dir().join("clips"), "clips").map_err(|e| e.into_message())?;
-        let clips = crate::runs::clip::Clips { dir, home: home.clone() };
         let mut cut = vec![];
         for range in &bound.cuts {
             let file = lock.files.get(&range.source).ok_or_else(|| format!("{} isn't one of this project's files", folder::prefix_of(&range.source)))?;
@@ -9495,19 +9521,16 @@ impl Walk {
             if file.fps <= 0.0 {
                 return Err(format!("to cut a range of {}, Cozy needs it on this computer and measured. Open the project in the browser to download it", folder::prefix_of(&range.source)));
             }
-            let mut notes = vec![];
-            let ffmpeg = clips.ffmpeg().await.map_err(|e| e.into_message())?;
-            let access = vault::admit_work(&self.project).await.map_err(|e| e.into_message())?;
-            let made = clips.cut(&range.range.to_string(), &path, range.range, file.fps, &mut notes, ffmpeg, access).await.map_err(|e| e.into_message())?;
+            let (made, notes) = cut_range(&self.project, self.host.home(), &path, range.range, file.fps).await.map_err(|e| e.into_message())?;
             notes.into_iter().filter(|note| note.level == api::calcifer::NoteLevel::Warning).for_each(|note| self.say(Told::Warning { message: note.message, name: None }));
-            let clip = made.clip.clone();
+            let clip = made.clone();
             let access = vault::admit_work(&self.project).await.map_err(|e| e.into_message())?;
             let sha256 = tokio::task::spawn_blocking(move || {
                 // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
                 let _access = access.here();
                 folder::hash(&clip)
             }).await.map_err(|e| e.to_string())?.map_err(|e| e.into_message())?;
-            self.clips.lock().expect("clips lock").insert(sha256.clone(), made.clip);
+            self.clips.lock().expect("clips lock").insert(sha256.clone(), made);
             cut.push(sha256);
         }
         let mut payload = Value::Object(std::mem::take(&mut bound.payload));

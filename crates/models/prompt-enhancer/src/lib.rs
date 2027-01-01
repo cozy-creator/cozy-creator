@@ -1373,21 +1373,14 @@ pub mod ops {
             // The model follows the clip where its words name each movement (cr-804), and the person who asks for it rarely does.
             if bundle.edit_mode.as_deref() == Some("motion_transfer")
                 && let Some(plate) = bundle.available_assets.iter_mut().find(|asset| asset.role == AssetRole::Edit && asset.kind.eq_ignore_ascii_case("video"))
-                && let Some(clip) = input.clip.as_ref()
-                && let Some(path) = clip.resolved().and_then(|clip| clip.path())
+                && let Some(clip) = input.clip.as_ref().map(strassen_model::staged_media_digest).filter(|clip| !clip.is_empty())
             {
-                let does = match watch::asked(req, strassen_model::staged_media_digest(clip), path, watch::part(&plate.asset), &bundle.human_prompt) {
-                    Ok((question, cut)) => {
-                        let env = ChildCallEnvelope::new(Value::Object(question))
-                            .with_models(build_child_model_override("model", &checkpoint, &input.loras))
-                            .with_saved(cut);
-                        match answer_of(req, QWEN4_ASK_OP, env).await {
-                            Ok(answer) => whole(&answer).map(|does| api::think::strip_think_blocks(does).replace(['<', '>'], "").split_whitespace().collect::<Vec<_>>().join(" ")).map_err(|unused| unused.why),
-                            Err(canceled @ (AuthorError::Cancelled | AuthorError::ChildCancelled { .. })) => return Err(canceled),
-                            Err(err) => Err(err.to_string()),
-                        }
-                    }
-                    Err(why) => Err(why),
+                let env = ChildCallEnvelope::new(Value::Object(watch::asked(&clip, &bundle.human_prompt)))
+                    .with_models(build_child_model_override("model", &checkpoint, &input.loras));
+                let does = match answer_of(req, QWEN4_ASK_OP, env).await {
+                    Ok(answer) => whole(&answer).map(|does| api::think::strip_think_blocks(does).replace(['<', '>'], "").split_whitespace().collect::<Vec<_>>().join(" ")).map_err(|unused| unused.why),
+                    Err(canceled @ (AuthorError::Cancelled | AuthorError::ChildCancelled { .. })) => return Err(canceled),
+                    Err(err) => Err(err.to_string()),
                 };
                 match does {
                     Ok(does) if !does.is_empty() => plate.description = Some(format!("what happens in it, in order: {does}")),
@@ -3081,42 +3074,32 @@ N/A";
     }
 
     /// H3 left out a kneeling that its words didn't name (cr-804): Qwen4 is shown the clip first, and the plan is told what happens in it. No
-    /// other edit is, and a clip that can't be read takes no rewrite with it.
+    /// other edit is.
     #[test]
     fn for_motion_transfer_the_plan_is_told_what_happens_in_the_clip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (clip, broken) = (dir.path().join("clip.mp4"), dir.path().join("broken.mp4"));
-        let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc=s=1344x768:r=24:d=2", "-pix_fmt", "yuv420p"]).arg(&clip).status();
-        assert!(made.unwrap().success());
-        std::fs::write(&broken, "no film").unwrap();
-        let ask = |edit: &str, path: &std::path::Path, part: &str| {
-            let digest = format!("sha256:{}", "c".repeat(64));
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let clip = dir.path().join("clip.mp4");
+        std::fs::write(&clip, "a film").unwrap();
+        let ask = |edit: &str| {
             let mut staged = StagedInputs::new();
-            staged.insert(ResolvedStagedMedia::from_path(digest.clone(), MediaKind::Video, path.to_path_buf()));
+            staged.insert(ResolvedStagedMedia::from_path(digest.clone(), MediaKind::Video, clip.clone()));
             let request = json!({"prompt": "<hero> takes the dancer's place", "target_model": "minimax-h3/edit", "edit_mode": edit, "clip": digest, "available_assets": [
-                {"id": "plate", "kind": "video", "role": "edit", "asset": format!("{digest}{part}"), "slot_only": true}, {"id": "hero", "kind": "image", "role": "reference", "asset": ""}]});
+                {"id": "plate", "kind": "video", "role": "edit", "asset": digest, "slot_only": true}, {"id": "hero", "kind": "image", "role": "reference", "asset": ""}]});
             let text = "subject_definitions:\n<Subject 1> is the man in <hero>.\n\nsummary:\n[video editing] The dancer is replaced by <Subject 1>.\n\nretention_analysis:\n<Subject 1>: attribute_transfer\nThe guide plate: partially_preserved\n\n\
                 detailed_description:\n[Shot 1] <Subject 1> kneels.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A";
             let plan = json!({"texts": [json!({"references": ["hero"], "params": {}, "prompt": text}).to_string()], "finish_reason": "stop"});
             let mut answers = json!({"texts": ["The performer kneels.\n\nThey get up."], "finish_reason": "stop"});
             answers["again"] = plan.clone();
-            let looks = edit == "motion_transfer" && path == clip;
-            let (made, calls) = run_enhance_with_mock(request, staged, dir.path().to_path_buf(), if looks { answers } else { plan });
+            let (made, calls) = run_enhance_with_mock(request, staged, dir.path().to_path_buf(), if edit == "motion_transfer" { answers } else { plan });
             assert!(made.is_ok(), "{made:?}");
             calls.into_iter().map(|call| call.payload["payload"].clone()).collect::<Vec<_>>()
         };
-        // Of a trimmed clip it's shown only that part, a file of its own.
-        let calls = ask("motion_transfer", &clip, " frames 12-36");
-        let shown = calls[0]["videos"][0].as_str().unwrap();
-        let cut = strassen_media::Mp4Reader::probe(&dir.path().join(shown.replace(':', "-"))).unwrap();
-        assert_eq!((calls.len(), cut.duration_secs, cut.width, cut.height), (2, Some(1.0), 672, 384));
+        let calls = ask("motion_transfer");
+        assert_eq!((calls.len(), &calls[0]["videos"]), (2, &json!([digest])));
         assert!(calls[1]["prompt"].as_str().unwrap().contains("context_only: true) — what happens in it, in order: The performer kneels. They get up."), "{}", calls[1]["prompt"]);
-        let calls = ask("motion_transfer", &clip, "");
-        assert_eq!((calls.len(), &calls[0]["videos"]), (2, &json!([format!("sha256:{}", "c".repeat(64))])));
-        for (edit, path) in [("character_swap", &clip), ("motion_transfer", &broken)] {
-            let calls = ask(edit, path, " frames 12-36");
-            assert!(calls.len() == 1 && !calls[0]["prompt"].as_str().unwrap().contains("what happens in it"), "{edit}");
-        }
+        let calls = ask("character_swap");
+        assert!(calls.len() == 1 && !calls[0]["prompt"].as_str().unwrap().contains("what happens in it"));
     }
 
     /// H3 reads what it's sent as words, LTX any text: a prompt with the settings in it is asked for again, and then not sent (cl-1844).

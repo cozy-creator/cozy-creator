@@ -156,7 +156,7 @@ pub use mux::{
     ffprobe_available, mux_rgb8_mp4_bytes, mux_video_with_source_audio,
 };
 #[cfg(feature = "ffmpeg")]
-pub use splice::{SpliceAt, Spliced, cut_to_look_at, splice_video};
+pub use splice::{SpliceAt, Spliced, splice_video};
 pub use rational::Rational;
 pub use resize::{
     CropRegion, Lanczos3Plan, PadMode, PaddedReferenceRgba, RoundingMode,

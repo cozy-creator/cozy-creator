@@ -1217,8 +1217,8 @@ mod tests {
             };
             let (bundle, sent) = compile_project_bundle(&call, &[]).unwrap().unwrap();
             let asked = crate::enhance::build_bundle_enhancer_input(&bundle, "qwen4", EDIT, None, None, vec![], &[]);
-            let shown = (bundle.edit_mode.as_deref() == Some("motion_transfer")).then(|| bundle.available_assets[0].asset[..71].to_owned());
-            assert_eq!(asked.get("clip").and_then(Value::as_str), shown.as_deref(), "the clip whole, its part behind the digest");
+            let shown = (bundle.edit_mode.as_deref() == Some("motion_transfer")).then(|| bundle.available_assets[0].asset.clone());
+            assert_eq!(asked.get("clip").and_then(Value::as_str), shown.as_deref(), "the clip, and its part behind the digest");
             let key = sent.cache_key(EDIT, &EnhancerMode::Qwen4, "same");
             (stand[3].basis.clone().unwrap(), key, serde_json::to_value(&sent).unwrap())
         };
