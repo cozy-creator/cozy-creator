@@ -1,11 +1,23 @@
 name: cr-805-preview
-# Lives on this check branch only: a small Preview with random weights, by the maker's own code and by this crate.
+# Lives on this check branch only: the Preview's package, and a small Preview with random weights by the maker's own code and by this crate.
 on:
   push:
     branches: [check/cr-805-preview]
 permissions:
   contents: read
 jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          set -o pipefail
+          cargo check -p magi-2 -p tensorfs-tools -p gpu-worker -p api --keep-going 2>&1 | grep -vE 'Compiling|Checking|Downloaded' | tail -150
+      - run: cargo test -p magi-2 -p tensorfs-tools -p cozy-model-catalog --lib 2>&1 | grep -vE '^test .* ok$|Compiling' | tail -80
+      - if: always()
+        run: git diff Cargo.lock | head -60
   toy:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -13,7 +25,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: |
-          cargo build --release -p magi-2 --example toy 2>&1 | grep -E '^(error|warning: unused)|-->|^ +\|? ?=|Finished|cannot|expected|found' | head -90; ls target/release/examples/toy
+          cargo build --release -p magi-2 --example toy 2>&1 | tail -40; ls target/release/examples/toy
       - run: |
           curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
           uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy safetensors pydantic pydantic-settings einops tqdm diffusers transformers scipy pillow unfoldNd ftfy regex
