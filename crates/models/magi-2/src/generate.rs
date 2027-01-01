@@ -147,6 +147,9 @@ async fn shown(req: &mut Request<'_>, clip: Rows, rows: &[f32], [left, right]: &
     for (channel, x) in latents.chunks_exact_mut(frames * lines * columns).enumerate() {
         x.iter_mut().for_each(|x| *x = *x * picture::SPREAD[channel] + picture::MEAN[channel]);
     }
+    // On the check branch only: the latents as the decoder gets them, [48, frames, lines, columns] in F32.
+    let name = format!("magi-2-latents-{seed}-{frames}x{lines}x{columns}.f32");
+    std::fs::write(std::env::temp_dir().join(name), latents.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(wrong)?;
     let (width, height) = (columns * PIXELS, lines * PIXELS);
     let plan = TiledVaePlan {
         pix_h: height,
