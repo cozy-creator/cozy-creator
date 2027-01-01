@@ -1317,6 +1317,37 @@ mod tests {
         }
     }
     #[test]
+    fn rows_encoded_on_all_cores_are_those_of_one() {
+        let (rows, cols) = (300_usize, 512_usize);
+        let values: Vec<u8> = (0..rows * cols).flat_map(|i| ((i as f32 * 0.37).sin() * (1.0 + (i / cols) as f32 * 0.01)).to_le_bytes()).collect();
+        let shape = [rows as u64, cols as u64];
+        for name in ["int8.convrot", "w4a8.convrot", "fp8.rowwise", "nvfp4", "ggml.q8_0", "ggml.q4_k"] {
+            let scheme = crate::quantize::SchemeSpec::parse(name).unwrap();
+            let spec = super::QuantizeTensor {
+                component: "m".into(),
+                key: "w".into(),
+                source_dtype: super::Dtype::F32,
+                shape: shape.to_vec(),
+                dtype: super::Dtype::BF16,
+                encoding: scheme.encoding.clone(),
+                strategy: scheme.strategy.to_owned(),
+                fit: None,
+            };
+            let amax = 4.0_f64;
+            let bytes = amax.to_le_bytes();
+            let part = |dtype, shape, bytes| super::PartBytes { dtype, shape, bytes };
+            let mut arrays = std::collections::BTreeMap::from([("values", part(&super::Dtype::F32, &shape[..], &values[..]))]);
+            if name == "nvfp4" {
+                arrays.insert("tensor_amax", part(&super::Dtype::F64, &[], &bytes));
+            }
+            let input = encode::Input { dtype: &spec.dtype, shape: &shape, encoding: &spec.encoding, arrays: &arrays };
+            let one = encode::quantize_measured(&input, &spec.strategy).unwrap();
+            let all = super::encode_rows(&spec, &values, cols, (name == "nvfp4").then_some(amax)).unwrap();
+            assert!(one.parts == all.parts, "{name}");
+            assert!((one.stats.sse - all.stats.sse).abs() <= 1e-9 * one.stats.sse, "{name}");
+        }
+    }
+    #[test]
     fn build_time_quantization_implementation_hash_matches_sha256() {
         let got = quantization_implementation();
         assert_eq!(got.len(), 64);

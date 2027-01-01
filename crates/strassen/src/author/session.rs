@@ -1509,6 +1509,9 @@ impl AuthorSession {
             ram.gave_back(freed);
         }
         ram.gave_back(self.backend.give_ram(owed() as u64) as usize);
+        if owed() > 0 {
+            ram.gave_back(self.backend.give_ring_ram());
+        }
         // The allocator keeps freed memory for a while, and the engine looks at what the process holds.
         if owed() < asked {
             platform::heap::give_back();
