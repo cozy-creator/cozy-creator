@@ -1,7 +1,6 @@
 //! Model documents: `cozytensors.tree/1`, a checkpoint (one lane, one cozytensors file and the model
-//! files beside it), and `cozytensors.model/1`, a model's releases and checkpoints. TensorFS writes
-//! `cozytensors.model/1` only (xs-250); [`Model::convert_legacy_repo`] is the sole one-way
-//! converter used when opening a store that still holds `cozytensors.repo/1` refs.
+//! files beside it), and `cozytensors.model/1`, a model's releases and checkpoints. TensorFS reads
+//! and writes no other (xs-250).
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -11,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::doc::{path, segment};
 use super::{check_format, invalid, is_header, json, Error, ObjectRef, Result};
-use super::{HEADER_PATH, LEGACY_MODEL_FORMAT, MODEL_FORMAT, TREE_FORMAT};
+use super::{HEADER_PATH, MODEL_FORMAT, TREE_FORMAT};
 
 /// The folder that holds a plain folder's chunks and assets: no model file lives under it.
 pub const CHUNKS_DIR: &str = "chunks";
@@ -248,18 +247,6 @@ impl From<Model> for ModelWire {
     }
 }
 
-#[derive(Deserialize)]
-struct LegacyRepoWire {
-    format: String,
-    name: String,
-    #[serde(default)]
-    releases: Vec<ReleaseWire>,
-    #[serde(default)]
-    commits: Vec<ObjectRef>,
-    #[serde(default)]
-    deleted: Vec<String>,
-}
-
 /// The root namespace's org (Tensorhub's first-party models): a name with no org, `sdxl`, is
 /// `_/sdxl` in a reference, a model key and a URL.
 pub const ROOT_ORG: &str = "_";
@@ -279,40 +266,6 @@ impl Model {
     }
     pub fn from_json(bytes: &[u8]) -> Result<Model> {
         json::read(bytes, MODEL_FORMAT)
-    }
-    /// Sole one-way converter for legacy `cozytensors.repo/1` documents when a store opens (xs-250).
-    /// Returns `Ok(None)` when `bytes` is already `cozytensors.model/1`.
-    pub fn convert_legacy_repo(bytes: &[u8]) -> Result<Option<Model>> {
-        match json::read::<Model>(bytes, MODEL_FORMAT) {
-            Ok(_) => Ok(None),
-            Err(Error::Format { .. }) => {
-                let wire: LegacyRepoWire = json::read(bytes, LEGACY_MODEL_FORMAT)?;
-                check_format(&wire.format, LEGACY_MODEL_FORMAT)?;
-                let mut releases = Vec::new();
-                for release in wire.releases {
-                    if !label(&release.version) || !release.lanes.keys().all(|lane| label(lane)) {
-                        continue;
-                    }
-                    releases.push(Release {
-                        version: release.version,
-                        lanes: release.lanes,
-                        visibility: release.visibility.unwrap_or_default(),
-                    });
-                }
-                let model = Model {
-                    name: wire.name,
-                    releases,
-                    checkpoints: wire.commits,
-                    deleted: wire.deleted,
-                    ..Model::default()
-                };
-                if !model_name(&model.name) {
-                    return invalid(format!("model name {:?} is not <org>/<name>", model.name));
-                }
-                Ok(Some(model))
-            }
-            Err(error) => Err(error),
-        }
     }
     /// The canonical bytes; refuses a document a reader would refuse.
     pub fn to_json(&self) -> Result<Vec<u8>> {
