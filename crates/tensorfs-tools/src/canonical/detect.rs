@@ -199,6 +199,9 @@ fn by_keys(
     has_substr: &dyn Fn(&str) -> bool,
 ) -> Option<&'static str> {
     let all = |keys: &[&str]| keys.iter().all(|k| has(k));
+    if all(&["block.layers.0.mhc_phi_fused_attn.weight", "block.layers.0.mhc_norm.video.weight"]) && has_prefix("block.heads.") {
+        return Some(COZY_ARCH_MAGI_2_PREVIEW_DIT);
+    }
     if has_prefix("mode_blocks.image.0.") && has_prefix("txt_mode_blocks.0.") && has_prefix("single_transformer_blocks.0.") {
         return Some(COZY_ARCH_FLUX3_KLEIN_DIT);
     }
