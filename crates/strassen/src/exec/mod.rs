@@ -30,6 +30,8 @@ pub mod metric;
 mod moe_ref;
 pub mod parts;
 pub mod planner;
+#[cfg(any(feature = "cuda", test))]
+mod read_ahead;
 pub mod schedule_opt;
 pub mod signs;
 pub mod tensor_store;
