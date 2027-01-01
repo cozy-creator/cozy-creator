@@ -3078,7 +3078,7 @@ N/A";
     #[test]
     fn for_motion_transfer_the_plan_is_told_what_happens_in_the_clip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let digest = format!("sha256:{}", "c".repeat(64));
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest("a film")));
         let clip = dir.path().join("clip.mp4");
         std::fs::write(&clip, "a film").unwrap();
         let ask = |edit: &str| {
