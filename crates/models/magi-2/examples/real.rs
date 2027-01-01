@@ -42,6 +42,7 @@ fn rows_of(x: &[f32], channels: usize) -> Vec<f32> {
 }
 
 fn main() {
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
     let args: Vec<String> = std::env::args().collect();
     let store = tensorfs::store::ReadOnlyStore::open(&args[1]).unwrap();
     let model = store.get_ref(&args[2]).unwrap().expect("no model of that name");
