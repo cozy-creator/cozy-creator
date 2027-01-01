@@ -8752,7 +8752,7 @@ impl Walk {
         // A shot after a cut is written from what the one before it showed.
         // Words that go as they are need nothing of it.
         let as_written = || asset.skips_rewrite() || crate::toolbox::installed_tool(&self.host.api(), &doc.target(i)).is_some_and(|tool| {
-            asset.typed().get(format::PROMPT).and_then(Value::as_str).is_some_and(|words| ::api::guides::written_in_form(&tool.package, words))
+            asset.typed().get(format::PROMPT).and_then(Value::as_str).is_some_and(|words| ::api::guides::written_in_form(&tool.package, &timeline_plan::without(words, &timeline_plan::LINKS)))
         });
         let before = Some(kept::unseen(doc, lock, stand, i)).filter(|before| !before.is_empty() && !as_written()).unwrap_or_default();
         if !owed.is_empty() || !before.is_empty() {

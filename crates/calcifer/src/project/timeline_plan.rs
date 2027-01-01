@@ -38,6 +38,8 @@ const FITS: f64 = 0.35;
 const USUAL_S: f64 = 10.0;
 /// The slots of a shot's words that name the one it goes on from.
 const FOLLOWING: [&str; 2] = ["pickup", "first_frame"];
+/// All that a shot's words say of where it begins, goes on from, comes after and ends.
+pub(super) const LINKS: [&str; 4] = ["pickup", "first_frame", "last_frame", graph::AFTER];
 /// What a shot that goes on from another carries in of it, of the longest that its model makes.
 const CARRIED_S: f64 = 1.0;
 
@@ -295,7 +297,7 @@ fn said_to_follow(now: &str, follows: Follows, source: Option<(&str, &str)>, tak
 
 /// `words` without what they name for `slots`. In the middle of a sentence the name stays, or it would have a hole: a picture as one it shows, a shot
 /// in plain words.
-fn without(words: &str, slots: &[&str]) -> String {
+pub(super) fn without(words: &str, slots: &[&str]) -> String {
     let named = graph::mentions(words).into_iter().filter_map(|inner| Some((inner, graph::mention(inner)?))).filter(|(_, read)| read.slot_key().is_some_and(|slot| slots.contains(&slot.as_str())));
     named.fold(words.trim().to_owned(), |words, (inner, read)| {
         let said = format!("<{inner}>");
@@ -613,7 +615,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let mut block = Map::new();
         let said = there.and_then(|held| held.get(&words.field)?.as_str()).filter(|said| !said.trim().is_empty());
         // Given again as they were first written, they lack only what this function has put into them since.
-        let plain = |words: &str| without(words, &["pickup", "first_frame", "last_frame", graph::AFTER]);
+        let plain = |words: &str| without(words, &LINKS);
         let given = |words: &Option<String>| words.as_deref().map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned);
         let (mut short, mut full) = (given(&shot.prompt), given(&shot.expanded));
         if full.is_none() && short.as_deref().is_some_and(|words| functions::is_full(&tool.package, said.unwrap_or_default(), words)) {
