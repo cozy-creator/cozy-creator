@@ -196,6 +196,8 @@ struct Binder<'a> {
     picking: bool,
     /// Mentions that name nothing, as written.
     nothing: Vec<String>,
+    /// A list with more files than it takes, and how many that is.
+    over: Option<String>,
     /// Mentions of a video by angle, where the video isn't an orbit.
     unturned: Vec<String>,
     /// Malformed `<edit:...>` mentions (e.g. `<edit:>`, `<edit:a:b>`), as written.
@@ -269,6 +271,7 @@ impl<'a> Binder<'a> {
             reference_error: None,
             lost_choice: false,
             broken: vec![],
+            over: None,
             lost: None,
             selected_looks: HashMap::new(),
         }
@@ -583,6 +586,9 @@ fn bound(binder: &mut Binder<'_>) -> Result<Bound, Error> {
         }
     }
     binder.rows(declared, &mut payload, call.name);
+    if let Some(why) = binder.over.take() {
+        return Err(Error::new(Kind::Validation, "too_many_files", why));
+    }
     binder.bound.payload = payload;
     for field in declared.fields.iter().filter(|field| field.wire == Wire::Required && !binder.bound.payload.contains_key(&field.name)) {
         if matches!(field.ty.plain(), Type::Unknown) {
@@ -2847,7 +2853,7 @@ impl<'a> Binder<'a> {
         Ok(Value::Object(out))
     }
 
-    /// Each list held to its count and each row to its own bounds, and each number, choice and shape to what it takes, with a line for each
+    /// Each list held to its count (one of files is refused, `over`) and each row to its own bounds, and each number, choice and shape to what it takes, with a line for each
     /// that moved.
     fn rows(&mut self, declared: &Struct, fields: &mut Map<String, Value>, of: &str) {
         // What applies only while a field beside it has a value (`When`) goes without it, as its default. A box keeps its
@@ -2909,7 +2915,10 @@ impl<'a> Binder<'a> {
                 }
                 Type::List(item) => {
                     let Value::Array(rows) = value else { continue };
-                    if let Some(most) = field.constraints.max_length.filter(|most| rows.len() as u64 > *most) {
+                    let over = field.constraints.max_length.filter(|most| rows.len() as u64 > *most);
+                    if let Some(most) = over && crate::runs::bind::holds_file(item) {
+                        self.over = self.over.take().or_else(|| crate::runs::bind::too_many(&format!("{of}'s {key}"), rows.len() as u64, most));
+                    } else if let Some(most) = over {
                         self.warn(format!("{of}'s {key} takes at most {most}, not {}, so Cozy used the first {most}.", rows.len()));
                         rows.truncate(most as usize);
                     }

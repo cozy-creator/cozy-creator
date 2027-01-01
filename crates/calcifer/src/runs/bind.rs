@@ -6,7 +6,7 @@
 //! undeclared field at top level or inside nested objects fails fast with `request_payload_invalid`
 //! before weight resolution or GPU dispatch (`Owner decision 2026-12-22 / cr-455 / cl-1453`,
 //! superseding `xs-078` silent drop). Retired fields fail loudly first with `option_retired`.
-//! File-list limits (`cut_file_lists` / `cut_assets`) still apply to attached files before transfer.
+//! A list of files longer than its limit is refused too: a run goes with all it was given, or not at all.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -141,7 +141,7 @@ impl Terms {
             if let Some(found) = project.sound_file(field, text, self.digests.as_deref()).await? {
                 return Ok(Some(found));
             }
-            if let Some(found) = project.watched_frame(field, text, &self.clips.home, self.digests.as_deref()).await? {
+            if let Some(found) = project.watched_frame(field, text, self.digests.as_deref()).await? {
                 return Ok(Some(found));
             }
         }
@@ -167,8 +167,6 @@ pub(crate) struct Bound {
     pub cuts: Vec<Cut>,
     /// What binding said, in order.
     pub notes: Vec<Note>,
-    /// The lists of files over a limit that were cut, as people read them.
-    pub cut: Vec<String>,
     /// Each mention its function can't use, left out, as one line.
     pub unused: Vec<String>,
     /// User-explicit fields captured before derived `seed`, normalization, or defaults (`xs-291`).
@@ -233,7 +231,6 @@ pub(crate) async fn warm_choices(
         named_files: Vec::new(),
         cuts: Vec::new(),
         notes: Vec::new(),
-        cut: Vec::new(),
     };
     let mut inputs = terms.inputs.clone();
     let destination = binder.conversion(&mut inputs)?;
@@ -291,7 +288,6 @@ pub(crate) async fn bind(
         named_files: Vec::new(),
         cuts: Vec::new(),
         notes: Vec::new(),
-        cut: Vec::new(),
     };
     let mut inputs = terms.inputs.clone();
     let destination = binder.conversion(&mut inputs)?;
@@ -361,7 +357,6 @@ pub(crate) async fn bind(
         tree_files,
         cuts: binder.cuts,
         notes: binder.notes,
-        cut: binder.cut,
         unused,
         explicit_fields,
         raw_prompt_text,
@@ -381,7 +376,6 @@ struct Binder<'a> {
     named_files: Vec<FileTerm>,
     cuts: Vec<Cut>,
     notes: Vec<Note>,
-    cut: Vec<String>,
 }
 
 impl Binder<'_> {
@@ -744,7 +738,6 @@ impl Binder<'_> {
     /// becomes the file's digest, and the file its InputFile. A range of a video is a mention of
     /// the project's, `<take3@48-336>`, which its binder cuts.
     async fn attach(&mut self) -> Result<Vec<InputFile>, Error> {
-        self.cut_file_lists();
         let mut specs: Vec<Spec> = Vec::new();
         for field in &self.callable.request.fields {
             if let Some(value) = self.document.get(&field.name) {
@@ -799,7 +792,6 @@ impl Binder<'_> {
         }
         let positional = std::mem::take(&mut self.files);
         self.bind_positional(&positional, &mut specs)?;
-        self.cut_file_specs(&mut specs);
         self.preflight(&specs)?;
 
         let mut seen = BTreeSet::new();
@@ -976,7 +968,7 @@ impl Binder<'_> {
                 remote,
             });
         }
-        self.cut_assets(&mut files);
+        self.of_each_kind(&files)?;
         files.sort_by(|a, b| a.field.cmp(&b.field));
         Ok(files)
     }
@@ -1282,42 +1274,6 @@ impl Binder<'_> {
         Ok(())
     }
 
-    /// A list that holds files, cut to its limit in the payload as it stands, before a file is read.
-    fn cut_file_lists(&mut self) {
-        for field in &self.callable.request.fields {
-            let Some(max) = field.constraints.max_length.filter(|_| holds_file(&field.ty)) else {
-                continue;
-            };
-            let Some(Value::Array(list)) = self.document.get_mut(&field.name) else {
-                continue;
-            };
-            if list.len() as u64 > max {
-                let left = list.len() as u64 - max;
-                list.truncate(max as usize);
-                self.cut.push(cut_list(&self.callable.name, &field.name, max, format!("{left} items")));
-            }
-        }
-    }
-
-    /// The files named for a list past its limit: `pictures.11.image=` with `pictures` holding 10.
-    fn cut_file_specs(&mut self, specs: &mut Vec<Spec>) {
-        for field in &self.callable.request.fields {
-            let Some(max) = field.constraints.max_length.filter(|_| holds_file(&field.ty)) else {
-                continue;
-            };
-            let prefix = format!("{}.", field.name);
-            let past = |spec: &Spec| {
-                let index = spec.field.as_deref().and_then(|f| f.strip_prefix(&prefix)?.split('.').next());
-                index.and_then(|index| index.parse::<u64>().ok()).is_some_and(|index| index >= max)
-            };
-            let left: Vec<String> = specs.iter().filter(|spec| past(spec)).map(|spec| spec.source.clone()).collect();
-            if !left.is_empty() {
-                specs.retain(|spec| !past(spec));
-                self.cut.push(cut_list(&self.callable.name, &field.name, max, left.join(", ")));
-            }
-        }
-    }
-
     /// Labels are unique, before any file is read.
     fn preflight(&self, specs: &[Spec]) -> Result<(), Error> {
         let Some(assets) = &self.callable.assets else {
@@ -1347,51 +1303,20 @@ impl Binder<'_> {
         Ok(())
     }
 
-    /// The Assets collection cut to what it declares, in all and of each kind: the first ones stay
-    /// and the rest close up behind them.
-    fn cut_assets(&mut self, files: &mut Vec<InputFile>) {
+    /// The Assets collection within what it declares of each kind. How many it takes in all is its list's own (`check_field`).
+    fn of_each_kind(&self, files: &[InputFile]) -> Result<(), Error> {
         let Some(assets) = &self.callable.assets else {
-            return;
+            return Ok(());
         };
         let prefix = format!("{}.", assets.parameter);
-        let index = |file: &InputFile| -> Option<usize> { file.field.strip_prefix(&prefix)?.split('.').next()?.parse().ok() };
-        let mut held: Vec<(usize, &InputFile)> = files.iter().filter_map(|file| Some((index(file)?, file))).collect();
-        held.sort_by_key(|(at, _)| *at);
-        let most = self.callable.field(&assets.parameter).and_then(|f| f.constraints.max_length);
-        let (mut kept, mut each) = (0, vec![0; assets.kinds.len()]);
-        let (mut gone, mut left) = (BTreeSet::new(), vec![]);
-        for (at, file) in held {
-            let kind = (assets.kinds.iter())
-                .position(|kind| kind.media_types.iter().any(|t| t.eq_ignore_ascii_case(&file.media_type)));
-            let over_kind = kind.is_some_and(|k| assets.kinds[k].max_count.is_some_and(|max| each[k] >= max));
-            if over_kind || most.is_some_and(|max| kept >= max) {
-                gone.insert(at);
-                left.push(file.shown.clone());
-                continue;
-            }
-            kept += 1;
-            if let Some(k) = kind {
-                each[k] += 1;
+        for kind in &assets.kinds {
+            let Some(max) = kind.max_count else { continue };
+            let has = files.iter().filter(|file| file.field.starts_with(&prefix) && kind.media_types.iter().any(|t| t.eq_ignore_ascii_case(&file.media_type))).count() as u64;
+            if let Some(why) = too_many(&format!("{} ({})", assets.parameter, kind.media_types.join(", ")), has, max as u64) {
+                return Err(invalid("too_many_files", why));
             }
         }
-        if gone.is_empty() {
-            return;
-        }
-        files.retain(|file| !index(file).is_some_and(|at| gone.contains(&at)));
-        for file in files.iter_mut() {
-            let Some(at) = index(file) else { continue };
-            let now = at - gone.range(..at).count();
-            file.field = file.field.replacen(&format!("{prefix}{at}"), &format!("{prefix}{now}"), 1);
-            file.order = now as u32;
-        }
-        if let Some(Value::Array(list)) = self.document.get_mut(&assets.parameter) {
-            let mut at = 0;
-            list.retain(|_| {
-                at += 1;
-                !gone.contains(&(at - 1))
-            });
-        }
-        self.cut.push(format!("{} takes {kept} of these files, so Cozy left out {}.", assets.parameter, left.join(", ")));
+        Ok(())
     }
 
     /// What the input at `parts` accepts: the byte bound it declares, and each media-type set with
@@ -1469,7 +1394,7 @@ fn looks_like_structured_prompt_json(raw: &str) -> bool {
 }
 
 /// Whether a value of `ty` can name an input file.
-fn holds_file(ty: &Type) -> bool {
+pub(crate) fn holds_file(ty: &Type) -> bool {
     match ty {
         Type::Asset(_) | Type::Media { .. } | Type::Tree => true,
         Type::Union { branches, .. } => branches.iter().any(holds_file),
@@ -1502,12 +1427,12 @@ fn node_mut<'d>(document: &'d mut Map<String, Value>, parts: &[String]) -> Optio
     Some(node)
 }
 
-/// The warning for a list of files cut to its limit.
-fn cut_list(function: &str, list: &str, max: u64, left: String) -> String {
-    match max {
-        0 => format!("{function} takes no {list}, so Cozy left out {left}."),
-        max => format!("{list} takes at most {max}, so Cozy left out {left}."),
-    }
+/// Why `has` files in `list` can't go, where it takes `max`.
+pub(crate) fn too_many(list: &str, has: u64, max: u64) -> Option<String> {
+    (has > max).then(|| match max {
+        0 => format!("{list} takes no files, and this has {has}."),
+        max => format!("{list} takes at most {max}, and this has {has}. Take {} out.", has - max),
+    })
 }
 
 struct Spec {
@@ -2565,10 +2490,11 @@ fn ignored_warning(target: &str, ignored: &[String]) -> Option<String> {
 fn check_field(field: &Field, value: &mut Value, path: &str) -> Vec<String> {
     let problems = check(&field.ty, value, path);
     match problems.is_empty() {
-        true => bounds(&field.constraints, value, path)
-            .err()
-            .into_iter()
-            .collect(),
+        true => {
+            let files = value.as_array().zip(field.constraints.max_length).filter(|_| holds_file(&field.ty));
+            let over = files.and_then(|(list, max)| too_many(path, list.len() as u64, max));
+            bounds(&field.constraints, value, path).err().into_iter().chain(over).collect()
+        }
         false => problems,
     }
 }

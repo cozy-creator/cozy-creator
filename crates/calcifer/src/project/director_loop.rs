@@ -8,10 +8,10 @@
 //! - Never begins by itself: Director Chat may only store a pending proposal (`propose_director_loop`);
 //!   starting requires an explicit user HTTP approval (`POST .../director/loop/start` with
 //!   `Idempotency-Key`).
-//! - Never rents (`allow_rent: false`): every VLM call, shot render, and cutout targets only
+//! - Never rents (`allow_rent: false`): every VLM call and shot render targets only
 //!   already-ready machines; if none is ready, stops cleanly with `NO_READY_MACHINE_MSG`.
-//! - What the person approves is the limit, kept across restarts: which shots, how many renders, how many retries of each. Searches for whom a
-//!   shot takes over are bounded by number too (`max_searches`), and Qwen4's answers by rounds. It counts no money: a rented machine is paid by the hour.
+//! - What the person approves is the limit, kept across restarts: which shots, how many renders, how many retries of each. Qwen4's answers
+//!   are bounded by rounds. It counts no money: a rented machine is paid by the hour.
 //! - Permission strictly scoped to one `box_id` and non-empty `allowed_shots`; any new user message
 //!   immediately revokes any active, pausing, paused, or proposed grant.
 //! - Every rendered take is preserved in `Asset.films` (never deleted or overwritten), and every
@@ -45,7 +45,7 @@ use api::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    FrameSelector, Shot, ShotRef, TIMELINE_V2, Timeline, WatchFrameCrop,
+    Shot, Timeline, WatchFrameCrop,
     analyze_audio_diagnostics, extract_watch_frames_png, name_key,
 };
 use tokio::sync::{oneshot, watch};
@@ -53,7 +53,6 @@ use tokio::sync::{oneshot, watch};
 use super::{
     Doc, Project,
     chat::{Did, Turn},
-    cutouts,
     db::DirectorTurnRow,
     director_chat::{
         self, DirectorModel, DirectorModelReply, DirectorModelRequest, DirectorTurnRecord,
@@ -61,7 +60,7 @@ use super::{
     director_compare, director_sync,
     fit, folder::{Folder, Lock, MadeFor, Version},
     format::VIDEO_TIMELINE,
-    functions, host::Host,
+    functions,
     history, keyed, new_key, now_ms, timeline_edit, vault, video_timeline,
 };
 use crate::{
@@ -77,7 +76,6 @@ pub(super) const PROPOSE_LOOP_TOOL: &str = "propose_director_loop";
 pub(super) const RENDER_SHOT_TOOL: &str = "render_shot";
 pub(super) const WATCH_SHOT_TOOL: &str = "watch_shot";
 pub(super) const ACCEPT_SHOT_TOOL: &str = "accept_shot";
-pub(super) const EXTRACT_ANCHOR_TOOL: &str = "extract_subject_anchor";
 
 /// Exact message shown when no ready GPU machine is available (the loop never rents).
 pub(super) const NO_READY_MACHINE_MSG: &str =
@@ -207,8 +205,7 @@ Follow these strict rules:\n\
 3. After EVERY `render_shot`, immediately call `watch_shot` on that rendered film to inspect its actual keyframes and audio diagnostics before judging.\n\
 4. If the watched film has defects and retries remain, refine the shot prompt/refs via `edit_video_timeline` (never overwriting user-locked continuity fields or manual notes) and call `render_shot` again with a concrete plain-English `reason` diagnosing what was wrong in the watched film.\n\
 5. Only call `accept_shot` after calling `watch_shot` on that exact film; include a plain-English summary and any pixel-observed continuity ledger updates. Where the film came with a picture of somebody or something it has to match, judge by the pictures whether it's the same one, never by earlier words, and name every difference in `differs`. Without such a picture say nothing of likeness. If it isn't the same one, don't accept it: render again and say what differs. Accepting ends that shot: a film whose shot you still want to change isn't accepted, it's a try. Change the shot and render it again.\n\
-6. If you want to carry a character or background from an already-rendered shot into a downstream shot, use `extract_subject_anchor`, before you render that one. Its prompt has to say what they do there, by the same name as `label`.\n\
-7. If the loop pauses, reaches its retry/render limit, or stops, halt immediately and present the rendered takes clearly so the user can decide.";
+6. If the loop pauses, reaches its retry/render limit, or stops, halt immediately and present the rendered takes clearly so the user can decide.";
 
 /// Active in-memory runner handle per `(project, box_id)`.
 #[derive(Clone)]
@@ -259,9 +256,6 @@ pub(super) struct DirectorLoopState {
     pub max_retries_per_shot: u32,
     #[serde(default)]
     pub attempts_by_shot: BTreeMap<String, u32>,
-    /// The searches it asked for (`extract_subject_anchor`).
-    #[serde(default)]
-    pub searches_used: u32,
     /// How long its work takes on `target_machine`.
     #[serde(default)]
     pub times: Times,
@@ -313,9 +307,6 @@ impl DirectorLoopState {
         self.target_on = there.on;
         self.times = there.times;
     }
-
-    /// The most searches that `extract_subject_anchor` may ask for.
-    fn max_searches(&self) -> u32 { self.max_renders.saturating_mul(2) }
 
     /// How long what's left takes, by `times`, if each shot succeeds at its next render: that, and Qwen4's answers, if their time is known. None: a
     /// shot's isn't.
@@ -877,23 +868,6 @@ pub(super) fn loop_tool_schemas() -> Vec<Value> {
             }
         }
     }));
-    tools.push(json!({
-        "name": EXTRACT_ANCHOR_TOOL,
-        "description": "Extract a subject or background cutout from an already-rendered shot film (via cutouts cache / finder) and attach it as a ShotFrame reference on downstream approved shots.",
-        "parameters": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["shot_id", "label", "subject", "target_shot_ids"],
-            "properties": {
-                "shot_id": { "type": "string" },
-                "label": { "type": "string" },
-                "subject": { "type": "string" },
-                "at_s": { "type": "number" },
-                "place": { "type": "boolean", "description": "True only for a background: the place is cut out without anybody in it. Leave it out for a person or a thing." },
-                "target_shot_ids": { "type": "array", "minItems": 1, "items": { "type": "string" } }
-            }
-        }
-    }));
     tools
 }
 
@@ -907,7 +881,6 @@ pub(super) fn loop_function_names() -> BTreeSet<String> {
         RENDER_SHOT_TOOL,
         WATCH_SHOT_TOOL,
         ACCEPT_SHOT_TOOL,
-        EXTRACT_ANCHOR_TOOL,
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1027,7 +1000,6 @@ pub(super) async fn execute_propose_loop(
         renders_used: 0,
         max_retries_per_shot: max_retries,
         attempts_by_shot: BTreeMap::new(),
-        searches_used: 0,
         times: there.times,
         target_machine: there.name,
         target_on: Vec::new(),
@@ -1076,27 +1048,22 @@ pub(super) async fn execute_propose_loop(
 /// Shared J8-safe `clips` directory for `watch_shot` extracted frames (same rule as `cutouts.rs`
 /// and `purge::forget_derived`: derived files live in `clips` with filename starting with their
 /// source film's 64-char hex digest followed by `-`):
-/// - Plain projects: `<home>/cache/clips`
-/// - Encrypted projects: `<view_root>/.vault-calcifer/clips` (`0o700`, vanishes on lock/unmount)
+/// `.vault-calcifer/clips` in the project, encrypted or not (`0o700`; an encrypted one's vanishes on lock).
 pub(super) fn watch_cache_dir(
     folder: &Folder,
-    home: &platform::paths::Home,
-) -> Result<PathBuf, Error> {
+) -> Result<crate::private_io::Place, Error> {
     let scope = crate::private_io::of_path(&folder.dir)?;
-    crate::private_io::cache(scope.as_ref(), home.cache_dir().join("clips"), "clips")
+    crate::private_io::clips(scope.as_ref())
 }
 
 /// Write a PNG watch frame atomically inside `watch_cache_dir` as
 /// `<source_64_hex>-watch-<png_64_hex>.png`, returning `(sha256, path)`.
 pub(super) fn persist_watch_frame(
     folder: &Folder,
-    home: &platform::paths::Home,
     source_video_sha256: &str,
     png_bytes: &[u8],
 ) -> Result<(String, PathBuf), Error> {
-    let dir = watch_cache_dir(folder, home)?;
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
+    let dir = watch_cache_dir(folder)?;
     let source_hex = source_video_sha256
         .strip_prefix("sha256:")
         .unwrap_or(source_video_sha256);
@@ -1114,9 +1081,9 @@ pub(super) fn persist_watch_frame(
 }
 
 /// The frame of a film of this project's that was cut out to be watched and has this hash. Both hashes are in its name, so none is read.
-pub(super) fn watched_frame(folder: &Folder, home: &platform::paths::Home, lock: &Lock, sha256: &str) -> Option<PathBuf> {
+pub(super) fn watched_frame(folder: &Folder, lock: &Lock, sha256: &str) -> Option<PathBuf> {
     let ending = format!("-watch-{}.png", sha256.strip_prefix("sha256:")?);
-    let there = std::fs::read_dir(watch_cache_dir(folder, home).ok()?).ok()?;
+    let there = std::fs::read_dir(watch_cache_dir(folder).ok()?).ok()?;
     there.flatten().map(|entry| entry.path()).find(|path| {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         name.strip_suffix(&ending).is_some_and(|film| lock.files.contains_key(&format!("sha256:{film}"))) && path.is_file()
@@ -1126,11 +1093,10 @@ pub(super) fn watched_frame(folder: &Folder, home: &platform::paths::Home, lock:
 /// Reclaim ephemeral watch PNGs once a shot is accepted or compacted.
 pub(super) fn reclaim_watch_frames(
     folder: &Folder,
-    home: &platform::paths::Home,
     digests: &[String],
     still_needed: &BTreeSet<String>,
 ) {
-    let Ok(dir) = watch_cache_dir(folder, home) else {
+    let Ok(dir) = watch_cache_dir(folder) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1406,8 +1372,7 @@ pub(super) fn execute_watch_shot(
     let duration_s = f64::from(shot.frames) / fps_f;
     let offset_frames = film.of_shot.as_ref().map_or(0, |of| of.offset);
     let offset_s = f64::from(offset_frames) / fps_f;
-    let home = api.machines.hubs.home();
-    let beside = director_compare::beside(project, home, &live_name, &shot.id, &film.id)?;
+    let beside = director_compare::beside(project, &live_name, &shot.id, &film.id)?;
     let room = MAX_LIVE_WATCH_IMAGES.saturating_sub(beside.iter().filter(|one| one.png.is_some()).count()).max(2);
     let mut rel_timestamps: Vec<f64> = match args.timestamps_s {
         Some(ts) if !ts.is_empty() => {
@@ -1447,7 +1412,7 @@ pub(super) fn execute_watch_shot(
     let mut actual_rel_ts = Vec::with_capacity(extracted.len());
     for (idx, (file_t, png_bytes)) in extracted.into_iter().enumerate() {
         let rel_t = ((file_t - offset_s).max(0.0) * 100.0).round() / 100.0;
-        let (sha256, _path) = persist_watch_frame(&project.folder, home, video_sha256, &png_bytes)?;
+        let (sha256, _path) = persist_watch_frame(&project.folder, video_sha256, &png_bytes)?;
         digests.push(sha256);
         markers.push(format!("<frame_{idx}> [t={rel_t:.2}s]"));
         actual_rel_ts.push(rel_t);
@@ -1468,7 +1433,7 @@ pub(super) fn execute_watch_shot(
         match &one.png {
             Some(png) => {
                 compare.push(format!("<frame_{}> {}", digests.len(), one.shows));
-                digests.push(persist_watch_frame(&project.folder, home, &one.film, png)?.0);
+                digests.push(persist_watch_frame(&project.folder, &one.film, png)?.0);
             }
             None => compare.push(one.shows.clone()),
         }
@@ -1518,15 +1483,7 @@ pub(super) struct ShotRenderOutcome {
     pub canceled: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct CutoutOutcome {
-    pub sha256: Option<String>,
-    pub cached: bool,
-    pub failed_message: Option<String>,
-    pub canceled: bool,
-}
-
-/// Abstraction over single-shot GPU rendering and cutout finding so production runs go straight
+/// Abstraction over single-shot GPU rendering so production runs go straight
 /// through Calcifer (`allow_rent: false`) while deterministic tests can simulate failed/stopped runs, pauses, and encrypted projects cleanly.
 pub(super) trait LoopExecutor: Send + Sync {
     #[allow(clippy::too_many_arguments)]
@@ -1544,26 +1501,6 @@ pub(super) trait LoopExecutor: Send + Sync {
         active_run: Arc<Mutex<Option<RunId>>>,
         on_run_began: OnRunBegan,
     ) -> BoxFuture<'a, Result<ShotRenderOutcome, Error>>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn extract_cutout<'a>(
-        &'a self,
-        api: &'a Arc<Api>,
-        project: &'a Arc<Project>,
-        box_name: &'a str,
-        shot_id: &'a str,
-        film_sha256: &'a str,
-        label: &'a str,
-        subject: &'a str,
-        from_s: f64,
-        until_s: f64,
-        place: bool,
-        target_on: &'a [On],
-        hub: &'a str,
-        cancel: watch::Receiver<bool>,
-        active_run: Arc<Mutex<Option<RunId>>>,
-        on_run_began: OnRunBegan,
-    ) -> BoxFuture<'a, Result<CutoutOutcome, Error>>;
 }
 
 /// Helper for deterministic unit tests: persist a rendered MP4 (+ optional latents) into
@@ -1939,117 +1876,6 @@ impl LoopExecutor for CalciferLoopExecutor {
             }
         })
     }
-
-    fn extract_cutout<'a>(
-        &'a self,
-        api: &'a Arc<Api>,
-        project: &'a Arc<Project>,
-        box_name: &'a str,
-        _shot_id: &'a str,
-        film_sha256: &'a str,
-        label: &'a str,
-        subject: &'a str,
-        from_s: f64,
-        until_s: f64,
-        place_flag: bool,
-        target_on: &'a [On],
-        hub: &'a str,
-        cancel: watch::Receiver<bool>,
-        active_run: Arc<Mutex<Option<RunId>>>,
-        on_run_began: OnRunBegan,
-    ) -> BoxFuture<'a, Result<CutoutOutcome, Error>> {
-        Box::pin(async move {
-            let look = json!({
-                "looks": format!("{label}: {subject}"),
-                "place": place_flag,
-                "from_s": from_s,
-                "until_s": until_s,
-            });
-            let key = cutouts::cutout_key(film_sha256, &look);
-            let home = api.machines.hubs.home();
-            {
-                let _access = vault::admit_root(&project.root).await?;
-                project.require_view()?;
-                let dir = cutouts::cutout_cache_dir(&project.folder, home)?;
-                if let Some((sha, _)) = cutouts::find_cached_cutout(&dir, &key)? {
-                    return Ok(CutoutOutcome {
-                        sha256: Some(sha),
-                        cached: true,
-                        failed_message: None,
-                        canceled: false,
-                    });
-                }
-            }
-
-            let there = ready_machine(api, project, target_on)?;
-            if there.name.is_none() {
-                return Err(Error::new(
-                    Kind::Unavailable,
-                    "director_loop_no_ready_machine",
-                    NO_READY_MACHINE_MSG,
-                ));
-            }
-            let active_for_cb = active_run.clone();
-            let began_cb = on_run_began.clone();
-            // What it finds stays until it's kept here.
-            let taking = crate::Taking::new(&api.calcifer, film_sha256);
-            let taken = taking.clone();
-            let place = Place {
-                project: Some(project.id.clone()),
-                on: there.on.clone(),
-                hub: hub.to_owned(),
-                priority: Priority::Normal,
-                cancel: Some(cancel.clone()),
-                began: Some(Box::new(move |rid| {
-                    *active_for_cb
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rid.clone());
-                    taken.began(rid);
-                    began_cb(rid.as_str());
-                })),
-                ..Default::default()
-            };
-            let asks = Map::from_iter([
-                ("video".to_owned(), json!(film_sha256)),
-                ("look_for".to_owned(), json!([look])),
-            ]);
-            let run_res = match vlm::run_call_with_rent(api, place, FINDER, asks, None, false).await {
-                Ok(run) => Host::for_project(api, &project.id).wait(&run.id).await,
-                Err(err) => Err(err),
-            };
-            *active_run
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-
-            match run_res {
-                Ok(run) => {
-                    let _access = vault::admit_root(&project.root).await?;
-                    project.require_view()?;
-                    let dir = cutouts::cutout_cache_dir(&project.folder, home)?;
-                    cutouts::keep_found(box_name, &run, &dir, |_| Some((key.clone(), label)))?;
-                    drop(taking);
-                    let kept_sha = cutouts::find_cached_cutout(&dir, &key)?.map(|(sha, _)| sha);
-                    Ok(CutoutOutcome {
-                        sha256: kept_sha.clone(),
-                        cached: false,
-                        failed_message: kept_sha
-                            .is_none()
-                            .then(|| format!("Subject `{label}` was not found in the shot film.")),
-                        canceled: false,
-                    })
-                }
-                Err(err) => {
-                    let canceled = *cancel.borrow() || err.code == "canceled";
-                    Ok(CutoutOutcome {
-                        sha256: None,
-                        cached: false,
-                        failed_message: Some(err.message.clone()),
-                        canceled,
-                    })
-                }
-            }
-        })
-    }
 }
 
 // ============================================================================
@@ -2262,7 +2088,6 @@ pub(super) async fn prepare_start(
         state.allowed_shots.len()
     );
     state.renders_used = 0;
-    state.searches_used = 0;
     state.nothing_in_flight();
     state.attempts_by_shot.clear();
     state.candidate_films.clear();
@@ -2657,19 +2482,6 @@ struct AcceptShotArgs {
     differs: Option<String>,
     #[serde(default)]
     continuity_patch: Option<timeline_edit::ContinuityLedgerPatch>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExtractAnchorArgs {
-    shot_id: String,
-    label: String,
-    subject: String,
-    #[serde(default)]
-    at_s: Option<f64>,
-    #[serde(default)]
-    place: bool,
-    target_shot_ids: Vec<String>,
 }
 
 struct WatchHistoryEntry {
@@ -3889,7 +3701,6 @@ async fn run_approved_loop(
                                     if project.require_view().is_ok() {
                                         reclaim_watch_frames(
                                             &project.folder,
-                                            api.machines.hubs.home(),
                                             &released,
                                             &still_needed,
                                         );
@@ -3913,224 +3724,6 @@ async fn run_approved_loop(
                         }
                     }
                 },
-                EXTRACT_ANCHOR_TOOL => {
-                    match serde_json::from_str::<ExtractAnchorArgs>(&call.arguments) {
-                        Err(err) => Did::failed(
-                            format!("Invalid extract_subject_anchor arguments: {err}"),
-                            "Invalid cutout arguments",
-                        ),
-                        Ok(args) => {
-                            if args.target_shot_ids.is_empty()
-                                || args.target_shot_ids.iter().any(|t| !state.is_shot_allowed(t))
-                            {
-                                Did::failed(
-                                    "All target_shot_ids for extract_subject_anchor must be in the approved shot scope.",
-                                    "Target shots outside approved scope",
-                                )
-                            } else {
-                                let prep = {
-                                    let _access = vault::admit_root(&project.root).await?;
-                                    project.require_view()?;
-                                    (|| {
-                                    let (live_name, _, tl_opt) = director_chat::current_box_by_id(
-                                        &project, &box_id, &box_name,
-                                    )?;
-                                    let timeline = tl_opt.ok_or_else(|| {
-                                        Error::new(
-                                            Kind::Validation,
-                                            "no_timeline",
-                                            "Video node has no saved timeline.",
-                                        )
-                                    })?;
-                                    let src_shot = timeline.shot(&args.shot_id).cloned().ok_or_else(|| {
-                                        Error::new(
-                                            Kind::Validation,
-                                            "unknown_shot",
-                                            format!("Unknown source shot `{}`.", args.shot_id),
-                                        )
-                                    })?;
-                                    let lock = project.folder.lock()?;
-                                    let film = lock
-                                        .asset(&live_name)
-                                        .and_then(|a| a.films_of(&src_shot.id).first().copied())
-                                        .cloned()
-                                        .ok_or_else(|| {
-                                            Error::new(
-                                                Kind::Validation,
-                                                "no_film",
-                                                format!("Shot `{}` has no rendered film yet.", src_shot.id),
-                                            )
-                                        })?;
-                                    let video_sha = film.files.get("video").cloned().ok_or_else(|| {
-                                        Error::new(
-                                            Kind::Validation,
-                                            "no_video",
-                                            format!("Shot `{}` film has no video file.", src_shot.id),
-                                        )
-                                    })?;
-                                    let fps = timeline.fps.as_f64().max(1.0);
-                                    let offset_frames = film.of_shot.as_ref().map_or(0, |of| of.offset);
-                                    let began = f64::from(offset_frames) / fps;
-                                    let until = f64::from(offset_frames + src_shot.frames) / fps;
-                                    let at_s = args.at_s.unwrap_or(0.0).max(0.0);
-                                    // The second a render of the shot looks from, so that it finds this very picture.
-                                    let frame = FrameSelector::Seconds { at_s }
-                                        .resolve_editorial_frame(src_shot.frames, timeline.fps)
-                                        .map_err(|why| Error::new(Kind::Validation, "timeline_invalid", why.to_string()))?;
-                                    let from = (f64::from(offset_frames + frame) / fps).min(until - cutouts::LEAST_S).max(began);
-                                    with_cutout(timeline.clone(), &src_shot.id, at_s, &args.label, &args.subject, args.place, &args.target_shot_ids)?;
-                                    // H3 looks for them in the shot's words.
-                                    let doc = Doc::load(&project.folder)?;
-                                    let silent = args.target_shot_ids.iter().filter_map(|id| timeline.shot(id)).find(|shot| {
-                                        let others: Vec<&str> = shot.refs.iter().filter_map(|one| one.whom()).map(|(name, _)| name).collect();
-                                        video_timeline::says(&doc.expand_text_mentions(&shot.prompt, &[]), &args.label, &others) == video_timeline::Said::Never
-                                    });
-                                    if let Some(silent) = silent {
-                                        return Err(Error::new(Kind::Validation, "whom_unsaid", format!("Shot `{}` never says `{}`, so H3 wouldn't know where they are in it. Say in its prompt what they do there, by that name, with edit_video_timeline. Then take them over.", silent.id, args.label)));
-                                    }
-                                    let look = json!({
-                                        "looks": format!("{}: {}", args.label, args.subject),
-                                        "place": args.place,
-                                        "from_s": from,
-                                        "until_s": until,
-                                    });
-                                    let cache_key = cutouts::cutout_key(&video_sha, &look);
-                                    let dir = cutouts::cutout_cache_dir(
-                                        &project.folder,
-                                        api.machines.hubs.home(),
-                                    )?;
-                                    let cached = cutouts::find_cached_cutout(&dir, &cache_key)?.is_some();
-                                    Ok::<_, Error>((live_name, src_shot.id, video_sha, at_s, from, until, cached))
-                                    })()
-                                };
-
-                                match prep {
-                                    Err(err) => Did::failed(err.message.clone(), "Cannot extract cutout"),
-                                    Ok((live_name, src_shot_id, video_sha, at_s, from_s, until_s, is_cached)) => {
-                                        if !is_cached && state.searches_used >= state.max_searches() {
-                                            Did::failed(
-                                                format!("All {} searches of this loop are used. Go on without looking for `{}`.", state.max_searches(), args.label),
-                                                "All searches are used",
-                                            )
-                                        } else {
-                                            if !is_cached {
-                                                let _access = vault::admit_root(&project.root).await?;
-                                                project.require_view()?;
-                                                state.searches_used += 1;
-                                                state.in_flight_run_id = None;
-                                                save_state(&project, state)?;
-                                            }
-                                            let (_, cut_on_began) = make_run_began_tracker(&project, &box_id);
-                                            let cut_res = executor
-                                                .extract_cutout(
-                                                    &api,
-                                                    &project,
-                                                    &live_name,
-                                                    &src_shot_id,
-                                                    &video_sha,
-                                                    &args.label,
-                                                    &args.subject,
-                                                    from_s,
-                                                    until_s,
-                                                    args.place,
-                                                    &state.target_on,
-                                                    &state.hub,
-                                                    cancel_rx.clone(),
-                                                    active_run.clone(),
-                                                    cut_on_began,
-                                                )
-                                                .await;
-                                            match cut_res {
-                                                _ if closing(&api, &project) => return Err(closed()),
-                                                Err(err) if err.code == "director_loop_no_ready_machine" => {
-                                                    state.searches_used = state.searches_used.saturating_sub(1);
-                                                    state.in_flight_run_id = None;
-                                                    state.status = DirectorLoopStatus::Paused;
-                                                    state.status_message = ITS_MACHINE_IS_GONE.to_owned();
-                                                    let _access = vault::admit_root(&project.root).await?;
-                                                    if project.require_view().is_ok() {
-                                                        let _ = save_state(&project, state);
-                                                    }
-                                                    halt_loop = true;
-                                                    Did::failed(NO_READY_MACHINE_MSG, NO_READY_MACHINE_MSG)
-                                                }
-                                                Err(err) => {
-                                                    state.in_flight_run_id = None;
-                                                    let _access = vault::admit_root(&project.root).await?;
-                                                    if project.require_view().is_ok() {
-                                                        let _ = save_state(&project, state);
-                                                    }
-                                                    Did::failed(err.message.clone(), "Cutout failed")
-                                                }
-                                                Ok(outcome) => {
-                                                    state.in_flight_run_id = None;
-                                                    if outcome.canceled || *cancel_rx.borrow() {
-                                                        state.status = DirectorLoopStatus::Stopped;
-                                                        state.status_message =
-                                                            "Stopped by user. Starting again requires a new approval."
-                                                                .to_owned();
-                                                        halt_loop = true;
-                                                    }
-                                                    {
-                                                        let _access =
-                                                            vault::admit_root(&project.root).await?;
-                                                        if project.require_view().is_ok() {
-                                                            save_state(&project, state)?;
-                                                        }
-                                                    }
-                                                    if let Some(sha) = outcome.sha256 {
-                                                        // Attach ShotRef::ShotFrame onto target shots under single message_undo_tag.
-                                                        let attached = attach_cutout_refs(
-                                                            &project,
-                                                            &box_id,
-                                                            &live_name,
-                                                            &src_shot_id,
-                                                            at_s,
-                                                            &args.label,
-                                                            &args.subject,
-                                                            args.place,
-                                                            &args.target_shot_ids,
-                                                            &message_undo_tag,
-                                                        )
-                                                        .await;
-                                                        if let Err(why) = attached {
-                                                            Did::failed(why.message.clone(), "Cutout not attached")
-                                                        } else {
-                                                        step_committed_timeline = true;
-                                                        Did {
-                                                            output: json!({
-                                                                "extracted": true,
-                                                                "label": args.label,
-                                                                "from_shot": src_shot_id,
-                                                                "sha256": sha,
-                                                                "cached": outcome.cached,
-                                                                "attached_to": args.target_shot_ids,
-                                                            })
-                                                            .to_string(),
-                                                            said: format!(
-                                                                "Extracted `{}` from shot `{src_shot_id}`",
-                                                                args.label
-                                                            ),
-                                                            ..Did::default()
-                                                        }
-                                                        }
-                                                    } else {
-                                                        Did::failed(
-                                                            outcome.failed_message.unwrap_or_else(
-                                                                || "Cutout not found.".to_owned(),
-                                                            ),
-                                                            "Cutout not found",
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 other => Did::failed(
                     format!("Tool `{other}` is not available in the director loop."),
                     format!("Tool `{other}` not allowed"),
@@ -4161,7 +3754,6 @@ async fn run_approved_loop(
                     if project.require_view().is_ok() {
                         reclaim_watch_frames(
                             &project.folder,
-                            api.machines.hubs.home(),
                             &released,
                             &still_needed,
                         );
@@ -4336,83 +3928,6 @@ async fn fallen_out(project: &Project, box_id: &str, box_name: &str, state: &mut
         save_state(project, state)?;
     }
     Ok(told)
-}
-
-/// `timeline` with whom shot `from_shot_id` shows at `at_s` as a reference of each of `target_shot_ids`; an error if a shot would then wait for itself.
-fn with_cutout(mut tl: Timeline, from_shot_id: &str, at_s: f64, label: &str, subject: &str, place: bool, target_shot_ids: &[String]) -> Result<Timeline, Error> {
-    let new_ref = ShotRef::ShotFrame {
-        shot_id: from_shot_id.to_owned(),
-        selector: FrameSelector::Seconds { at_s },
-        label: Some(label.to_owned()),
-        subject: Some(subject.to_owned()),
-        place,
-    };
-    for target_id in target_shot_ids {
-        let shot = tl.shots.iter_mut().find(|s| name_key(&s.id) == name_key(target_id)).ok_or_else(|| {
-            Error::new(Kind::Validation, "unknown_shot", format!("Unknown target shot `{target_id}`."))
-        })?;
-        shot.refs.retain(|r| !matches!(r, ShotRef::ShotFrame { label: Some(l), subject: Some(_), .. } if name_key(l) == name_key(label)));
-        shot.refs.push(new_ref.clone());
-    }
-    tl.schedule().map_err(|cycle| {
-        Error::new(Kind::Validation, "timeline_cycle", format!("With `{label}` from `{from_shot_id}`, these shots would wait for each other: {}.", cycle.cycle_shots.join(" -> ")))
-    })?;
-    Ok(tl)
-}
-
-/// Attach a `ShotRef::ShotFrame` carrying `(label, subject, place)` onto each `target_shot_id`
-/// under the loop's single `message_undo_tag`, enforcing DAG acyclicity.
-#[allow(clippy::too_many_arguments)]
-async fn attach_cutout_refs(
-    project: &Arc<Project>,
-    box_id: &str,
-    live_name: &str,
-    from_shot_id: &str,
-    at_s: f64,
-    label: &str,
-    subject: &str,
-    place: bool,
-    target_shot_ids: &[String],
-    message_undo_tag: &str,
-) -> Result<(), Error> {
-    let _access = vault::admit_root(&project.root).await?;
-    project.require_view()?;
-    let edit_tags = vec![message_undo_tag.to_owned()];
-    history::as_director(live_name, edit_tags, None, async {
-        project.folder.act(|| {
-            project.folder.edit(|written| {
-                let idx = written
-                    .boxes
-                    .iter()
-                    .position(|b| !box_id.is_empty() && b.id == box_id)
-                    .or_else(|| written.find(live_name))
-                    .ok_or_else(|| {
-                        Error::new(Kind::NotFound, "asset_unknown", "Video node no longer exists.")
-                    })?;
-                let raw = written.boxes[idx].get(VIDEO_TIMELINE).ok_or_else(|| {
-                    Error::new(Kind::Validation, "no_timeline", "Video node has no timeline.")
-                })?;
-                let tl = Timeline::from_value(raw).map_err(|e| {
-                    Error::new(Kind::Validation, "timeline_invalid", e.to_string())
-                })?;
-                if tl.version != TIMELINE_V2 {
-                    return Err(Error::new(
-                        Kind::Validation,
-                        "timeline_v2_required",
-                        "Cutout references require a v2 timeline.",
-                    ));
-                }
-                let tl = with_cutout(tl, from_shot_id, at_s, label, subject, place, target_shot_ids)?;
-                let val = serde_json::to_value(&tl).map_err(|e| {
-                    Error::internal("timeline_serialize", e.to_string())
-                })?;
-                history::set_director_words(&format!("Attach `{label}` from {from_shot_id}"));
-                written.boxes[idx].set(VIDEO_TIMELINE, val);
-                Ok(())
-            })
-        })
-    })
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
