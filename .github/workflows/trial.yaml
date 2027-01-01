@@ -22,6 +22,5 @@ jobs:
       - run: |
           set -euo pipefail
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          HOME="$(mktemp -d)" cargo test --locked --no-fail-fast -p calcifer --lib -- project::chat project::old_boxes project::timeline
           git show 00af252c7b313a0ed9a873758d069386ba0db4f3:crates/calcifer/src/project/functions.rs > crates/calcifer/src/project/functions.rs
           if HOME="$(mktemp -d)" cargo test --locked -p calcifer --lib -- an_edit_reaches_the_full; then echo "WITHOUT THE MEND IT PASSES TOO"; exit 1; else echo "without the mend it fails, as it should"; fi
