@@ -32,7 +32,7 @@ use crate::{
 pub(super) const ABOUT: &str = include_str!("timeline_plan.md");
 /// How far the film may be from the length its person asked for, in seconds.
 const NEAR_S: f64 = 0.5;
-/// How far off it may be, as a part of that length, for its shots to be made to fit.
+/// How far off it may be, as a part of what the call's own shots last, for these to be made to fit.
 const FITS: f64 = 0.35;
 /// How long a new shot is that says nothing of it, in seconds: the page's `SLOT_S`.
 const USUAL_S: f64 = 10.0;
@@ -585,6 +585,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     let (mut expanded, mut ends): (Vec<(String, String)>, Vec<(String, String, String, String)>) = (vec![], vec![]);
     // The shots of this call: the name each has, and its frames in the film.
     let mut set: Vec<(String, Option<u64>)> = vec![];
+    // Those it gives other words: the full text there was is for the old ones.
+    let mut reworded: Vec<String> = vec![];
 
     let is_box = |name: &str| written.get(name).is_some() || shots.iter().any(|shot| name_key(&as_name(&shot.shot)) == name_key(name));
 
@@ -603,23 +605,13 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         };
         let id = there.and_then(|held| held.get("tool")?.as_str()).map_or_else(|| tool.id.clone(), |has| has.trim().to_owned());
         let mut block = Map::new();
-        // What a shot that's there says, `edit` changes, so that nothing goes that somebody typed there.
         let said = there.and_then(|held| held.get(&words.field)?.as_str()).filter(|said| !said.trim().is_empty());
-        let mut stays = false;
         // Given again as they were first written, they lack only what this function has put into them since.
         let plain = |words: &str| without(words, &["pickup", "first_frame", "last_frame"]);
         if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty() && said.is_none_or(|said| plain(said) != plain(prompt))) {
-            let own = || history::last_by(folder, &name, Some(&words.field)).is_some_and(|by| by.via == history::CHAT);
-            match said {
-                // Its own words, which no full text stands for or a new one comes with: what they follow and begin on is kept.
-                Some(said) if own() && (shot.expanded.is_some() || !in_full(there)) => drop(block.insert(words.field.clone(), with_slots(prompt, said).into())),
-                Some(_) if own() => notes.push(format!("{name}'s words stay as they are, as its full text is written for them. edit changes them.")),
-                Some(_) => {
-                    notes.push(format!("{name}'s words stay as they are: the person changed them. Read them with read_box, and give its `expanded` for them, without a `prompt`."));
-                    stays = true;
-                }
-                None => drop(block.insert(words.field.clone(), prompt.into())),
-            }
+            // Other words, and still what it goes on from, begins on and ends on.
+            block.insert(words.field.clone(), with_slots(prompt, said.unwrap_or_default()).into());
+            reworded.push(name.clone());
         }
         let mut before_name = None;
         if let Some(follows) = shot.follows {
@@ -704,7 +696,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
             did.push(name.clone());
         }
         let mut node = Map::from_iter([(id, Value::Object(block))]);
-        if let Some(full) = shot.expanded.as_deref().map(str::trim).filter(|full| !full.is_empty() && !stays) {
+        if let Some(full) = shot.expanded.as_deref().map(str::trim).filter(|full| !full.is_empty()) {
             expanded.push((name.clone(), full.to_owned()));
         }
         if there.is_some() {
@@ -829,7 +821,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     {
         // Models can't add up: nearly right, the shots of this call are made to fit, each by the same part.
         let ours: f64 = after.iter().filter_map(|clip| of_call(shows(clip))?.1).sum::<u64>() as f64 / fps;
-        if fit == 1.0 && wrongs.is_empty() && ours > 0.0 && (length - want).abs() <= want * FITS {
+        if fit == 1.0 && wrongs.is_empty() && ours > 0.0 && (length - want).abs() <= ours * FITS {
             // One that's as long as its model makes stays so, and the others take its part.
             let (mut fit, mut last) = ((ours + want - length) / ours, None);
             for _ in 0..6 {
@@ -901,7 +893,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     }
     // Which shots have still to be written in full.
     if !set.is_empty() {
-        let full = |name: &str| expanded.iter().any(|(held, ..)| name_key(held) == name_key(name)) || in_full(written.get(name));
+        let full = |name: &str| expanded.iter().any(|(held, ..)| name_key(held) == name_key(name)) || in_full(written.get(name)) && !reworded.iter().any(|one| name_key(one) == name_key(name));
         let shot = |name: &str| nodes.contains_key(name) || written.get(name).is_some_and(|held| held.get("tool").is_some() && kind_of(held, lock, folder) == "video");
         let left: Vec<&str> = played.iter().map(String::as_str).filter(|name| shot(name) && !full(name)).collect();
         if !left.is_empty() {
