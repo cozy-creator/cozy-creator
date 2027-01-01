@@ -26,6 +26,8 @@ const SHIFT: f64 = 7.0;
 const GUIDANCE: [f32; 2] = [5.0, 7.0];
 const SAMPLE_RATE: u32 = 44_100;
 const MAX_WORDS: u32 = 7000;
+/// The maker reads the words after this block of Qwen3.5's 64, counted from 0, without the norm at its end (`skip_layer = 2`).
+const READ_AFTER: u32 = 61;
 const NOT_WANTED: &str = include_str!("../assets/not_wanted.txt");
 
 /// The decoder's tiles: pixels along the side and how many of them two tiles share; latent frames that each adds and shares. With three
@@ -57,7 +59,7 @@ fn wrong(why: impl std::fmt::Display) -> AuthorError {
 
 /// `[1, words, 5120]`
 async fn read<'r>(req: &mut Request<'r>, text: &str) -> Result<Tensor<'r>> {
-    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail);
+    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_taps(Taps::layers([READ_AFTER], LayerPack::Concat)).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail);
     Ok(req.encode_text(TEXT_ENCODER, &spec).await?.hidden)
 }
 
