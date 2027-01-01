@@ -37,7 +37,8 @@ const SOUNDS: (usize, usize) = (128, 16);
 
 #[entrypoint(package = "_/magi-2-preview")]
 async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<Video> {
-    let Plan { clip, seed } = req.prepared::<Plan>().cloned().ok_or_else(|| wrong("it wasn't prepared"))?;
+    let plan = req.prepared::<Plan>().ok_or_else(|| wrong("it wasn't prepared"))?;
+    let Plan { clip, seed } = *plan;
     req.set_output_meta("prompt", serde_json::json!(input.prompt.text.trim()));
     req.stage("reading the prompt");
     let words = [read(req, &caption::compact(&input.prompt.text)).await?, read(req, NOT_WANTED.trim()).await?];
@@ -71,7 +72,7 @@ pub(crate) fn schedule() -> (Vec<f32>, Vec<f32>) {
 }
 
 /// Picture, then sound, row after row.
-async fn denoised(req: &mut Request<'_>, clip: Rows, words: &[Tensor<'_>; 2], seed: u64) -> Result<Vec<f32>> {
+async fn denoised<'r>(req: &mut Request<'r>, clip: Rows, words: &[Tensor<'r>; 2], seed: u64) -> Result<Vec<f32>> {
     let c: TransformerConfig = req.config(TRANSFORMER)?;
     let [pictures, sounds, _] = clip.by_kind();
     let (of_picture, of_sound) = (pictures * c.channels[0], sounds * c.channels[1]);
@@ -85,10 +86,10 @@ async fn denoised(req: &mut Request<'_>, clip: Rows, words: &[Tensor<'_>; 2], se
     let x = req.noise(&NoiseStream::new(Rng::TorchCpu, seed, 0).next(&[1, of_picture + of_sound], DType::F32))?;
     let (left, told) = schedule();
     let sampler = Sampler::new(SamplerKind::UniPc { order: 2, bh2: true }, Grid::sigmas(left, SigmaSpace::Flow)?, PredictionKind::Velocity)?.with_table("told", told)?;
-    let heads = Attn::new(c.heads(), c.kv_heads, c.head_dim);
     let made = req
         .sample(x, &sampler, &inputs, |ops, x, step, i| {
             let o = ops.slot(TRANSFORMER)?;
+            let heads = Attn::new(c.heads(), c.kv_heads, c.head_dim);
             let picture = o.reshape(o.slice(x, 1, 0, of_picture)?, [1, pictures, c.channels[0]])?;
             let sound = o.reshape(o.slice(x, 1, of_picture, of_sound)?, [1, sounds, c.channels[1]])?;
             let branch = |n: usize| -> Result<Branch<'_>> {
