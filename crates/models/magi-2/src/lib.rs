@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-mod caption;
+pub mod caption;
 mod config;
-mod generate;
+pub mod generate;
 pub mod model;
 mod package;
 pub mod picture;

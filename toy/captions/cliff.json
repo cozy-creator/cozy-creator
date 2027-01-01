@@ -1,0 +1,126 @@
+{
+ "global_layer": {
+  "context": "A wide aerial shot of a runner on a grassy cliff above the sea at noon.",
+  "description": "A woman runs along the cliff path while waves break far below and gulls glide past.",
+  "aesthetics": {
+   "style": "nature film",
+   "contrast": "moderate",
+   "saturation": "clean and natural",
+   "color_scheme": "bright green grass, white chalk, deep blue sea",
+   "mood_atmosphere": "open and free"
+  },
+  "audio_baseline": {
+   "ambience": "wind, distant surf, gulls"
+  },
+  "video_metadata": {
+   "duration": 10.0,
+   "aspect_ratio": "16:9"
+  },
+  "lighting_baseline": {
+   "conditions": "full midday sun with small clouds",
+   "direction": "from above and behind the camera",
+   "shadows": "short and crisp"
+  },
+  "environment_baseline": {
+   "background_setting": "a chalk cliff with short grass, a narrow path and open sea to the horizon"
+  },
+  "alive_subjects_static": [
+   {
+    "subject_id": "<subject 1>",
+    "description": "a runner",
+    "position": "center, small in the frame",
+    "orientation": "seen from behind and above",
+    "visual_attributes": {
+     "gender": "female",
+     "ethnicity": "South Asian",
+     "age_group": "late twenties",
+     "facial_features": "long black hair in a braid",
+     "clothing": "an orange running jacket and black tights"
+    }
+   }
+  ],
+  "camera_cinematography": {
+   "overall_camera_style": "a drone following from behind, then passing overhead",
+   "default_depth_of_field": "deep, everything sharp",
+   "lens_focal_length": "24mm"
+  }
+ },
+ "dynamic_layer": {
+  "timeline_segments": [
+   {
+    "segment_basic_info": {
+     "timestamp_range": "00:00.0-00:05.0",
+     "segment_description": "The runner moves along the path at an even pace, the drone following behind her.",
+     "active_background": "waves run toward the cliff and break in white lines",
+     "camera_delta": {
+      "focus": "the runner",
+      "camera_movement": {
+       "type": "tracking",
+       "direction": "forward behind her",
+       "intensity": "steady"
+      }
+     }
+    },
+    "alive_subjects": [
+     {
+      "subject_id": "<subject 1>",
+      "timestamp": "00:00.0-00:05.0",
+      "action": {
+       "primary_action": "running along the path",
+       "body_configuration": "upright, arms bent",
+       "motion_detail": "even strides, the braid swings from side to side",
+       "interaction": "none",
+       "facial_expression": "not visible"
+      }
+     }
+    ],
+    "audio": {
+     "dialogue_lines": [],
+     "special_audio_events": [
+      {
+       "timestamp": "00:03.0",
+       "sound_description": "a gull cries"
+      }
+     ]
+    }
+   },
+   {
+    "segment_basic_info": {
+     "timestamp_range": "00:05.0-00:10.0",
+     "segment_description": "The drone climbs over her and out past the edge, and the whole white cliff and the sea open up.",
+     "active_background": "cloud shadows slide over the water, three gulls glide through the frame",
+     "camera_delta": {
+      "focus": "the cliff and the horizon",
+      "camera_movement": {
+       "type": "crane",
+       "direction": "up and forward over the edge",
+       "intensity": "smooth, growing"
+      }
+     }
+    },
+    "alive_subjects": [
+     {
+      "subject_id": "<subject 1>",
+      "timestamp": "00:05.0-00:10.0",
+      "action": {
+       "primary_action": "running on",
+       "body_configuration": "upright, arms bent",
+       "motion_detail": "gets smaller below the camera",
+       "interaction": "none",
+       "facial_expression": "not visible"
+      }
+     }
+    ],
+    "audio": {
+     "dialogue_lines": [],
+     "special_audio_events": [
+      {
+       "timestamp": "00:07.5",
+       "sound_description": "the surf grows louder"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

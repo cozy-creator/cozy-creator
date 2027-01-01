@@ -1,0 +1,46 @@
+//! On the check branch only: words <store> <local/name> <out> <prompt file>...: what the package would read, on the processor. Writes <out>/<n>.f32 [words, width]; 0 is what isn't wanted.
+use std::future::{Future, IntoFuture};
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use magi_2::{caption, generate};
+use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, RequestSpec};
+use strassen::prelude::*;
+use strassen::{Engine, HardwareBudget, SmArch};
+use strassen_model::native_llm::mount_cozytensors_llm_into_store;
+
+fn block_on<F: IntoFuture>(future: F) -> F::Output {
+    let mut future = pin!(future.into_future());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return value;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    qwen_lm::register_global_architectures();
+    let store = tensorfs::store::ReadOnlyStore::open(&args[1]).unwrap();
+    let header = store.get_ref(&args[2]).unwrap().expect("no model of that name").checkpoints.last().expect("no checkpoint").clone();
+    let checkpoint = Arc::new(store.at_checkpoint(&header).or_else(|_| store.checkpoint(&header)).unwrap());
+    let weights = Arc::new(CheckpointWeightStore::new());
+    let mounted = mount_cozytensors_llm_into_store(&weights, "text_encoder", &checkpoint, None, true).unwrap();
+    let after = mounted.declared_layers as u32 - 3;
+    println!("{} layers, {} kept, read after block {after}, width {}", mounted.declared_layers, mounted.retained_layers, mounted.hidden_size);
+    let asked = std::iter::once(generate::NOT_WANTED.trim().to_owned()).chain(args[4..].iter().map(|f| caption::compact(std::fs::read_to_string(f).unwrap().trim())));
+    for (n, text) in asked.enumerate() {
+        std::fs::write(format!("{}/{n}.txt", args[3]), &text).unwrap();
+        let budget = HardwareBudget { usable_vram_bytes: 40 << 30, vram_cap_bytes: None, steps: 1 };
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), RequestSpec::new(1, OperationId::new("magi-2", "words"), budget));
+        session.rebind_weights(Arc::clone(&weights));
+        let mut host = SessionRequestHost::new(&mut session).with_resolver(weights.as_ref()).with_slot_config_json("text_encoder", mounted.config_json.clone()).with_tokenizer("text_encoder", mounted.tokenizer.clone());
+        let began = std::time::Instant::now();
+        let read = with_request(&mut host, |req| block_on(generate::words(req, &text, after))).unwrap();
+        println!("OURS {n}: {} words, {:.0} s", read.len() / mounted.hidden_size, began.elapsed().as_secs_f32());
+        std::fs::write(format!("{}/{n}.f32", args[3]), read.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    }
+}
