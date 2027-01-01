@@ -177,7 +177,7 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
             let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
             super::shots_before(&doc, &lock, &doc.stand(&lock), doc.find(name).unwrap())
         };
-        assert!(told(&film, "Pier").unwrap().starts_with("Quay: <Ines> stands at the left end") && !sent.to_string().contains("red scarf"), "{sent}");
+        assert!(told(&film, "Pier").unwrap().starts_with("Quay (the shot before the cut): <Ines> stands at the left end") && !sent.to_string().contains("red scarf"), "{sent}");
         film.makes(5).await;
         film.is_over().await;
         // One that begins on a picture of its own gets no frame, which would pull it back. Its writer has the notes all the same.

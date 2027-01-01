@@ -236,19 +236,30 @@ pub(super) struct Before {
     words: String,
 }
 
+/// How a shot hangs on the one that `said` names: after a cut, going on from it, or beginning on its last picture. None: it only shows it.
+fn hangs(said: &str) -> Option<&'static str> {
+    let read = graph::mention(said)?;
+    match read.slot_key()?.as_str() {
+        graph::AFTER => Some("the shot before the cut"),
+        "pickup" => Some("this shot goes on from it without a cut"),
+        "first_frame" if read.span.is_some() => Some("this shot begins on its last picture"),
+        _ => None,
+    }
+}
+
 /// What the shots that box `i` comes after really showed, each under its name. None: it comes after none, or nobody has looked.
 pub(crate) fn shots_before(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Option<String> {
-    let after = |said: &String| graph::mention(said).filter(|read| read.comes_after()).and_then(|_| doc.mentioned(i, said));
-    let notes = doc.effective_mentions_of(i).iter().filter_map(after).filter_map(|(j, number)| {
+    let notes = doc.effective_mentions_of(i).iter().filter_map(|said| {
+        let (hangs, (j, number)) = (hangs(said)?, doc.mentioned(i, said)?);
         let notes = take(doc, lock, stand, j, number)?.1.notes().filter(|notes| !notes.trim().is_empty())?;
-        Some(format!("{}: {}", doc.assets[j].name, notes.trim()))
+        Some(format!("{} ({hangs}): {}", doc.assets[j].name, notes.trim()))
     }).collect::<Vec<_>>();
     (!notes.is_empty()).then(|| notes.join("\n\n"))
 }
 
 /// Whether somebody has looked over a take that box `i` comes after.
 pub(super) fn seen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> bool {
-    let after = |said: &String| graph::mention(said).filter(|read| read.comes_after()).and_then(|_| doc.mentioned(i, said));
+    let after = |said: &String| hangs(said).and_then(|_| doc.mentioned(i, said));
     doc.effective_mentions_of(i).iter().filter_map(after).any(|(j, number)| take(doc, lock, stand, j, number).is_some_and(|(_, version)| version.notes().is_some()))
 }
 
@@ -256,7 +267,7 @@ pub(super) fn seen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> bool
 pub(super) fn unseen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Vec<Before> {
     let mut all: Vec<Before> = vec![];
     for said in doc.effective_mentions_of(i) {
-        if !graph::mention(&said).is_some_and(|read| read.comes_after()) { continue }
+        if hangs(&said).is_none() { continue }
         let Some((j, number)) = doc.mentioned(i, &said) else { continue };
         let Some((held, version)) = take(doc, lock, stand, j, number) else { continue };
         let Some(film) = version.files.get("video").filter(|_| version.notes().is_none()) else { continue };
