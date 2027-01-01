@@ -424,6 +424,9 @@ pub fn for_plain_text(package: &str, guide: String) -> String {
 /// How the assistant names a picture in a prompt, in place of what the rewriter reads of its assets.
 const BOXES: &str = "- **Pictures:** Write a box's name where its picture is meant, with what is taken from it (`the woman in <Mara>`). The model is given that picture, and its own label takes the name's place, so never write a label yourself (`image 1`, `<Picture 1>`, `<image1>`). The short prompt names every box that the full one does. To change a picture in place, the short prompt says `<edit:Kitchen>`: what isn't named in the change stays.";
 
+/// What the short prompt beside a full one is for.
+const SHORT: &str = "The short prompt is what the person reads: two or three sentences in their language, such as `<Mara> and <Kenji> have breakfast in <Kitchen>. She pours him coffee.` It names every person, place, picture and shot it hangs on and says what happens, with all that the person asked for. It's longer only where they wrote in detail themselves. What you add, as how it's framed and lit, who sits where and what else lies around, stands in the full prompt alone.";
+
 /// `guide` without what only the rewriter is asked: the request it gets, the object it answers with, which pictures it picks and what it sets.
 fn for_the_assistant(guide: &str) -> String {
     let (intro, _) = guide.split_once("\n## ").unwrap_or((guide, ""));
@@ -431,7 +434,7 @@ fn for_the_assistant(guide: &str) -> String {
         Some((_, form)) => Some(format!("The full prompt is {form}")),
         None => line.split_once("}`. ").map(|(_, form)| format!("The full prompt is plain text. {form}")),
     });
-    let mut kept = vec![form.unwrap_or_default()];
+    let mut kept = vec![form.unwrap_or_default(), String::new(), SHORT.to_owned()];
     // Sheets of a Character that no box has by these names, with the lines below it.
     let mut views = false;
     for section in guide.split("\n## ").skip(1).filter(|section| !["Parameter Inference Rules", "Example Output"].iter().any(|own| section.starts_with(own))) {
