@@ -933,8 +933,9 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
                     r.prompt_ref.name
                 ));
             }
-            // A file that came before under another name is that one: both names mean it, and it's attached once.
-            let same = |other: &ParsedPromptRef| other.input.kind == r.input.kind && other.input.source.is_file_of(&r.input.source);
+            // A file that came before under another name is that one: both names mean it, and it's attached once. A sound that's heard and the same
+            // one as somebody's voice are two.
+            let same = |other: &ParsedPromptRef| other.input.kind == r.input.kind && other.input.lends_voice == r.input.lends_voice && other.input.source.is_file_of(&r.input.source);
             let mut pr = r.prompt_ref.clone().with_source_index(plan.parsed_refs.iter().position(same).unwrap_or(idx));
             if r.prompt_ref.kind == PromptReferenceKind::Video {
                 // On plate edits with an audio-bearing plate, do not auto-enable an auxiliary
@@ -2990,6 +2991,21 @@ mod tests {
         let twice = asked(json!([clip("Walk", false), clip("Walk_copy", true)]), "As in <Walk>, with the steps of <Walk_copy>.");
         assert_eq!((twice.references.len(), twice.references[0].has_audio), (1, Some(true)));
         assert!(!twice.effective_prompt.contains("<Video 2>"), "{}", twice.effective_prompt);
+        // One voice for two people goes once. The same file as the song that's heard goes beside it.
+        let sound = |name: &str, owner: Option<&str>| json!({ "key": name, "type": "audio", "file": "sound", "voice_owner": owner });
+        let people = || vec![found("Mara", "a tall woman in a red coat", "frame"), found("Joe", "a boy with a cap", "other")];
+        let heard = |sounds: [Value; 2]| {
+            let req = asked(Value::Array(people().into_iter().chain(sounds).collect()), "<Mara> and <Joe> sing <song>.");
+            let voices: Vec<bool> = req.references.iter().filter(|one| one.kind == RefKind::Audio).map(|one| one.lends_voice).collect();
+            (voices, req.effective_prompt)
+        };
+        let (voices, told) = heard([sound("low", Some("Mara")), sound("lower", Some("Joe"))]);
+        assert!(voices == [true] && !told.contains("<Audio 2>"), "{voices:?} {told}");
+        for sounds in [[sound("low", Some("Mara")), sound("song", None)], [sound("song", None), sound("low", Some("Mara"))]] {
+            let (mut voices, told) = heard(sounds);
+            voices.sort();
+            assert!(voices == [false, true] && told.contains("<Audio 2>"), "{voices:?} {told}");
+        }
     }
 
     /// One turn, pinned to its picture at both ends, under its caption alone. Its sound is computed with it: without that the picture is another.

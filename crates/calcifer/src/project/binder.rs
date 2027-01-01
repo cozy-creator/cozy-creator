@@ -190,7 +190,8 @@ struct PromptBindState {
     said: Vec<String>,
     nothing: Vec<String>,
     missing_keys: BTreeSet<String>,
-    /// Its model knows pictures by their numbers (`labels::by_number`): a file that's there already is that reference, whatever it's called here.
+    /// Its model knows pictures by their numbers (`labels::by_number`), and the words don't count them themselves: a file that's there already is that
+    /// reference, whatever it's called here.
     by_number: bool,
 }
 
@@ -906,6 +907,17 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
             Type::Prompt(spec) => Some(spec),
             _ => None,
         });
+    // What a file goes by where it's sent once (`PromptBindState::attach`): the rewriter's list has it by that name alone.
+    let mut names: HashMap<(String, String), String> = HashMap::new();
+    let part = |mention: &graph::Mention| format!("{:?}", mention.span);
+    let once = prompt_spec.is_some_and(|spec| labels::by_number(spec) && !labels::counts(spec, &expanded));
+    for mention in mentions(&expanded).into_iter().filter(|_| once).filter_map(|inner| binder.mention_of(inner)) {
+        let Some(asset) = binder.box_of(&mention).map(|j| &call.doc.assets[j]).filter(|asset| asset.character().is_some()) else { continue };
+        let Ok(take) = asset.character_reference(&mention, call.lock) else { continue };
+        let group = character::group_of(&asset.name, &mention, take.look);
+        names.entry((take.face.clone(), part(&mention))).or_insert_with(|| format!("{group}.face"));
+        if let Some(body) = &take.body { names.entry((body.clone(), part(&mention))).or_insert_with(|| format!("{group}.body")); }
+    }
     let tokens = tokenize_prompt_mentions(&expanded, &mut |inner| {
         if binder.tag(inner) {
             return PromptAction::Keep;
@@ -952,6 +964,12 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
                 return PromptAction::Keep;
             }
             return PromptAction::Strip;
+        }
+        if once && (mention.role.is_reference() || mention.is_edit()) && let Some(named) = binder.found(&mention).flatten().filter(|named| named.kind != TEXT) {
+            let name = names.entry((named.file.clone(), part(&mention))).or_insert_with(|| named.key.clone());
+            if canonical_media_key(name) != canonical_media_key(&named.key) {
+                return PromptAction::Words(format!("<{}{name}>", mention.written_prefix()));
+            }
         }
         if name_key(mention.name) == SELF
             && let Some(j) = binder.box_of(&mention)
@@ -2059,7 +2077,7 @@ impl<'a> Binder<'a> {
             said: vec![],
             nothing: vec![],
             missing_keys: BTreeSet::new(),
-            by_number: labels::by_number(spec),
+            by_number: labels::by_number(spec) && ![Some(text), carried].into_iter().flatten().any(|text| labels::counts(spec, text)),
         };
         let is_primary = primary_prompt_field(self.call.callable) == Some(at);
         let form = prompt_form_for_package(self.call.package);
@@ -3769,6 +3787,21 @@ mod tests {
             files.sort();
             (prompt["text"].as_str().unwrap().to_owned(), files)
         };
+        // The rewriter reads only names that its list has.
+        for (prompt, told) in [("<hero> beside <hero_copy>", "<hero> beside <hero>"), ("As in <portrait>, <Alice> smiles.", "As in <Alice.face>, <Alice> smiles.")] {
+            let builtin = api::builtins::find("qwen-image-2").unwrap();
+            let interface = builtin.interface();
+            let callable = interface.callables.iter().find(|callable| callable.name == "image").unwrap();
+            let fields = Map::from_iter([("prompt".to_owned(), json!(prompt))]);
+            let (bundle, _) = crate::enhance::compile_project_bundle(&Call {
+                name: "shot", tool: "qwen-image-2", package: builtin.package, title: builtin.spec.title, callable, fields: &fields, reserved: &[], doc: &doc, own: None, lock: &lock,
+                stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
+            }, &[]).unwrap().unwrap();
+            assert_eq!(bundle.human_prompt, told);
+            for name in mentions(told) {
+                assert!(bundle.find_asset(name).is_some() || !bundle.group_assets(name).is_empty(), "{name}: {:?}", bundle.selectable_asset_ids());
+            }
+        }
         for (model, label) in [("qwen-image-2", "<image1>"), ("flux.3-klein", "image 1")] {
             for prompt in ["<Alice> smiles as in <portrait>.", "As in <portrait>, <Alice> smiles."] {
                 let (text, files) = sent(model, "image", prompt);
@@ -3777,6 +3810,9 @@ mod tests {
             }
         }
         assert_eq!(sent("orbit", "orbit", "<hero>, and <hero_copy>").1, [hash('c')]);
+        // Who counts the pictures themselves counts each name.
+        let (text, files) = sent("flux.3-klein", "image", "<hero>, <hero_copy> and <portrait>. The coat is from image 3.");
+        assert_eq!((text.as_str(), files.len()), ("image 1, image 2 and image 3. The coat is from image 3.", 3));
     }
 
     /// Orbit turns around one picture. A Character is two, so it's refused with the reason, not turned around as its face sheet alone. A second

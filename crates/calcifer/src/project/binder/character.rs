@@ -19,6 +19,14 @@ pub(super) struct Subject {
 /// Said where a rewrite can't be used because its people can't be told apart.
 pub(super) const WHO_IS_WHO: &str = "Your prompt went out as you wrote it: the rewrite didn't say clearly which Character is who. \"Refresh\" at the enhanced prompt asks for a new one.";
 
+/// What the sheets of box `name`'s `look` go by together.
+pub(super) fn group_of(name: &str, mention: &graph::Mention<'_>, look: &str) -> String {
+    match mention.part {
+        Some(part) if look != "default" => format!("{name}.{part}"),
+        _ => name.to_owned(),
+    }
+}
+
 impl Subject {
     fn token(&self) -> String {
         // Cannot collide with an authored reference (project names exclude '@').
@@ -53,10 +61,7 @@ impl Binder<'_> {
             }
         }
         self.selected_looks.insert(j, (take.look.to_owned(), face_only));
-        let group = match mention.part {
-            Some(part) if take.look != "default" => format!("{}.{part}", asset.name),
-            _ => asset.name.clone(),
-        };
+        let group = group_of(&asset.name, mention, take.look);
         let mut add = |sheet: &str, hash: &str, description: &str| -> Result<String, String> {
             if self.call.gone.contains(hash) {
                 return Err(format!(

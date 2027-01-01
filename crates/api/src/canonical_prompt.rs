@@ -298,8 +298,7 @@ fn contains_word_ci(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// `image 2` in words: `second image`.
-pub fn ordinal_image_alias(label: &str) -> Option<&'static str> {
+fn ordinal_image_alias(label: &str) -> Option<&'static str> {
     let mut parts = label.split_ascii_whitespace();
     let prefix = parts.next()?;
     let num = parts.next()?;

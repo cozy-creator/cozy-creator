@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use api::{
-    canonical_prompt::{contains_media_label, ordinal_image_alias},
+    canonical_prompt::contains_media_label,
     interface::{PromptSpec, Struct, Type},
 };
 use serde_json::{Map, Value, json};
@@ -23,7 +23,7 @@ pub fn settle(schema: &Struct, sent: &mut Map<String, Value>, content: &dyn Fn(&
         let request = Value::Object(sent.clone());
         each(&field.ty, &mut value, &mut |spec, prompt| {
             respell(prompt);
-            attach_once(spec, schema, &request, prompt, content);
+            attach_once(spec, prompt, content);
             label(spec, schema, &request, prompt);
         });
         sent.insert(field.name.clone(), value);
@@ -124,9 +124,9 @@ pub fn joins(held: &mut Value, one: &Value) {
     }
 }
 
-/// Each file among `prompt`'s references once, as a picture sent twice only costs its model time (Paul, 2027-01-01). Every name of it, and every
-/// label that stands in the words already, means the one that's left.
-fn attach_once(spec: &PromptSpec, schema: &Struct, request: &Value, prompt: &mut Value, content: &dyn Fn(&str) -> String) {
+/// Each file among `prompt`'s references once, as a picture sent twice only costs its model time (Paul, 2027-01-01). Every name of it means the
+/// one that's left. Words that count the pictures themselves are for the order given, so that request stays as it is.
+fn attach_once(spec: &PromptSpec, prompt: &mut Value, content: &dyn Fn(&str) -> String) {
     let all = references(prompt);
     let (mut kept, mut place): (Vec<Value>, Vec<usize>) = (vec![], vec![]);
     for one in all.iter().filter(|_| by_number(spec)) {
@@ -137,46 +137,44 @@ fn attach_once(spec: &PromptSpec, schema: &Struct, request: &Value, prompt: &mut
         }
         place.push(at.unwrap_or(kept.len() - 1));
     }
-    if place.len() == kept.len() {
+    let text = prompt.get("text").and_then(Value::as_str).unwrap_or_default();
+    if place.len() == kept.len() || counts(spec, text) {
         return;
     }
-    let label = |references: &[Value], idx: usize| render(spec, schema, request, references, idx, "", false);
     let key = |one: &Value| one.get("key").and_then(Value::as_str).unwrap_or_default().to_owned();
-    if let Some(text) = prompt.get("text").and_then(Value::as_str) {
-        let mut labels: Vec<(String, String)> = place.iter().enumerate().map(|(was, &is)| (label(&all, was), label(&kept, is))).collect();
-        let in_words: Vec<(String, String)> = labels.iter().filter_map(|(was, is)| Some((ordinal_image_alias(was)?.into(), ordinal_image_alias(is)?.into()))).collect();
-        labels.extend(in_words);
-        let keys: HashMap<String, String> = place.iter().enumerate().map(|(was, &is)| (name_key(&key(&all[was])), key(&kept[is]))).collect();
-        prompt["text"] = json!(renamed(text, &labels, &keys));
-    }
+    let names = place.iter().enumerate().map(|(was, &is)| (name_key(&key(&all[was])), key(&kept[is]))).collect();
+    let text = renamed(text, &names);
+    prompt["text"] = json!(text);
     prompt["references"] = Value::Array(kept);
 }
 
-/// `text` with each of `labels` by its new one, all at once, as `image 3` may become `image 2` while that becomes `image 1`, and each name by the
-/// one that `keys` has for it.
-fn renamed(text: &str, labels: &[(String, String)], keys: &HashMap<String, String>) -> String {
-    let (mut out, mut at) = (String::with_capacity(text.len()), 0);
-    while let Some(next) = text[at..].chars().next() {
-        let in_word = text[..at].chars().next_back().is_some_and(char::is_alphanumeric);
-        let stands = |label: &str| {
-            let ends = at + label.len();
-            !label.is_empty() && text.get(at..ends).is_some_and(|said| said.eq_ignore_ascii_case(label))
-                && (label.starts_with('<') || !in_word && !text[ends..].starts_with(char::is_alphanumeric))
-        };
-        let (new, len) = if let Some((was, is)) = labels.iter().find(|(was, _)| stands(was)) {
-            (is.clone(), was.len())
-        } else if let Some(inner) = text[at..].strip_prefix('<').and_then(|rest| rest.split_once('>')).map(|(inner, _)| inner)
-            && let (role, name) = inner.split_once(':').filter(|(role, _)| role.eq_ignore_ascii_case("edit")).unwrap_or(("", inner))
-            && let Some(key) = keys.get(&name_key(name)).filter(|key| name_key(key) != name_key(name))
-        {
-            (if role.is_empty() { format!("<{key}>") } else { format!("<{role}:{key}>") }, inner.len() + 2)
-        } else {
-            (next.to_string(), next.len_utf8())
-        };
-        out.push_str(&new);
-        at += len;
+/// Whether `text` counts `spec`'s pictures itself: `image 3`, `images 1 and 2`, `the second image`.
+pub fn counts(spec: &PromptSpec, text: &str) -> bool {
+    let text = text.to_lowercase();
+    spec.labels.iter().any(|rule| {
+        let label = |n: usize| rule.template.to_lowercase().replace("{n}", &n.to_string()).replace("{i}", &n.to_string());
+        let word: String = rule.template.split('{').next().unwrap_or_default().chars().filter(|c| c.is_alphabetic()).collect::<String>().to_lowercase();
+        let numbered = |after: &str| after.strip_prefix('s').unwrap_or(after).trim_start_matches([' ', '_', '#']).starts_with(|c: char| c.is_ascii_digit());
+        (1..=10).any(|n| contains_media_label(&text, &label(n))) || !word.is_empty() && text.match_indices(&word).any(|(at, _)| numbered(&text[at + word.len()..]))
+    })
+}
+
+/// `text` with each name by the one that `names` has for it.
+fn renamed(text: &str, names: &HashMap<String, String>) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let inner = after.find(['<', '>', '\n']).filter(|&end| after.as_bytes()[end] == b'>').map(|end| &after[..end]);
+        out.push_str(&rest[..=open]);
+        rest = after;
+        let Some(inner) = inner else { continue };
+        let (role, name) = inner.split_once(':').filter(|(role, _)| role.eq_ignore_ascii_case("edit")).map_or(("", inner), |(role, name)| (&inner[..=role.len()], name));
+        if let Some(kept) = names.get(&name_key(name)).filter(|kept| name_key(kept) != name_key(name)) {
+            out.push_str(&format!("{role}{kept}"));
+            rest = &after[inner.len()..];
+        }
     }
-    out
+    out + rest
 }
 
 /// Where `prompt`'s words name one of its references (`<hero>`, `<edit:hero>`), its label goes, and the edited one comes first. A label that
@@ -353,9 +351,10 @@ mod tests {
         let three = || json!([{"key": "Ana", "file": a}, {"key": "Big_Ana", "file": same}, {"key": "Hat", "file": b}]);
         for (text, references, told, files) in [
             ("<Ana> and <big-ana> wear <Hat>.", three(), "image 1 and image 1 wear image 2.", "sha256:aa sha256:bb"),
-            // The caller's own numbers.
-            ("Image 2 wears image 3, image 1 doesn't; image 30 is a word.", three(), "image 1 wears image 2, image 1 doesn't; image 30 is a word.", "sha256:aa sha256:bb"),
-            ("The second image wears the third image.", three(), "The first image wears the second image.", "sha256:aa sha256:bb"),
+            // Words that count are for the order given.
+            ("The hat from image 3 on the women in images 1 and 2.", three(), "The hat from image 3 on the women in images 1 and 2.", "sha256:aa copy sha256:bb"),
+            ("The women in images 1 and 2.", three(), "The women in images 1 and 2.", "sha256:aa copy sha256:bb"),
+            ("The second image wears the third.", three(), "The second image wears the third.", "sha256:aa copy sha256:bb"),
             ("<Hat> on <edit:Big_Ana>, as <Ana>.", three(), "image 2 on image 1, as image 1.", "sha256:aa sha256:bb"),
             ("<Ana> left and <Big_Ana> right.", json!([{"key": "Ana", "file": a, "box": [0, 0, 1, 1]}, {"key": "Big_Ana", "file": same, "box": [1, 0, 1, 1]}]), "image 1 left and image 2 right.", "sha256:aa copy"),
         ] {
