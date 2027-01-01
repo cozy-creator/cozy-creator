@@ -31,6 +31,8 @@ with torch.no_grad():
         if end == 16: break
     d = ((theirs.clamp(-1, 1) - windows.clamp(-1, 1)) / 2).pow(2).mean((0, 1, 3, 4)); jump = lambda v: ((v[:, :, 1:] - v[:, :, :-1]) / 2).pow(2).mean((0, 1, 3, 4)).sqrt() * 255
     print("DECODERS our windows beside theirs, PSNR a frame:", " ".join(f"{float(-10 * torch.log10(x.clamp_min(1e-12))):.0f}" for x in d))
+    whole = student.decoder(z, is_first_chunk=True); far = lambda v: " ".join(f"{float(-10 * torch.log10((((v.clamp(-1, 1) - whole.clamp(-1, 1)) / 2)[:, :, k].pow(2).mean()).clamp_min(1e-12))):.0f}" for k in range(v.shape[2]))
+    print("DECODERS theirs beside the clip decoded at once:", theirs.shape[2], whole.shape[2], far(theirs[:, :, :whole.shape[2]])); print("DECODERS ours beside the clip decoded at once:", far(windows[:, :, :whole.shape[2]]))
     print("DECODERS change from frame to frame, theirs:", " ".join(f"{float(x):.1f}" for x in jump(theirs))); print("DECODERS change from frame to frame, ours:", " ".join(f"{float(x):.1f}" for x in jump(windows)))
     half = student.to(torch.bfloat16); save["picture.half"] = half.decoder(small.to(torch.bfloat16), is_first_chunk=True).float().contiguous()
     from inference.pipeline.audio_decoder import SAAudioFeatureExtractor

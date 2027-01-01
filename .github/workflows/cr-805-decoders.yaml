@@ -26,7 +26,7 @@ jobs:
           set -o pipefail; export MAGI2_PREVIEW_UPSTREAM=/tmp/up PYTHONPATH=$PWD/toy; /tmp/v/bin/python decoders/theirs.py /tmp/up /tmp/w /tmp/o 2>&1 | grep -v triton | tail -40
       - run: |
           export MAGI2_PREVIEW_UPSTREAM=/tmp/up; cd toy; /tmp/v/bin/python toy.py /tmp/w/t --shape 2 4 6 2>&1 | tail -2; cd ..; F=/tmp/f; mkdir -p $F/{transformer,vae,audio_vae} /tmp/h
-          mv /tmp/w/t/model.safetensors $F/transformer/; cp /tmp/w/vae/* $F/vae/; mv /tmp/w/audio/model.safetensors $F/audio_vae/; find $F -type f
+          mv /tmp/w/t/model.safetensors $F/transformer/; cp /tmp/w/vae/* $F/vae/; mv /tmp/w/audio/model.safetensors $F/audio_vae/; echo '{"_class_name": "Magi2PreviewPipeline", "transformer": ["magi_2", "Transformer"], "vae": ["magi_2", "TurboVAED"], "audio_vae": ["magi_2", "AudioAutoencoder"]}' > $F/model_index.json; find $F -type f
           export HOME=/tmp/h; T=$PWD/target/release/tfs; $T import $F --name local/preview 2>&1 | tail -8; $T inspect local/preview 2>&1 | head -c 2500; $T export local/preview /tmp/out --safetensors 2>&1 | tail -3; find /tmp/out -type f | xargs ls -la; df -h / | tail -1
       - run: |
           D=$(dirname "$(find /tmp/out -type d -name vae | head -1)"); timeout 3000 target/release/examples/decoders "$D" /tmp/o/theirs.safetensors /tmp/w/vae/config.json
