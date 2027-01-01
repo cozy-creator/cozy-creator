@@ -136,6 +136,11 @@ impl Media {
         self.0.output()
     }
 
+    /// `piped`, and killed with this process, or with the thread that starts it and waits for it (`platform::process::spawn_tied`).
+    pub(crate) fn tied(&mut self) -> std::io::Result<(Child, platform::process::Tie)> {
+        platform::process::spawn_tied(self.0.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))
+    }
+
     /// Started with what it says on two pipes.
     pub(crate) fn piped(&mut self) -> std::io::Result<Child> {
         self.0.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
