@@ -632,7 +632,7 @@ fn synth_magi_2_config(comp: &Component, flagship: bool) -> Result<Config> {
     let (layers, width) = (count_indexed(&shapes, "block.layers.").unwrap_or(0), at("block.layers.0.attention.linear_qkv.video.weight", 1)?);
     let first = shapes.keys().filter_map(|k| k.strip_prefix("block.heads.")?.split('.').next()?.parse::<u64>().ok()).min().unwrap_or(0);
     let head_dim = at("block.layers.0.attention.q_norm.video.weight", 0)?;
-    let query_heads = if flagship { at("block.layers.0.attention.sinks", 0)? } else { width / head_dim };
+    let query_heads = if flagship { at("block.layers.0.attention.sinks", 1)? } else { width / head_dim };
     // The one matrix in front of all experts says what they read.
     let split = shapes.iter().find(|(key, _)| key.ends_with(".mlp.split_linear.weight")).and_then(|(_, shape)| shape.first().copied()).unwrap_or(width);
     let heads = split / at(&format!("block.heads.{first}.gate.weight"), 1)?;
