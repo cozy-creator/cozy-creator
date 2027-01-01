@@ -1343,7 +1343,7 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     }
     let args = &Args { of: args.of, given };
     let usual;
-    let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
+    let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { usual = (at_the_top(at, args)?, String::new()); (&usual.0, "") };
     // After `usually`, which finds the box that the name means.
     let (args, moved) = &in_its_place(at, args).await?;
     let full = args.words("expanded").filter(|words| !words.trim().is_empty());
@@ -1374,6 +1374,27 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     doing.did.output += moved;
     doing.did.output += said;
     Ok(doing)
+}
+
+/// A client's call of `write_box`, whose prompt stands at the top, as the function says: a text's own words, else its tool's, as in `fields`.
+fn at_the_top<'a>(at: &At<'_>, args: &Args<'a>) -> Result<Args<'a>, Error> {
+    let mut given = args.given.clone();
+    if let Some(words) = given.remove("prompt") {
+        let read = at.project.folder.node_snapshot()?;
+        let held = read.written.get(args.name("name")?);
+        let tools = [given.get("tool"), held.and_then(|held| held.get("tool"))];
+        let has_tool = tools.into_iter().flatten().filter_map(Value::as_str).any(|tool| !tool.trim().is_empty());
+        let is_text = held.map_or_else(|| given.get("kind").and_then(Value::as_str) == Some(TEXT), |held| nodes::view(held, &read.lock, &at.project.folder).kind.to_string() == TEXT);
+        if is_text && !has_tool {
+            given.entry(TEXT).or_insert(words);
+            return Ok(Args { of: args.of, given });
+        }
+        match given.entry("fields").or_insert_with(|| json!({})) {
+            Value::Object(fields) => drop(fields.entry("prompt").or_insert(words)),
+            _ => drop(given.insert("prompt".into(), words)),
+        }
+    }
+    Ok(Args { of: args.of, given })
 }
 
 /// A chat's call of `write_box` as the rest here takes it: its words may stand at the top or in `fields`, a setting may go by its usual name, a name may

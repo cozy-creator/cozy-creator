@@ -2668,6 +2668,29 @@ fn a_full_prompt_is_kept_beside_a_short_one_that_stays() {
     });
 }
 
+/// A client of the API gives `write_box` its prompt at the top, as the function describes it: the box has it, and a full text beside it is kept.
+#[test]
+fn a_clients_prompt_at_the_top_is_the_boxs() {
+    deep(async {
+        let chat = Chat::new().await;
+        for (name, arguments) in [
+            ("Hat", json!({"name": "Hat", "kind": "image", "tool": IMAGE, "prompt": "A hat.", "expanded": "A photograph of a felt hat."})),
+            ("Cap", json!({"name": "Cap", "kind": "image", "tool": IMAGE, "fields": {"prompt": "A cap."}})),
+        ] {
+            let (status, said) = chat.asks(reqwest::Method::POST, "functions/write_box", json!({"arguments": arguments})).await;
+            assert_eq!(status, 200, "{said}");
+            assert_eq!(chat.field(name, "prompt"), json!(if name == "Hat" { "A hat." } else { "A cap." }), "{said}");
+        }
+        assert!(chat.field("Hat", "enhanced").to_string().contains("A photograph of a felt hat."));
+        // A text's own words, of a new one and of one that's there.
+        for arguments in [json!({"name": "Note", "kind": "text", "prompt": "Buy bread."}), json!({"name": "Note", "prompt": "Buy milk."})] {
+            let (status, said) = chat.asks(reqwest::Method::POST, "functions/write_box", json!({"arguments": arguments})).await;
+            assert_eq!((status, chat.field("Note", "text")), (200, arguments["prompt"].clone()), "{said}");
+        }
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// `edit` reaches a full text as it does the short one, and a text in a model's own form is never put over the short one, by whichever function it comes.
 #[test]
 fn an_edit_reaches_the_full_text_and_leaves_the_short_one() {
