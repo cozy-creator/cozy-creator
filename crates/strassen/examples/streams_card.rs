@@ -63,7 +63,7 @@ fn run(engine: &Arc<Engine>, store: &Arc<CheckpointWeightStore>, g: &OpGraph, x:
     let mut be = LiveExecBackend::with_config(Arc::clone(engine), config);
     be.bind_weight_source(store.clone());
     let plan = compile_plan_for(g, &be, &budget).unwrap().primary().unwrap().clone();
-    println!("KERNEL {:?}", plan.arena.kernel_choices.iter().map(|k| k.kernel_id).collect::<Vec<_>>());
+    println!("KERNEL {:?}", plan.arena.kernel_choices.iter().map(|k| k.kernel_id.as_str()).collect::<Vec<_>>());
     let (mut outs, mut took) = (Vec::new(), Vec::new());
     for _ in 0..times {
         let begun = Instant::now();
