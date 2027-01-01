@@ -42,11 +42,10 @@ fn main() {
                     for _ in 0..times {
                         x = match what {
                             "linears" => {
-                                let narrow = |b: &Ops<'_>, x, n| b.slice(x, 2, 0, n);
                                 let mut sum = x;
                                 for (name, out, into) in linears {
-                                    let made = b.linear(name, if into == WIDE { x } else { narrow(b, x, into)? }, out)?;
-                                    if out >= WIDE { sum = b.add(sum, narrow(b, made, WIDE)?)?; } else { sum = b.add(sum, b.pad(made, &[(0, 0), (0, 0), (0, WIDE - out)])?)?; }
+                                    let made = b.linear(name, if into == WIDE { x } else { b.slice(x, 2, 0, into)? }, out)?;
+                                    if out >= WIDE { sum = b.add(sum, b.slice(made, 2, 0, WIDE)?)?; } else { sum = b.add(sum, b.pad(made, &[(0, 0), (0, 0), (0, WIDE - out)])?)?; }
                                 }
                                 sum
                             }
