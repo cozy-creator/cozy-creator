@@ -298,8 +298,10 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     }
     if !view.enhanced.is_empty() {
         let mut enhanced = format::enhanced_to_value(&view.enhanced);
-        for held in enhanced.as_object_mut().into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut) {
+        for (model, held) in enhanced.as_object_mut().into_iter().flatten() {
+            let Some(held) = held.as_object_mut() else { continue };
             held.entry("active").or_insert(json!(false));
+            held.insert(format::BY.to_owned(), json!(view.enhanced[model].by()));
         }
         node.insert(ENHANCED.to_owned(), enhanced);
     }
@@ -387,6 +389,10 @@ pub(super) fn named(written: &Written, asked: &str) -> Result<(String, Option<u3
     if let Some((name, number)) = asked.rsplit_once('.').and_then(|(name, number)| Some((found(name)?, number.parse::<u32>().ok()?))) {
         return Ok((name, Some(number)));
     }
+    // `Post office`, as it's said.
+    if let Some(name) = found(&asked.trim().chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>()) {
+        return Ok((name, None));
+    }
     let base = asked.rsplit_once('.').filter(|(_, number)| number.parse::<u32>().is_ok()).map_or(asked, |(name, _)| name);
     let near = node::near(base, written.boxes.iter().map(|held| held.name.as_str()));
     let said = match near {
@@ -450,13 +456,13 @@ async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[S
         names => names.iter().map(|name| named(&written, name)).collect::<Result<_, _>>()?,
     };
     let mut views: Vec<(View, Option<u32>)> = wanted.iter().filter_map(|(name, one)| Some((view(written.get(name)?, &lock, folder), *one))).collect();
-    // A rewrite that a render wouldn't send as things stand isn't active (`Doc::enhanced_in_force`).
+    // A rewrite that a render wouldn't send as things stand isn't active (`vlm_routes::sent`).
     if views.iter().any(|(view, _)| !view.enhanced.is_empty())
         && let Ok(doc) = Doc::of(folder, &written, &lock)
     {
         let stand = doc.stand(&lock);
         for (view, _) in &mut views {
-            let sent = doc.find(&view.name).filter(|&i| doc.enhanced_in_force(i, &stand).is_some()).and_then(|i| doc.assets[i].active_model_key());
+            let sent = doc.find(&view.name).filter(|&i| super::vlm_routes::sent(api, &doc, i, &stand).is_some()).and_then(|i| doc.assets[i].active_model_key());
             view.enhanced.iter_mut().for_each(|(key, held)| held.active = sent.as_ref() == Some(key));
         }
     }

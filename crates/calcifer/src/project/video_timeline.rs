@@ -1078,7 +1078,7 @@ pub(super) fn resolve_pickup_handoff(
     let video_out = prev_take.content_offset_frames + out;
     Ok(PickupHandoff {
         wire_pickup: json!({
-            "take": { "file": prev_take.video_sha256 },
+            "take": { "file": prev_take.video_sha256, "own": true },
             "out_frame": video_out,
         }),
         expected_content_offset: video_out,

@@ -11,6 +11,7 @@ use std::{
 };
 
 use ::api::{
+    calcifer::project::FullText,
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
 };
@@ -594,6 +595,23 @@ pub(super) fn resolve_tool_interface(
     Some((pkg, title, ep_name, iface))
 }
 
+/// Asset `i`'s full text for its model, if a render sends it as things stand: it holds (`Doc::enhanced_in_force`), and goes with what rewrites prompts
+/// now, by its box's choice or Settings'. Who shows one, reads it or changes it asks this.
+pub(super) fn sent<'a>(api: &Api, doc: &'a Doc, i: usize, stand: &[format::Standing]) -> Option<&'a format::EnhancedPrompt> {
+    let held = doc.enhanced_in_force(i, stand)?;
+    let mut mode = super::rewriter_of(None, &doc.assets[i], &api.machines.prompt_enhancer());
+    if mode == EnhancerMode::Official && let Some((package, _, function, interface)) = resolve_tool_interface(api, &doc.target(i)) {
+        mode = crate::enhance::effective_enhancer_mode(&mode, &package, Some(&interface), &function);
+    }
+    held.goes_with(&mode).then_some(held)
+}
+
+/// Who wrote the full text that asset `i` has for its model, and whether it's `sent`.
+pub(super) fn full_text(api: &Api, doc: &Doc, i: usize, stand: &[format::Standing]) -> Option<FullText> {
+    let by = doc.assets[i].shown_enhanced()?.by();
+    Some(FullText { model: doc.assets[i].active_model_key()?, by, holds: sent(api, doc, i, stand).is_some() })
+}
+
 /// Atomically persists an enhanced prompt into project CRDT state under `enhanced[model_key]`,
 /// guarding against overwriting newer prompt edits (`expected_basis`).
 pub(super) fn persist_enhanced_prompt(
@@ -631,6 +649,25 @@ pub(super) fn persist_enhanced_prompt(
                 )
                 .map(drop)
         })?;
+        Ok(true)
+    })
+}
+
+/// Keeps `full`, box `name`'s prompt in its model's full form, as the assistant wrote it beside `short`: where a rewrite is kept, and sent as one until
+/// the box's own words change. Not where somebody has written in the box since: then it's rewritten from what stands there.
+pub(super) fn keep_expansion(folder: &folder::Folder, name: &str, short: &str, full: &str) -> Result<bool, Error> {
+    folder.act(|| {
+        let doc = Doc::load(folder)?;
+        let Some(i) = doc.find(name) else { return Ok(false) };
+        let asset = &doc.assets[i];
+        let (Some(key), Some(basis)) = (asset.active_model_key(), doc.planned_basis(i)) else { return Ok(false) };
+        if asset.typed().get("prompt").and_then(Value::as_str).map(str::trim) != Some(short.trim()) {
+            return Ok(false);
+        }
+        let entry = format::EnhancedPrompt { prompt: Some(full.trim().to_owned()), active: true, basis: Some(basis), rewriter: Some(EnhancerMode::Qwen4.to_string()), ..Default::default() };
+        let (name, mut all) = (asset.name.clone(), asset.enhanced.clone());
+        all.insert(key, entry);
+        folder.edit(|written| written.set(&name, &Map::from_iter([(format::ENHANCED.to_owned(), format::enhanced_to_value(&all))])).map(drop))?;
         Ok(true)
     })
 }
@@ -804,7 +841,7 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         if !asked.force
             && !pins_changed
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
-            && existing.rewriter.as_deref() == Some(effective_mode.as_str())
+            && existing.goes_with(&effective_mode)
             && ::api::param_inference::still_fits(callable, existing.inferred_params.keys(), &explicit_fields)
         {
             let mut reply = json!({

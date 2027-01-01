@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use api::{
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
-    calcifer::project::{Read, Timeline, Warning},
+    calcifer::project::{Read, Timeline, Warning, WrittenBy},
     calcifer::tool::EDIT,
 };
 use serde_json::{Map, Value, json};
@@ -101,6 +101,16 @@ impl EnhancedPrompt {
         self.prompt_non_empty().is_none() && self.negative_non_empty().is_none()
     }
 
+    /// Only the assistant writes one as it plans (`vlm_routes::keep_expansion`).
+    pub(crate) fn by(&self) -> WrittenBy {
+        if self.basis.as_deref().is_some_and(|basis| basis.starts_with(PLANNED)) { WrittenBy::Assistant } else { WrittenBy::Rewriter }
+    }
+
+    /// Whether it's sent while `mode` rewrites prompts, once it holds. The assistant's goes with any but `off`: it's no rewrite, somebody asked for it.
+    pub(crate) fn goes_with(&self, mode: &EnhancerMode) -> bool {
+        *mode != EnhancerMode::Off && (self.by() == WrittenBy::Assistant || self.rewriter.as_deref() == Some(mode.as_str()))
+    }
+
     pub(crate) fn to_value(&self) -> Value {
         let mut map = Map::new();
         if let Some(prompt) = self.prompt_non_empty() {
@@ -151,6 +161,9 @@ impl EnhancedPrompt {
 
 /// `enhanced[model_key].active`: the box shows the draft, not Original.
 const ACTIVE: &str = "active";
+pub(super) const BY: &str = "by";
+/// How the basis of an expansion written with a plan begins (`Doc::planned_basis`).
+const PLANNED: &str = "plan:";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
 const BASIS: &str = "basis";
 
@@ -262,6 +275,8 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
                     ));
                 }
             },
+            // Said of it as it's read (`EnhancedPrompt::by`), and never kept.
+            BY => {}
             ACTIVE => match v {
                 Value::Null => {}
                 Value::Bool(on) => ep.active = *on,
@@ -836,6 +851,15 @@ impl Doc {
         doc.inline();
         doc.decide();
         doc.resolve();
+        // The assistant is asked about boxes that aren't made yet, too: it waits for none of them.
+        if let Some(i) = doc.assets.iter().position(|asset| asset.id == super::assistant::ID) {
+            let there: Vec<usize> = doc.upstream[i].iter().copied().filter(|&j| {
+                let of = &doc.assets[j];
+                of.pin.is_some() || of.character().is_some() || lock.asset(&of.name).is_some_and(folder::Asset::has_succeeded)
+            }).collect();
+            doc.assets[i].reads.retain(|read| read.number.is_some() || there.contains(&read.asset));
+            doc.upstream[i] = there;
+        }
         Ok(doc)
     }
 
@@ -1320,6 +1344,14 @@ impl Doc {
         self.warnings.push(Warning::of(name, message));
     }
 
+    /// The box asset `i` goes on from, with its take if one is named: its words say `<pickup:Quay>`.
+    pub(super) fn picks_up(&self, i: usize, callable: &api::interface::Callable) -> Option<(usize, Option<u32>)> {
+        let key = graph::slot_field_key(&super::binder::pickup_field(callable)?.name);
+        let said = graph::mentions_in(&Value::Object(self.assets[i].inputs.clone()));
+        let slot = |inner: &&String| graph::mention(inner).and_then(|read| read.slot_key()).as_deref() == Some(&key);
+        said.iter().filter(slot).find_map(|inner| self.mentioned(i, inner)).filter(|(j, _)| *j != i)
+    }
+
     /// Asset `i`'s inputs as its function is given them: a text's last newline is no one's words.
     pub(crate) fn inputs_of(&self, i: usize) -> Map<String, Value> {
         let mut inputs = self.assets[i].inputs.clone();
@@ -1399,6 +1431,24 @@ impl Doc {
         });
         let sized = if set("megapixels").is_some() { SIZED } else { "" };
         Some(format!("{}+{}{sized}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
+    }
+
+    /// The basis of an expansion that the assistant wrote as it planned, before the boxes named in it have takes: asset `i`'s own words and settings,
+    /// and the words of the boxes it shows, begins on or ends on. So it holds once those are made, and is out of date when any of these words change. What
+    /// it goes on from counts by its name alone: else each change of a shot would throw away what the next one says.
+    pub(crate) fn planned_basis(&self, i: usize) -> Option<String> {
+        let words = |asset: &Asset| {
+            let typed = asset.typed();
+            PRIMARY_PROMPT_FIELDS.iter().find_map(|field| typed.get(*field)?.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned))
+        };
+        let (asset, own) = (&self.assets[i], words(&self.assets[i])?);
+        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none_or(|slot| slot != "pickup" && read.span.is_none())));
+        let shown: BTreeMap<String, Value> = shown.filter_map(|inner| self.mentioned(i, inner)).map(|(j, _)| {
+            let other = &self.assets[j];
+            (other.name.clone(), words(other).map_or_else(|| json!([other.description, other.text]), Value::from))
+        }).collect();
+        let set: Map<String, Value> = asset.typed().iter().filter(|(field, value)| ["duration_s", "aspect_ratio", "generate_audio", "hear_source_audio"].contains(&field.as_str()) && !value.is_null()).map(|(field, value)| (field.clone(), value.clone())).collect();
+        Some(format!("{PLANNED}{}", &digest(&json!([own, shown, set, asset.tool, asset.made, asset.rewriter]))[..BASIS_PART]))
     }
 
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
@@ -1758,7 +1808,11 @@ impl Doc {
         let enhanced = !asset.skips_rewrite()
             && asset
                 .shown_enhanced()
-                .is_some_and(|ep| ep.basis.is_some() && basis_holds(ep.basis.as_deref(), basis.as_deref()) && self.mentions_chosen(i, ep));
+                .is_some_and(|ep| match ep.basis.as_deref() {
+                    None => false,
+                    Some(held) if held.starts_with(PLANNED) => self.planned_basis(i).as_deref() == Some(held),
+                    held => basis_holds(held, basis.as_deref()) && self.mentions_chosen(i, ep),
+                });
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
         let reads = reads.unwrap_or_default();
         let (state, files) = self.standing_state(i, lock);
@@ -2301,7 +2355,8 @@ pub(super) fn invalid(code: &str, message: String) -> Error {
 
 /// Whether `name` is one of a package's `tags`, in any case.
 fn is_tag(tags: &[String], name: &str) -> bool {
-    tags.iter().any(|tag| name_key(tag) == name_key(name))
+    // `<d>[German] Guten Tag.</d>`, a line that's spoken, as H3's own form has it.
+    name == "d" || tags.iter().any(|tag| name_key(tag) == name_key(name))
 }
 
 #[cfg(test)]
