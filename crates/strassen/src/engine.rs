@@ -1276,6 +1276,11 @@ impl CudaEngineInner {
         }
     }
 
+    /// Whether another graph can be kept beside all that are there.
+    pub(crate) fn takes_another_graph(&self) -> bool {
+        !self.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).free_slots.is_empty() && self.has_room_for_a_graph(false)
+    }
+
     /// Whether another graph, as large as the one before, leaves the driver what it needs for a kernel's first launch
     /// (`varena::DRIVER_ROOM_BYTES`). For a graph that is worth it, idle things leave the card first.
     fn has_room_for_a_graph(&self, worth_room: bool) -> bool {
