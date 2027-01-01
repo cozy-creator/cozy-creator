@@ -14,10 +14,6 @@ use crate::exec::planner::{CompiledPlan, ResidencyMode, ScheduleOp};
 #[cfg(any(feature = "cuda", test))]
 use crate::engine::{GraphSlotKey, GraphSlotLease};
 
-/// Default bounded-LRU capacity for [`GraphletCache`] (covers 50-block DiTs across dense+sparse
-/// regimes without eviction; `DEFAULT_MAX_GRAPH_SLOTS = 1024`).
-pub const DEFAULT_GRAPHLET_CACHE_CAP: usize = 256;
-
 /// Engine [`GraphSlotKey`] namespace reserved for streaming graphlets (distinct from `0xEE01`).
 #[cfg(any(feature = "cuda", test))]
 pub(crate) const GRAPHLET_SLOT_NAMESPACE: u16 = 0xEE02;
@@ -466,44 +462,25 @@ struct CacheEntry {
     tick: u64,
 }
 
-/// Bounded-LRU cache of captured streaming CUDA graphlets keyed by `(GraphFingerprint, seg_idx)`.
+/// Captured streaming CUDA graphlets by `(GraphFingerprint, seg_idx)`. How many there are is up to the card's memory: a step
+/// needs all of its own again the next time, so throwing some away for others of the same step would leave none to replay.
 #[cfg(any(feature = "cuda", test))]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct GraphletCache {
-    max_entries: usize,
     tick: u64,
+    /// The step that runs, and whether it's the same as the one before it.
+    step: Option<(GraphFingerprint, bool)>,
     entries: BTreeMap<(GraphFingerprint, usize), CacheEntry>,
 }
 
 #[cfg(any(feature = "cuda", test))]
-impl Default for GraphletCache {
-    fn default() -> Self {
-        Self::new(DEFAULT_GRAPHLET_CACHE_CAP)
-    }
-}
-
-#[cfg(any(feature = "cuda", test))]
 impl GraphletCache {
-    pub(crate) fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            tick: 0,
-            entries: BTreeMap::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     #[cfg(feature = "cuda")]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn live_slot_indices(&self) -> Vec<usize> {
         self.entries
             .values()
@@ -535,30 +512,12 @@ impl GraphletCache {
         self.entries.remove(&(fp, seg)).map(|e| e.captured.lease)
     }
 
-    /// Insert a captured graphlet, returning any LRU-evicted or superseded leases to destroy.
-    pub(crate) fn insert(&mut self, captured: CapturedGraphlet) -> Vec<GraphSlotLease> {
+    /// Insert a captured graphlet, returning a superseded lease to destroy.
+    pub(crate) fn insert(&mut self, captured: CapturedGraphlet) -> Option<GraphSlotLease> {
         let sk = (captured.key.fingerprint, captured.key.seg_idx);
-        let mut evicted = Vec::new();
-        if let Some(prev) = self.entries.remove(&sk)
-            && prev.captured.lease.slot_idx != captured.lease.slot_idx
-        {
-            evicted.push(prev.captured.lease);
-        }
+        let superseded = self.entries.remove(&sk).map(|prev| prev.captured.lease).filter(|lease| lease.slot_idx != captured.lease.slot_idx);
         self.entries
             .retain(|_, e| e.captured.lease.slot_idx != captured.lease.slot_idx);
-        while self.entries.len() >= self.max_entries {
-            let Some(k) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.tick)
-                .map(|(&k, _)| k)
-            else {
-                break;
-            };
-            if let Some(e) = self.entries.remove(&k) {
-                evicted.push(e.captured.lease);
-            }
-        }
         self.tick = self.tick.wrapping_add(1);
         self.entries.insert(
             sk,
@@ -567,7 +526,23 @@ impl GraphletCache {
                 tick: self.tick,
             },
         );
-        evicted
+        superseded
+    }
+
+    pub(crate) fn step_begins(&mut self, step: GraphFingerprint) {
+        self.step = Some((step, self.step.is_some_and(|(before, _)| before == step)));
+    }
+
+    /// Whether the step that runs ran just before as well.
+    pub(crate) fn runs_again(&self) -> bool {
+        self.step.is_some_and(|(_, again)| again)
+    }
+
+    /// Takes out all graphs of the step used longest ago, but never of `running`. Empty: there are no others.
+    pub(crate) fn take_another_step(&mut self, running: GraphFingerprint) -> Vec<GraphSlotLease> {
+        let others = self.entries.iter().filter(|((of, _), _)| *of != running);
+        let Some(oldest) = others.min_by_key(|(_, entry)| entry.tick).map(|(&(of, _), _)| of) else { return Vec::new() };
+        self.entries.extract_if(.., |(of, _), _| *of == oldest).map(|(_, entry)| entry.captured.lease).collect()
     }
 
     /// Takes out one captured graph for destruction: the one used longest ago of another step than `running`, else of this one.
@@ -696,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn graphlet_key_invalidation_lru_eviction_and_distinct_slot_keys() {
+    fn graphlet_key_invalidation_and_distinct_slot_keys() {
         let fp = GraphFingerprint([11, 22, 33, 44]);
         let fp_b = GraphFingerprint([4, 3, 2, 1]);
         let k0 = graphlet_slot_key(1, fp, 0);
@@ -723,8 +698,8 @@ mod tests {
         let mut t1 = GraphSlotTable::new(1);
         let k1 = graphlet_slot_key(1, fp, 1);
         let (lease, _) = t1.resolve_with_evictions(k1, &ow, &[], &[]).unwrap();
-        let mut cache = GraphletCache::new(DEFAULT_GRAPHLET_CACHE_CAP);
-        assert!(cache.insert(CapturedGraphlet { key, lease }).is_empty());
+        let mut cache = GraphletCache::default();
+        assert!(cache.insert(CapturedGraphlet { key, lease }).is_none());
         assert_eq!(
             cache.resolve_live(&key, |l| t1.is_lease_live(l)),
             Some(lease.slot_idx)
@@ -754,22 +729,46 @@ mod tests {
             }
         };
         let (g0, g1, g2) = (mk(0), mk(1), mk(2));
-        let mut lru = GraphletCache::new(2);
-        assert!(lru.insert(g0).is_empty() && lru.insert(g1).is_empty());
-        assert_eq!(
-            lru.resolve_live(&g0.key, |l| t4.is_lease_live(l)),
-            Some(g0.lease.slot_idx)
-        );
-        assert_eq!(lru.insert(g2), vec![g1.lease]);
-        assert!(lru.resolve_live(&g1.key, |l| t4.is_lease_live(l)).is_none());
         // For the driver's room the graphs of other steps go first.
-        let mut two = GraphletCache::new(4);
+        let mut two = GraphletCache::default();
         let of_another = CapturedGraphlet { key: GraphletKey { fingerprint: fp_b, ..g1.key }, lease: g1.lease };
-        assert!(two.insert(g0).is_empty() && two.insert(of_another).is_empty());
+        assert!(two.insert(g0).is_none() && two.insert(of_another).is_none());
         assert_eq!([two.take_one(fp), two.take_one(fp), two.take_one(fp)], [Some(g1.lease), Some(g0.lease), None]);
-        let drained = lru.invalidate_all();
-        assert_eq!(drained.len(), 2);
-        assert!(drained.contains(&g0.lease) && drained.contains(&g2.lease) && lru.len() == 0);
+        // For a graph of this step those of another go, all at once, and never its own.
+        assert!(two.insert(g0).is_none() && two.insert(g2).is_none() && two.insert(of_another).is_none());
+        assert_eq!([two.take_another_step(fp), two.take_another_step(fp)], [vec![g1.lease], vec![]]);
+        assert_eq!(two.invalidate_all(), [g0.lease, g2.lease]);
+        assert!(two.entries.is_empty());
+    }
+
+    /// Of two steps that take turns neither is ever the same as the one before it, so neither throws the other's graphs away.
+    #[test]
+    fn only_a_step_that_runs_again_takes_the_room_of_others() {
+        let [a, b] = [GraphFingerprint([1; 4]), GraphFingerprint([2; 4])];
+        let mut cache = GraphletCache::default();
+        let again = [a, b, a, b, b, b, a].map(|step| {
+            cache.step_begins(step);
+            cache.runs_again()
+        });
+        assert_eq!(again, [false, false, false, false, true, true, false]);
+    }
+
+    /// MAGI-2 streams each head's experts as a block of their own, some 500 a step.
+    #[test]
+    fn a_step_of_many_pieces_replays_all_of_them() {
+        let (fp, owner) = (GraphFingerprint([7; 4]), Arc::new(()));
+        let mut slots = GraphSlotTable::new(crate::engine::DEFAULT_MAX_GRAPH_SLOTS);
+        let mut cache = GraphletCache::default();
+        let mut step = || (0..505).filter(|&seg_idx| {
+            let key = GraphletKey { fingerprint: fp, plan_layout_digest: [1; 32], seg_idx, arena_va: 1, ring_slot_vas_digest: 2, staged_offsets_digest: 3, pinned_vas_digest: 4 };
+            let replays = cache.resolve_live(&key, |lease| slots.is_lease_live(lease)).is_some();
+            if !replays {
+                let (lease, evicted) = slots.resolve_with_evictions(graphlet_slot_key(1, fp, seg_idx), &Arc::downgrade(&owner), &cache.live_slot_indices(), &[]).unwrap();
+                assert!(evicted.is_empty() && cache.insert(CapturedGraphlet { key, lease }).is_none());
+            }
+            replays
+        }).count();
+        assert_eq!([step(), step(), step()], [0, 505, 505]);
     }
 
     #[test]
