@@ -16,7 +16,7 @@ jobs:
       - run: cargo build --release -p magi-2 --example flagship 2>&1 | grep -A14 -E '^error' | head -80; cargo build --release -p tensorfs-tools --bin tfs 2>&1 | grep -A14 -E '^error' | head -40; ls target/release/examples/flagship target/release/tfs
       - run: |
           curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
-          uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy safetensors pydantic pydantic-settings einops tqdm diffusers transformers scipy pillow unfoldNd ftfy regex
+          uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy safetensors pydantic pydantic-settings einops tqdm diffusers transformers scipy pillow unfoldNd ftfy regex imageio-ffmpeg imageio av soundfile librosa
           set -e; git clone -q https://github.com/SandAI-org/MAGI-2 /tmp/up && git -C /tmp/up checkout -q 7d76568cc9; export MAGI2_FLAGSHIP_UPSTREAM=/tmp/up; mkdir -p /tmp/t/film
           /tmp/v/bin/python toy/toy.py /tmp/t | tail -3; /tmp/v/bin/python toy/toy.py /tmp/t --in32; /tmp/v/bin/python toy/step.py /tmp/t; ls -la /tmp/t /tmp/t/weights
       - run: |
