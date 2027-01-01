@@ -358,22 +358,21 @@ fn due(folder: &Folder) -> Result<bool, Error> {
 /// a box Undo. A clean project acquires it on its first actual edit, with no write on open.
 pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
     if !due(folder)? { return Ok(Vec::new()); }
-    let (entries, warnings) = folder.act(|| {
+    folder.act(|| {
         let before = folder.written()?;
-        if before.current_vocab() { return Ok((None, Vec::new())); }
+        if before.current_vocab() { return Ok(Vec::new()); }
         let step = before.vocab();
         let lock = folder.lock()?;
         let tools = box_tools(&before);
         let mut keys = Keys::new();
         let mut boxes = migrate_boxes(&before, &lock.makes);
         boxes.after.stamp_vocab();
-        let mut entries = None;
         if !boxes.names.is_empty() {
             boxes.after.in_stored_order();
             restamps(&mut keys, folder, &before, &boxes, &lock)?;
             let names: Vec<&str> = boxes.names.iter().map(String::as_str).collect();
             let words = format!("Renamed request fields on {}", history::listing(&names));
-            entries = history::prepare_system_entry(folder, words, TAG, &before, &boxes.after)?;
+            history::prepare_system_entry(folder, words, TAG, &before, &boxes.after)?;
         }
         migrate_asks(folder, &lock, &mut keys)?;
         folder.replace_written(boxes.after)?;
@@ -394,8 +393,6 @@ pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
                 migrate_take(&mut pending.version, tool_of(&tools, &pending.asset), &keys, &pending.asset, step);
             }
         })?;
-        Ok((entries, boxes.warnings))
-    })?;
-    history::committed(folder, entries);
-    Ok(warnings)
+        Ok(boxes.warnings)
+    })
 }
