@@ -310,6 +310,22 @@ fn a_piece_of_the_words_is_changed_alone() {
 /// A write is taken as it's meant: its words at the top or among the settings, a model named by what it makes or nearly, a setting by its usual name, a
 /// name with other letters, and what's left out as usual. Only a model that isn't here is refused, with those that are.
 #[test]
+fn a_short_shot_of_magi_2_is_cut_in_the_film() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let did = chat.does("Four seconds", &[
+            ("write_box", json!({"name": "Rain", "kind": "video", "prompt": "Rain on a roof.", "tool": "magi-2-preview"})),
+            ("plan_timeline", json!({"name": "Roof", "shots": [{"shot": "Rain", "seconds": 4}], "film": [{"clip": "Rain"}]})),
+            ("plan_timeline", json!({"name": "Roof", "shots": [{"shot": "Night", "prompt": "The roof at night.", "seconds": 12}], "film": [{"clip": "Rain"}, {"clip": "Night"}]})),
+        ]).await;
+        for one in &did { println!("SAID {} {}", one.failed, one.output); }
+        println!("BOXES {:?}", chat.boxes());
+        assert_eq!((chat.field("Rain", "duration_s").as_f64(), chat.field("Night", "duration_s").as_f64()), (Some(10.0), Some(10.0)));
+        assert!(did[1].output.contains("\"length_s\":4.0"), "{did:?}");
+    });
+}
+
+#[test]
 fn a_write_is_taken_as_it_is_meant() {
     deep(async {
         let mut chat = Chat::new().await;
