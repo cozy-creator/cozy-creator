@@ -292,6 +292,10 @@ pub(super) fn become_subreaper() -> crate::Result<()> {
 
 /// No parent-death signal on macOS: a thread waits on the parent's exit (kqueue `NOTE_EXIT`)
 /// and kills this process. The watch ends at an exec, which Linux's signal survives.
+pub(super) fn spawn_tied(command: &mut std::process::Command) -> io::Result<(std::process::Child, ())> {
+    Ok((command.spawn()?, ()))
+}
+
 pub(super) fn die_with_parent(parent: u32) -> crate::Result<bool> {
     let born = match birth(parent) {
         Ok(born) => born,

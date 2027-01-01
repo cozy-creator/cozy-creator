@@ -5413,6 +5413,10 @@ calls?: Array<Called>,
  */
 ended?: string,
 /**
+ * A chat's: takes of its own renders that its person stopped.
+ */
+stopped?: Array<string>,
+/**
  * The machine keeping its latents, when one does: the box warns before a pickup if that machine is gone.
  */
 latents?: string | null,
@@ -5581,17 +5585,13 @@ export type WorkNow = {
  */
 answer: string,
 /**
- * What one of them asks a person first. Nothing goes on until they say (`WorkSay`).
+ * What one of them asks a person first, until they say (`WorkSay`). It holds nothing up.
  */
 asks?: WorkAsks | null,
 /**
- * It waits for a render they agreed to.
+ * Its answer is over, and takes of its own renders are on their way: it goes on as they are.
  */
-renders?: boolean,
-/**
- * Its chat went on without a word on what it asks, which stays open and holds nothing up.
- */
-open?: boolean, };
+renders?: boolean, };
 
 /**
  * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing

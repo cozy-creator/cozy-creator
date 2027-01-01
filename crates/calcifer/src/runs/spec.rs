@@ -121,15 +121,11 @@ impl Call<'_> {
             code: "input_cut".into(),
             message: cut.to_string(),
         });
-        let limits = bound.into_iter().flat_map(|b| &b.cut).map(|cut| Warning {
-            code: "input_limit".into(),
-            message: cut.clone(),
-        });
         let unused = bound.into_iter().flat_map(|b| &b.unused).map(|line| Warning {
             code: api::calcifer::MENTION_UNUSED.into(),
             message: line.clone(),
         });
-        let warnings = ignored.into_iter().chain(cuts).chain(limits).chain(unused).collect();
+        let warnings = ignored.into_iter().chain(cuts).chain(unused).collect();
         SubmitRun { project: None,
             agreed: None,
             stays: api::calcifer::tool::stays(self.callable),

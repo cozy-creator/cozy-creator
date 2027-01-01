@@ -28,14 +28,14 @@ use crate::harness::{CozyRunner, HarnessConfig, IsolatedHome, JourneyError, Scra
 
 pub(super) const RENTAL: &str = "rental";
 /// No Hub answers here, so a model's run waits.
-const NO_HUB: &str = "hub_url = \"https://hub.invalid\"\n";
+pub(super) const NO_HUB: &str = "hub_url = \"https://hub.invalid\"\n";
 const PICTURE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4kWIEAANWAV/oF4RSAAAAAElFTkSuQmCC";
 
 pub(super) fn failed(why: impl Into<String>) -> JourneyError {
     JourneyError::Assertion(why.into())
 }
 
-fn tool(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), JourneyError> {
+pub(super) fn tool(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), JourneyError> {
     let ran = Command::new(program).args(args).output().map_err(|e| failed(format!("{program}: {e}")))?;
     match ran.status.success() {
         true => Ok(()),
@@ -296,7 +296,7 @@ impl User<'_> {
     }
 
     /// Its packages, and runs that end, with files in and out.
-    fn begin(&self) -> Result<Vec<Vec<u8>>, JourneyError> {
+    pub(super) fn begin(&self) -> Result<Vec<Vec<u8>>, JourneyError> {
         let (marker, files, package) = (&self.marker, &self.files, &self.package);
         self.packages()?;
         let picture = self.folder.join(format!("{marker}.png"));

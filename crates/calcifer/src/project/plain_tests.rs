@@ -6,7 +6,7 @@ use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{Project, assets, folder::{self, File, Files, Version}, made_new, migrate_tests::build_test_api};
+use super::{Project, Walk, assets, folder::{self, File, Files, Version}, made_new, migrate_tests::build_test_api, vault};
 use crate::{
     api::Api,
     enhance::{Place, PromptFor},
@@ -1327,4 +1327,26 @@ fn a_step_that_hangs_leaves_the_other_projects_time_to_close() {
         }
         api.down().await.unwrap();
     });
+}
+
+/// A frame is taken out of a film while somebody waits for the project: the frame is kept first, and neither waits for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_taken_holds_up_nobody_who_waits_for_the_project() {
+    let base = tempfile::tempdir().unwrap();
+    let (api, project, _) = stage(base.path()).await;
+    let walk = Walk::new(&api, &project);
+    let (ffmpeg, _) = walk.host.ffmpeg().await.unwrap();
+    let film = base.path().join("film.mkv");
+    // One key frame: the frame near its end takes a while to come to.
+    assert!(std::process::Command::new(ffmpeg).args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=60", "-c:v", "libx264", "-preset", "ultrafast", "-g", "9999", "-sc_threshold", "0"]).arg(&film).status().unwrap().success());
+    let taken = tokio::spawn(async move { walk.frame("Still", &film, Some(59.0)).await });
+    let root = project.root.clone();
+    let reads = async { while vault::try_transition(&root).is_some() { tokio::time::sleep(Duration::from_millis(1)).await } };
+    tokio::time::timeout(Duration::from_secs(30), reads).await.expect("the frame is being taken");
+    let waits = tokio::task::spawn_blocking(move || vault::reads_end_within(&root, Duration::from_secs(20)));
+    let (taken, waited) = (taken.await.unwrap(), waits.await.unwrap());
+    assert!(waited, "each waited for the other");
+    let taken = folder::hex_of(&taken.unwrap()).to_owned();
+    assert!(project.folder.dir.join(folder::FILES).read_dir().unwrap().any(|file| file.unwrap().file_name().to_string_lossy().starts_with(&taken)));
+    api.down().await.unwrap();
 }
