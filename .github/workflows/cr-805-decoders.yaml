@@ -1,0 +1,32 @@
+name: cr-805-decoders
+# Lives on this check branch only: the Preview's two decoders with their real weights, by the maker's code and by this crate, on the processor.
+on:
+  push:
+    branches: [check/cr-805-decoders]
+permissions:
+  contents: read
+jobs:
+  decoders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          cargo build --release -p magi-2 --example decoders 2>&1 | tail -40; cargo build --release -p tensorfs-tools --bin tfs 2>&1 | tail -3; ls target/release/examples/decoders target/release/tfs; df -h / | tail -1
+      - run: |
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
+          uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy safetensors pydantic pydantic-settings einops tqdm diffusers transformers scipy pillow unfoldNd ftfy regex
+          git clone -q https://github.com/SandAI-org/MAGI-2-preview /tmp/up && git -C /tmp/up checkout -q f68a0f9
+          W=/tmp/w; mkdir -p $W/{audio,vae,turbo_vae,t/weights}; M=https://huggingface.co/sand-ai/MAGI-2-preview/resolve/main
+          get() { curl -fsSL --retry 5 -o "$2" "$1"; }
+          get $M/stable-audio-open-1.0/model.safetensors $W/audio/model.safetensors & get $M/stable-audio-open-1.0/model_config.json $W/audio/model_config.json & get $M/turbo_vae/checkpoint.ckpt $W/turbo_vae/checkpoint.ckpt & get $M/turbo_vae/TurboV3-Wan22-TinyShallow_7_7.json $W/turbo_vae/TurboV3-Wan22-TinyShallow_7_7.json &
+          for f in config.json model.safetensors; do get https://huggingface.co/sand-ai/MAGI-2-TurboVAED/resolve/main/$f $W/vae/$f & done; wait; find $W -type f | xargs ls -la
+      - run: |
+          set -o pipefail; export MAGI2_PREVIEW_UPSTREAM=/tmp/up PYTHONPATH=$PWD/toy; /tmp/v/bin/python decoders/theirs.py /tmp/up /tmp/w /tmp/o 2>&1 | grep -v triton | tail -40
+      - run: |
+          export MAGI2_PREVIEW_UPSTREAM=/tmp/up; cd toy; /tmp/v/bin/python toy.py /tmp/w/t --shape 2 4 6 2>&1 | tail -2; cd ..; F=/tmp/f; mkdir -p $F/{transformer,vae,audio_vae} /tmp/h
+          mv /tmp/w/t/model.safetensors $F/transformer/; cp /tmp/w/vae/* $F/vae/; mv /tmp/w/audio/model.safetensors $F/audio_vae/; find $F -type f
+          export HOME=/tmp/h; T=$PWD/target/release/tfs; $T import $F --name local/preview 2>&1 | tail -8; $T inspect local/preview 2>&1 | head -c 2500; $T export local/preview /tmp/out --safetensors 2>&1 | tail -3; find /tmp/out -type f | xargs ls -la; df -h / | tail -1
+      - run: |
+          D=$(dirname "$(find /tmp/out -type d -name vae | head -1)"); timeout 3000 target/release/examples/decoders "$D" /tmp/o/theirs.safetensors /tmp/w/vae/config.json
