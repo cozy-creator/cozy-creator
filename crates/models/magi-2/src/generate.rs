@@ -60,7 +60,12 @@ fn wrong(why: impl std::fmt::Display) -> AuthorError {
 /// `[1, words, 5120]`
 async fn read<'r>(req: &mut Request<'r>, text: &str) -> Result<Tensor<'r>> {
     let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_taps(Taps::layers([READ_AFTER], LayerPack::Concat)).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail);
-    Ok(req.encode_text(TEXT_ENCODER, &spec).await?.hidden)
+    // On the check branch only: what the encoder reads, [words, 5120] in F32, one file after another.
+    let read = req.encode_text(TEXT_ENCODER, &spec).await?.hidden;
+    let kept = req.readback(&read).await?.to_f32()?;
+    let name = (0..).map(|n| std::env::temp_dir().join(format!("magi-2-words-{n}-{}.f32", kept.len() / 5120))).find(|name| !name.exists()).unwrap();
+    std::fs::write(name, kept.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(wrong)?;
+    Ok(read)
 }
 
 /// What the maker's `FlowUniPCMultistepScheduler` goes through: how much noise is left before each step and after the last, and the
