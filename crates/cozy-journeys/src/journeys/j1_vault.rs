@@ -297,7 +297,8 @@ fn encrypted_with_its_pieces(config: &HarnessConfig, runner: &CozyRunner) -> Res
     }
     let wanted: Vec<Vec<u8>> = before.iter().chain(&files_below(home.path(), &[])).filter_map(|file| media(file)).chain([word.clone().into_bytes()]).collect();
     let wanted: Vec<_> = wanted.iter().map(|bytes| memchr::memmem::Finder::new(bytes)).collect();
-    runner.run_json("encrypt it", &["vault", "encrypt", "--passphrase-file", &pass, "--json"], &scratch.path)?;
+    // Asked as a render ends, it's refused until that's all over.
+    until("the encryption", || runner.run_raw("encrypt it", &["vault", "encrypt", "--passphrase-file", &pass, "--json"], &scratch.path).map(|done| done.exit_code == 0))?;
     let status = runner.run_json("where it's open", &["vault", "status", "--json"], &scratch.path)?;
     let view = std::path::PathBuf::from(status["view"].as_str().ok_or_else(|| failed(format!("no view: {status}")))?);
     let left: Vec<_> = [(home.path(), view.as_path()), (&scratch.path, store.as_path())].into_iter().flat_map(|(root, but)| files_below(root, &[but]))
