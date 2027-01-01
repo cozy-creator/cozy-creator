@@ -775,6 +775,7 @@ pub fn inspect_local(home: &Home, installed_exe: Option<&Path>) -> LocalSidecarS
             completeness: None,
         };
     };
+    let dirs = dirs.with_kernels_of(&strassen_kernels::pins::current_pins_report(), CURRENT_TARGET, home);
     let completeness = check_completeness_with(&dirs, CURRENT_TARGET, backend);
     LocalSidecarStatus {
         probe,

@@ -1785,9 +1785,10 @@ pub(crate) fn any_at_work(api: &Api) -> bool {
     api.projects.now_open().iter().any(busy)
 }
 
-/// Whether an open project has a film of which some parts are made and others aren't.
-pub(crate) fn any_film_begun(api: &Api) -> bool {
-    api.projects.now_open().iter().any(|open| open.folder.lock().is_ok_and(|lock| lock.has_a_film_begun()))
+/// Whether an open project, or `project`, has begun a timeline's film and not finished it (`Lock::has_a_film_begun`).
+pub(crate) fn any_film_begun(api: &Api, project: Option<&str>, unbegun: &HashSet<String>, there: &dyn Fn(&str) -> bool) -> bool {
+    let begun = |open: &Arc<Project>| open.folder.lock().is_ok_and(|lock| lock.has_a_film_begun(unbegun, there));
+    api.projects.now_open().iter().filter(|open| project.is_none_or(|id| id == open.id)).any(begun)
 }
 
 /// Where the folder of a project at work is now, wherever it was moved: None if that can't be told.

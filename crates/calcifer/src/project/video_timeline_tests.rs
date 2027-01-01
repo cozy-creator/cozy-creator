@@ -2306,9 +2306,25 @@ fn edit_plate_matches_shot_ids_canonically_for_film_invalidation() {
         let owes = |key: &str| {
             let take = super::folder::Take { key: key.into(), ..Default::default() };
             project.folder.update_walk(|walk| { walk.walk.asks.clear(); walk.walk.asks.push(super::folder::Ask { takes: vec![take.clone()].into(), ..Default::default() }) }).unwrap();
-            project.folder.lock().unwrap().has_a_film_begun()
+            project.folder.lock().unwrap().has_a_film_begun(&["waits".to_owned()].into(), &|name| name == "rental")
         };
         assert!(owes("ask-1") && !owes("ask-2"));
+        // Or its first shot is on its way, and not only in line.
+        for (key, run, begun) in [("unsent", 0, false), ("waits", 7, false), ("goes", 7, true)] {
+            let version = Version { of_shot: Some(super::folder::OfShot { asked: "ask-2".into(), ..Default::default() }), ..Default::default() };
+            let sent = super::folder::Pending { kind: "video".into(), job: String::new(), ask: String::new(), asset: "Movie".into(), version, run, take: None, words: None, target: Default::default(), stopped: false, box_id: String::new() };
+            project.folder.update_walk(|walk| { walk.pending.insert(key.into(), sent); }).unwrap();
+            assert_eq!(owes("ask-2"), begun, "{key}");
+        }
+        // One that goes to another machine, by its name, isn't this one's.
+        let elsewhere = |on: &str| {
+            let target = super::folder::Target { on: vec![::api::calcifer::On::Machine(on.into())], ..Default::default() };
+            let take = super::folder::Take { key: "ask-1".into(), target, ..Default::default() };
+            project.folder.update_walk(|walk| { walk.walk.asks.clear(); walk.walk.asks.push(super::folder::Ask { takes: vec![take].into(), ..Default::default() }) }).unwrap();
+            !project.folder.lock().unwrap().has_a_film_begun(&Default::default(), &|name| name == "rental")
+        };
+        assert!(elsewhere("local") && !elsewhere("rental"));
+        project.folder.update_walk(|walk| walk.pending.clear()).unwrap();
         project.folder.update_walk(|walk| walk.walk.asks.clear()).unwrap();
 
         let lock1 = project.folder.lock().unwrap();

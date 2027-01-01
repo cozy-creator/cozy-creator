@@ -892,7 +892,9 @@ fn sync_cozy_on_boot(
                 &[],
                 manual_strassen_override,
                 runtime,
-            )
+            )?
+            .lay()
+            .map(drop)
         },
     )
 }
@@ -1060,13 +1062,13 @@ fn sync_cozy_on_boot_with<F, G, C, S>(
     verify_sums: F,
     verify_build: G,
     check_cozy: C,
-    stage_kernels: S,
+    lay_kernels: S,
 ) -> Result<Option<String>, AutoUpdateError>
 where
     F: Fn(&str, &str, &str, &str) -> Result<String, AutoUpdateError>,
     G: Fn(&str, &::api::prerelease::Build, &str, &str) -> Result<String, AutoUpdateError>,
     C: Fn(&Path) -> Result<String, String>,
-    S: Fn(&Path, &str) -> Result<StagedSidecarsForEngine, AutoUpdateError>,
+    S: Fn(&Path, &str) -> Result<(), AutoUpdateError>,
 {
     if updates.has_pending_activation() {
         return Ok(None);
@@ -1126,7 +1128,7 @@ where
     let _cleanup = StagingCleanup(staging_dir.clone());
 
     let staged = fetch_build(base_url, &rc_minor, &build, &staging_dir, transport, verify_build, check_cozy)?;
-    stage_kernels(&staged, &build.version)?.lay()?;
+    lay_kernels(&staged, &build.version)?;
     updates
         .begin_boot_cozy_swap(
             &operation,
@@ -1482,7 +1484,7 @@ mod tests {
             real_verify_sums,
             real_verify_build,
             super::super::binary::check,
-            |_, _| Ok(StagedSidecarsForEngine::empty()),
+            |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.code, "unattested");
@@ -1506,7 +1508,7 @@ mod tests {
             real_verify_sums,
             real_verify_build,
             super::super::binary::check,
-            |_, _| Ok(StagedSidecarsForEngine::empty()),
+            |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.code, "unattested");
@@ -1525,7 +1527,7 @@ mod tests {
             |_rc, _s, _u, _l| Ok("mock-sums".into()),
             real_verify_build,
             super::super::binary::check,
-            |_, _| Ok(StagedSidecarsForEngine::empty()),
+            |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.code, "unattested");
@@ -1548,7 +1550,7 @@ mod tests {
             |_rc, _s, _u, _l| Ok("mock-sums".into()),
             real_verify_build,
             super::super::binary::check,
-            |_, _| Ok(StagedSidecarsForEngine::empty()),
+            |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.code, "unattested");
@@ -1665,7 +1667,9 @@ mod tests {
                     |_| Ok(pins_report.clone()),
                     probe_new,
                     |_, _| Ok(()),
-                )
+                )?
+                .lay()
+                .map(drop)
             },
         )
         .unwrap_err();
@@ -1729,7 +1733,9 @@ mod tests {
                     |_| Ok(pins_report.clone()),
                     probe_new,
                     |_, _| Ok(()),
-                )
+                )?
+                .lay()
+                .map(drop)
             },
         )
         .expect("pinned kernel co-swap must succeed");

@@ -63,7 +63,8 @@ impl Launch {
 /// `program`, or this very build if `program` is the file it was started from: by now that may hold another (`running`).
 pub fn or_running(program: &Path) -> Result<PathBuf> {
     match launch() {
-        Some(launch) if [&launch.path, &launch.file].iter().any(|own| *own == program) => running(),
+        // Homebrew's link leads to the next version's file once it's there.
+        Some(launch) if [&launch.path, &launch.file].iter().any(|own| *own == program) || launch.path.canonicalize().is_ok_and(|now| now == program) => running(),
         _ => Ok(program.to_owned()),
     }
 }

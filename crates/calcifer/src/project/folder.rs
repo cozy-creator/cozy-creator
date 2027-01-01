@@ -1437,10 +1437,13 @@ impl Lock {
         !self.walk.asks.is_empty() || !self.pending.is_empty() || !self.walk.renames.is_empty() || !self.walk.runs.is_empty()
     }
 
-    /// Whether a render it owes has a part of its film made already, so that the rest should be made by the same build.
-    pub(crate) fn has_a_film_begun(&self) -> bool {
-        let owed: std::collections::HashSet<&str> = self.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| take.key.as_str()).collect();
-        !owed.is_empty() && self.assets.values().flat_map(|held| &held.films).any(|film| film.of_shot.as_ref().is_some_and(|of| owed.contains(of.asked.as_str())))
+    /// Whether a render it owes, on a machine that's `there` or on one it didn't name, has begun its timeline's film: a shot of it is made, or is
+    /// sent and not among the runs `unbegun`. The same build makes the rest.
+    pub(crate) fn has_a_film_begun(&self, unbegun: &std::collections::HashSet<String>, there: &dyn Fn(&str) -> bool) -> bool {
+        let elsewhere = |target: &Target| !target.any && !target.on.is_empty() && target.on.iter().all(|on| matches!(on, On::Machine(name) if !there(name)));
+        let owed: std::collections::HashSet<&str> = self.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| !elsewhere(&take.target)).map(|take| take.key.as_str()).collect();
+        let of = |version: &Version| version.of_shot.as_ref().is_some_and(|of| owed.contains(of.asked.as_str()));
+        !owed.is_empty() && (self.assets.values().flat_map(|held| &held.films).any(of) || self.pending.iter().any(|(key, sent)| sent.run > 0 && of(&sent.version) && !unbegun.contains(key)))
     }
 
     /// The number `version` of `name` lands with: the one it was asked with, else the next, as when another computer's version took that
