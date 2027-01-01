@@ -427,7 +427,10 @@ const BOXES: &str = "- **Pictures:** Write a box's name where its picture is mea
 /// `guide` without what only the rewriter is asked: the request it gets, the object it answers with, which pictures it picks and what it sets.
 fn for_the_assistant(guide: &str) -> String {
     let (intro, _) = guide.split_once("\n## ").unwrap_or((guide, ""));
-    let form = intro.lines().find(|line| line.starts_with("Output **ONLY**")).and_then(|line| Some(format!("The full prompt is {}", line.split_once("`prompt` is ")?.1)));
+    let form = intro.lines().find(|line| line.starts_with("Output **ONLY**")).and_then(|line| match line.split_once("`prompt` is ") {
+        Some((_, form)) => Some(format!("The full prompt is {form}")),
+        None => line.split_once("}`. ").map(|(_, form)| format!("The full prompt is plain text. {form}")),
+    });
     let mut kept = vec![form.unwrap_or_default()];
     // Sheets of a Character that no box has by these names, with the lines below it.
     let mut views = false;
