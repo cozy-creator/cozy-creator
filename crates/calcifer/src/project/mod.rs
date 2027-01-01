@@ -45,6 +45,7 @@ mod guess;
 pub(crate) mod graph;
 mod history;
 pub(crate) mod leftovers;
+mod light;
 pub(crate) mod purge;
 
 #[cfg(test)]
@@ -11111,7 +11112,7 @@ impl Walk {
         let (grabbed, access) = tokio::task::spawn_blocking(move || {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let access = access.here();
-            (tools::frame(&ffmpeg, &path, early, &dir), access)
+            (tools::frame(&ffmpeg, &path, early, None, (&dir, ".tmp")), access)
         }).await.map_err(|e| unfinished(&e, "frame"))?;
         // This task's from here on: what it asks of the project is granted beside it.
         let _access = access.here();

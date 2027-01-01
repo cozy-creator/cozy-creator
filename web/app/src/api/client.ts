@@ -1095,6 +1095,16 @@ export class Client {
     return `${project(id)}/thumbs/${fileOf(sha256)}?preview=true`
   }
 
+  /** What the Timeline plays in place of a video that a browser plays badly; `204`: it plays well itself (cl-1948). */
+  light(id: string, sha256: string): string {
+    return `${project(id)}/thumbs/${fileOf(sha256)}?light=true`
+  }
+
+  /** A video's own picture at second `at`, as large as the video. */
+  picture(id: string, sha256: string, at: number): string {
+    return `${project(id)}/thumbs/${fileOf(sha256)}?at=${at}`
+  }
+
   file(id: string, file: string): string {
     return `${project(id)}/${file.split("/").map(encodeURIComponent).join("/")}`
   }

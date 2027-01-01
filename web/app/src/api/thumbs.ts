@@ -200,6 +200,34 @@ export function heldPreview(transport: Pick<Transport, "fetch" | "media">, proje
   }
 }
 
+/** Says of `project`'s video `sha256` whether Calcifer's `path` has a light copy of it, or makes one, or it's played itself: it plays well, or no
+ *  copy can be made. Until what this returns is called. */
+export function lightCopy(transport: Pick<Transport, "fetch">, project: string, sha256: string, path: string, then: (said: "light" | "making" | "itself") => void): () => void {
+  let stopped = false
+  const ask = () => {
+    transport.fetch(path, { method: "HEAD" }).then((answer) => {
+      if (stopped) return
+      if (answer.status === 202) {
+        then("making")
+        return asked.pending()
+      }
+      if (!answer.ok) return asked.failed()
+      asked.shown()
+      then(answer.status === 204 ? "itself" : "light")
+    }).catch((error: unknown) => {
+      if (stopped) return
+      if (error instanceof DOMException && error.name === "AbortError") asked.held()
+      else asked.failed()
+    })
+  }
+  const asked = asking(project, sha256, path, ask, () => then("itself"))
+  asked.start()
+  return () => {
+    stopped = true
+    asked.stop()
+  }
+}
+
 /** What the stream says: a thumbnail made; a project locked or unlocked, so anything of it may read differently; or, starting over, that
  *  anything may have been. */
 export function heardThumb(event: StreamEvent) {
