@@ -8747,10 +8747,16 @@ impl Walk {
         }
         // A picture kept of a take is looked for in the new one first, and then this is read again.
         let owed = kept::owed(doc, lock, stand, i);
-        if !owed.is_empty() {
+        // A shot after a cut is written from what the one before it showed.
+        let before = if asset.skips_rewrite() { vec![] } else { kept::unseen(doc, lock, stand, i) };
+        if !owed.is_empty() || !before.is_empty() {
             member.leave();
             let priority = next.take.as_ref().map(folder::Take::priority).unwrap_or_default();
-            return match self.finds_again(&key, &name, &owed, &target, priority).await {
+            let looked = async {
+                self.finds_again(&key, &name, &owed, &target, priority).await?;
+                self.looks_over(&key, &name, &before, &target, priority).await
+            };
+            return match looked.await {
                 Err(error) if error.code == CANCELED => self.folder().update_walk(|walk| walk.leaves(&key, Left::Canceled)).map(drop),
                 Err(error) if error.code != UNMADE => Err(error),
                 _ => {

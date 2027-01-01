@@ -214,11 +214,8 @@ pub(super) fn collect_context_from_prompts(
                 let Some(m) = graph::mention(inner) else {
                     continue;
                 };
-                m
+                super::kept::sent_as(m)
             };
-            if parsed.comes_after() {
-                continue;
-            }
             let role = if parsed.is_edit() {
                 "edit".to_owned()
             } else if let Some(slot) = parsed.slot_key() {

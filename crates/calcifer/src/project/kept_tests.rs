@@ -134,6 +134,67 @@ fn a_kept_picture_is_found_again_in_the_next_take() {
     });
 }
 
+/// A shot after a cut is given the last frame of the one before and notes of what that really showed. Both are looked for once, stay with that take, and
+/// are looked for again in a new one. With nothing there yet, or no such frame, the shot is made all the same.
+#[test]
+fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        for (name, prompt) in [("Quay", "A quay at dawn."), ("Pier", "<after:Quay> She walks along a pier."), ("Boat", "<after:Quay> A boat puts out.")] {
+            film.asks(Method::POST, "assets", json!({"name": name, "exact": true, "kind": "video", "tool": "minimax-h3/generate", "fields": {"prompt": prompt}})).await;
+        }
+        let files = |sent: &Value| sent["prompt"]["references"].as_array().map(|all| all.iter().map(|one| one["file"].clone()).collect::<Vec<_>>()).unwrap_or_default();
+        // Nothing of Quay is there: it's made without, and its model is told nothing of it.
+        renders(&film, "Pier").await;
+        let alone = film.sent(1).await;
+        assert!(files(&alone).is_empty() && !alone["prompt"].to_string().contains("after:"), "{alone}");
+        film.makes(1).await;
+        film.is_over().await;
+
+        renders(&film, "Quay").await;
+        film.makes(2).await;
+        film.is_over().await;
+        let still = still_at(root.path());
+        renders(&film, "Pier").await;
+        let (last, whole) = {
+            let last = film.sent(3).await;
+            film.searched(3, Ok(Some(&still))).await;
+            (last, film.sent(4).await)
+        };
+        assert_eq!((&last["from_s"], &whole["from_s"]), (&json!(-2.0), &Value::Null));
+        assert!(whole["also"].as_str().unwrap().ends_with("A quay at dawn."), "{whole}");
+        film.searched(4, Ok(None)).await;
+        let sent = film.sent(5).await;
+        assert_eq!(files(&sent), [json!(folder::hash(&still).unwrap())], "{sent}");
+        assert!(sent["prompt"].to_string().contains("a red scarf in her hand") && !sent["prompt"].to_string().contains("after:"), "{sent}");
+        film.makes(5).await;
+        film.is_over().await;
+        // Another shot after it: nobody looks again.
+        renders(&film, "Boat").await;
+        assert_eq!(files(&film.sent(6).await), [json!(folder::hash(&still).unwrap())]);
+        film.makes(6).await;
+        film.is_over().await;
+
+        // Another Quay, whose end shows nobody: the notes alone are there, and the shot is made.
+        let second = root.path().join("second.mp4");
+        filmed(&second, "testsrc=", 5);
+        film.asks(Method::PATCH, "assets/Quay", json!({"fields": {"prompt": "A quay at noon."}})).await;
+        renders(&film, "Quay").await;
+        film.makes_a(7, &second).await;
+        film.is_over().await;
+        renders(&film, "Pier").await;
+        assert_eq!(film.sent(8).await["video"], json!(folder::hash(&second).unwrap()));
+        film.searched(8, Ok(None)).await;
+        film.searched(9, Ok(None)).await;
+        assert!(files(&film.sent(10).await).is_empty());
+        film.makes(10).await;
+        film.is_over().await;
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Nothing in the new film shows it: the assistant is told so, and what mentions it isn't made with the nearest thing, but refused.
 #[test]
 fn nothing_is_an_answer() {

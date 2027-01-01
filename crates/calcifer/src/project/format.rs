@@ -1266,12 +1266,6 @@ impl Doc {
                             reads[i].push(Reading { asset: j, number: Some(number), said: mention });
                         }
                     }
-                    // It waits for that shot where both are made, and is given nothing of it.
-                    Some((j, None)) if graph::mention(&mention).is_some_and(|read| read.comes_after()) => {
-                        if j != i && !upstream[i].contains(&j) {
-                            upstream[i].push(j);
-                        }
-                    }
                     // Left by a cycle of text assets. What has no tool sends its words nowhere, so it reads nothing by them.
                     // A Character's unpinned raw photos track their source boxes as reads without creating upstream render edges.
                     Some((j, None)) if self.assets[j].text.is_some() => {}
@@ -1803,7 +1797,8 @@ impl Doc {
                 .shown_enhanced()
                 .is_some_and(|ep| match ep.basis.as_deref() {
                     None => false,
-                    Some(held) if held.starts_with(PLANNED) => self.planned_basis(i).as_deref() == Some(held),
+                    // Written before the shot it comes after was there: once that's known, it's written out again from what it showed.
+                    Some(held) if held.starts_with(PLANNED) => self.planned_basis(i).as_deref() == Some(held) && !super::kept::seen(self, lock, done, i),
                     held => basis_holds(held, basis.as_deref()) && self.mentions_chosen(i, ep),
                 });
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
@@ -1870,7 +1865,7 @@ impl Doc {
         }
         // Of the pictures kept with a take, those that are mentioned by name.
         for said in self.effective_mentions_of(i) {
-            let Some((part, (j, number))) = graph::mention(&said).and_then(|read| read.part).zip(self.mentioned(i, &said)) else { continue };
+            let Some((part, (j, number))) = graph::mention(&said).and_then(|read| super::kept::sent_as(read).part).zip(self.mentioned(i, &said)) else { continue };
             let Some(read) = reads.iter_mut().find(|read| read.asset == j && read.number == number) else { continue };
             if let Some(picture) = super::kept::picture(self, lock, done, j, number, part) {
                 read.files.entry(part.to_owned()).or_insert(picture);

@@ -899,7 +899,7 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
-            if mention.comes_after() || binder.declared_slot(&slot_key).is_some() || binder.picks_up(&slot_key) {
+            if binder.declared_slot(&slot_key).is_some() || binder.picks_up(&slot_key) {
                 return PromptAction::Strip;
             }
         }
@@ -1661,7 +1661,8 @@ impl<'a> Binder<'a> {
             self.character_error.get_or_insert_with(|| format!("<{inner}> needs a Character with an approved Look."));
             return PromptAction::Strip;
         }
-        if mention.comes_after() {
+        // Nothing is kept yet of how the shot before ended: it isn't made, or nobody looked. This one is made without.
+        if graph::mention(inner).is_some_and(|read| read.comes_after()) && self.kind_of(&mention).is_none() {
             return PromptAction::Strip;
         }
         // Count the edit before assigning this mention to the required video input.
@@ -2360,7 +2361,7 @@ impl<'a> Binder<'a> {
         let (role, stripped) = graph::strip_role(inner);
         match self.call.doc.dotted_box(stripped) {
             Some(_) => Some(graph::Mention { role, name: stripped, version: None, part: None, span: None }),
-            None => graph::mention(inner),
+            None => graph::mention(inner).map(super::kept::sent_as),
         }
     }
 
@@ -2476,7 +2477,11 @@ impl<'a> Binder<'a> {
         let made_by = version.and_then(|version| version.tool.clone()).unwrap_or_default();
         let metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
         let asset_type = asset.asset_type.clone();
-        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description: asset.description.clone(), metadata, made_by, own: Some(j) == self.call.own, asset_type, uncut: false }))
+        let description = match version.filter(|_| mention.part == Some(super::kept::ENDED)).and_then(folder::Version::notes) {
+            Some(notes) => format!("How the shot before this one ended, a whole frame of it: take the place, its things, and who stands where from it. Camera, framing and poses are this shot's own. What the shot before really showed, which still holds where the words don't say otherwise: {notes}"),
+            None => asset.description.clone(),
+        };
+        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description, metadata, made_by, own: Some(j) == self.call.own, asset_type, uncut: false }))
     }
 
     /// The run's own reference `mention` names, whole: no version, part or range of it.

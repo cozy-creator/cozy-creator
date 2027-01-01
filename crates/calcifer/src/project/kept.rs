@@ -22,6 +22,24 @@ use crate::{api::Api, placement, vlm};
 
 /// The key of its file in a take's metadata of it.
 const PICTURE: &str = "picture";
+/// What `<after:Quay>` is sent as: the last whole frame of Quay's take that shows everybody, kept with it under this name, beside notes of what the
+/// take really showed (cl-1952). The shot after the cut is written from both.
+pub(super) const ENDED: &str = "as_it_ended";
+const NOTES: &str = "notes";
+const EVERYBODY: &str = "The last moment that shows everybody who is in it, whole or nearly so, and most of the place.";
+const MATTERS: &str = "The moment that best shows the thing that matters most for the story: large, whole, sharp and uncovered. No person, and nothing that belongs to the place.";
+const ASKS: &str = "You keep the continuity notes of a film. The next shot is made from your notes by somebody who hasn't seen this one. Write down what the pictures show, \
+    not what the words ask for, and be concrete: numbers, colours, materials, positions. Leave out what can't be seen. \
+    Place: what kind of place, what stands where in it. Light: time of day, weather, where the light comes from, colours. \
+    People: each by the name that the words give in angle brackets: where they are at the end and beside what, which way body and face point, each piece of clothing with its colour, \
+    what they hold, what is different on them from the beginning, how they seem. Things: those that matter for the story, at most three, each with shape, material, colours and marks, \
+    so that it could be drawn again, and where it is at the end. Ground, sea, walls and furniture belong to the place. Others: how many people without a name, where, what they do. \
+    As it ends: who and what is where in the last picture, in two sentences.";
+
+/// `read` as it's sent: `<after:Quay>` is the frame kept of how Quay ended.
+pub(super) fn sent_as(read: graph::Mention<'_>) -> graph::Mention<'_> {
+    if read.comes_after() { graph::Mention { role: graph::MentionRole::Reference, part: Some(ENDED), ..read } } else { read }
+}
 
 /// What was asked of the film, as `FRAME_FINDER` is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -59,6 +77,11 @@ impl Version {
             Value::String(sha256) => Some(sha256),
             _ => None,
         }
+    }
+
+    /// What it really showed, for the shot that comes after it. None: nobody has looked yet.
+    pub(crate) fn notes(&self) -> Option<&str> {
+        self.metadata.get(ENDED)?.get(NOTES)?.as_str()
     }
 
     /// The files of all that's kept with it.
@@ -189,7 +212,70 @@ pub(super) fn owed(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Vec<
     all
 }
 
+/// A take that box `i` comes after and that nobody has looked over yet.
+pub(super) struct Before {
+    of: String,
+    number: u32,
+    film: String,
+    words: String,
+}
+
+/// Whether somebody has looked over a take that box `i` comes after.
+pub(super) fn seen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> bool {
+    let after = |said: &String| graph::mention(said).filter(|read| read.comes_after()).and_then(|_| doc.mentioned(i, said));
+    doc.effective_mentions_of(i).iter().filter_map(after).any(|(j, number)| take(doc, lock, stand, j, number).is_some_and(|(_, version)| version.notes().is_some()))
+}
+
+/// The takes that box `i` comes after, to be looked over before it's written out.
+pub(super) fn unseen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Vec<Before> {
+    let mut all: Vec<Before> = vec![];
+    for said in doc.effective_mentions_of(i) {
+        if !graph::mention(&said).is_some_and(|read| read.comes_after()) { continue }
+        let Some((j, number)) = doc.mentioned(i, &said) else { continue };
+        let Some((held, version)) = take(doc, lock, stand, j, number) else { continue };
+        let Some(film) = version.files.get("video").filter(|_| version.notes().is_none()) else { continue };
+        let of = doc.assets[j].name.clone();
+        if !all.iter().any(|one| one.of == of) {
+            all.push(Before { of, number: version.number, film: film.clone(), words: held.text_of(version.number).unwrap_or_default().to_owned() });
+        }
+    }
+    all
+}
+
 impl Walk {
+    /// Looks over the takes that box `name` comes after, before job `job` makes it: how each ended, and what it showed. Both stay with the take.
+    pub(super) async fn looks_over(&self, job: &str, name: &str, before: &[Before], target: &Target, priority: Priority) -> Result<(), Error> {
+        let _one_at_a_time = tokio::select! {
+            turn = self.looking.lock() => turn,
+            () = self.canceled(job) => return Err(Error::new(Kind::Validation, CANCELED, "The render was canceled.")),
+        };
+        for Before { of, number, film, words } in before {
+            let there = self.folder().reading_lock(|lock| lock.asset(of).and_then(|held| held.version(*number)).is_none_or(|version| version.notes().is_some()))?;
+            if there { continue }
+            let ended = Sought { query: EVERYBODY.into(), from_s: Some(-2.0) };
+            let whom = format!("how {of} ended");
+            let (last, taking) = self.searched(job, name, film, (FRAME_FINDER, ended.asks()), &whom, target, priority).await?;
+            let mut whole = Sought { query: MATTERS.into(), from_s: None }.asks();
+            whole.insert("also".into(), json!(format!("{ASKS} The words that the video was made from: {words}")));
+            let (notes, taking_too) = self.searched(job, name, film, (FRAME_FINDER, whole), &whom, target, priority).await?;
+            let notes = notes.result.as_ref().and_then(|said| said.get("answer")?.as_str()).unwrap_or_default().to_owned();
+            let access = vault::admit_work(&self.project).await?;
+            tokio::task::block_in_place(|| {
+                let _read = access.here();
+                let Value::Object(mut said) = json!(ended) else { unreachable!("a struct is an object") };
+                // Without such a frame the notes alone are given.
+                if let Ok(one) = found(self.folder(), &last)? {
+                    said.extend([(PICTURE.to_owned(), json!(one.sha256)), ("at_s".to_owned(), json!(one.at_s)), ("why".to_owned(), json!(one.why))]);
+                }
+                said.insert(NOTES.to_owned(), json!(notes));
+                self.folder().act(|| self.folder().update_lock(|lock| assets::set_metadata(lock, of, *number, ENDED, said.clone())))?;
+                drop((taking, taking_too));
+                Ok::<_, Error>(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Looks for what box `name` is `owed` in the takes that it mentions it of, before job `job` makes it. Then what it reads is to be read again.
     pub(super) async fn finds_again(&self, job: &str, name: &str, owed: &[Owed], target: &Target, priority: Priority) -> Result<(), Error> {
         // Another take of it may look for the same: it's looked for once.
