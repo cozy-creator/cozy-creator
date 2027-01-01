@@ -1,0 +1,16 @@
+name: cr-805-streams-joined
+# Lives on this check branch only: tests and kernels of #6697 on top of #6694.
+on:
+  push:
+    branches: [check/cr-805-streams-joined]
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo check --locked -p strassen --lib --tests --features test-hooks --keep-going; cargo check --locked -p strassen --features cuda,test-hooks --lib --examples --keep-going
+      - run: cargo test --locked -p strassen-kernels -p strassen --lib
