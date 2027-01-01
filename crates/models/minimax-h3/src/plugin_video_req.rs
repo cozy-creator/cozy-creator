@@ -1652,10 +1652,18 @@ impl MinimaxH3Request {
     /// audio-enabled `<Video N>` reference overrides the plate's soundtrack.
     #[inline]
     pub fn should_encode_guide_audio(&self) -> bool {
-        self.hear_source_audio
-            && !self.clip_is_a_reference()
-            && !self.has_explicit_audio_ref()
-            && !self.has_video_audio_ref()
+        self.keeps_guide_sound() && !self.clip_is_a_reference()
+    }
+
+    /// Whether the film has the clip's own sound, which H3 needn't hear for that.
+    fn keeps_guide_sound(&self) -> bool {
+        self.hear_source_audio && !self.has_explicit_audio_ref() && !self.has_video_audio_ref()
+    }
+
+    /// How many of its frames H3 gets of a clip that's a reference: as many as the film is long.
+    pub(crate) fn clip_frames(&self) -> Option<usize> {
+        let clip = self.guide_video.as_ref().filter(|_| self.clip_is_a_reference())?;
+        Some(H3GuideWindow::resolve(self.num_frames, clip.video_frames_at_24fps(), false).guide_frames as usize)
     }
 
     /// Whether this request may invoke `AudioVAE` (for target audio decode or conditioning encode).
@@ -1670,6 +1678,7 @@ impl MinimaxH3Request {
             return true;
         }
         if let Some(ref guide) = self.guide_video
+            && !self.clip_is_a_reference()
             && guide.probe_video_has_audio().unwrap_or(true)
         {
             return true;
@@ -1781,7 +1790,7 @@ impl MinimaxH3Request {
         }) {
             return Some(path);
         }
-        if self.should_encode_guide_audio()
+        if self.keeps_guide_sound()
             && let Some(ref guide) = self.guide_video
             && let MediaSource::Staged(path) = guide
             && guide.probe_video_has_audio() != Some(false)
@@ -2684,6 +2693,11 @@ mod tests {
             without.guide_video = None;
             let rows = |r: &MinimaxH3Request| r.step_rows(InferenceProfile::Fast).unwrap();
             assert_eq!(rows(&moves) == rows(&without), reference, "{kind:?}");
+            // The film keeps the clip's own sound, whether H3 hears it or not.
+            let mut sounds = moves.clone();
+            sounds.guide_video = Some(MediaSource::Staged("plate.mp4".into()));
+            assert_eq!(sounds.original_audio_source(), Some(Path::new("plate.mp4")), "{kind:?}");
+            assert_eq!((sounds.should_encode_guide_audio(), sounds.needs_audio_vae()), (!reference, !reference), "{kind:?}");
         }
 
         // Q1 with active locked audio (audio-bearing plate OR explicit `<Audio 1>`): MUST NOT

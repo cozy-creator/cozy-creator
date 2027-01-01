@@ -258,6 +258,7 @@ impl MinimaxH3Request {
                     }) else {
                         continue;
                     };
+                    let frames = self.clip_frames().filter(|_| reference.is_edit).map_or(frames, |most| frames.min(most));
                     let clip = clip_canvas_size(probe.width, probe.height).map_err(geometry)?;
                     let latent_frames = encoded_latent_frames(frames as u32) as usize;
                     vision += reference_video_vision_tokens(clip.width, clip.height, frames, f64::from(H3_FPS));

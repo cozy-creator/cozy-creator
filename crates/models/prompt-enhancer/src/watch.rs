@@ -9,11 +9,12 @@ const ASKED: &str = "Whoever is replaced there is the performer. If they are sev
     Say only what the pictures show. Of anybody else only what the two do with each other. Say \"the performer\" for them, and nothing of their looks or clothes, of the room, the light or the camera. \
     Short sentences in the present tense, without seconds or numbers of pictures.";
 
-/// The question about `clip`, for an edit that `wish` asks for.
-pub(crate) fn asked(clip: &str, wish: &str) -> Map<String, Value> {
+/// The question about `clip`, for an edit that `wish` asks for. No more of it is looked at than the film is long, 15 s if nobody says.
+pub(crate) fn asked(clip: &str, wish: &str, film_s: Option<f64>) -> Map<String, Value> {
     let mut payload = Map::from_iter([
         ("videos".into(), json!([clip])),
         ("prompt".into(), json!(format!("The film is to be made once more with somebody else in it: \"{}\" {ASKED}", wish.replace("<__media__>", "")))),
+        ("video_end".into(), json!(film_s.unwrap_or(15.0))),
         ("thinking".into(), json!(true)),
         ("reasoning_effort".into(), json!("low")),
         ("max_tokens".into(), json!(3000)),

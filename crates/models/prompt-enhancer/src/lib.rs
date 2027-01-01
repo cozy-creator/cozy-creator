@@ -1375,7 +1375,7 @@ pub mod ops {
                 && let Some(plate) = bundle.available_assets.iter_mut().find(|asset| asset.role == AssetRole::Edit && asset.kind.eq_ignore_ascii_case("video"))
                 && let Some(clip) = input.clip.as_ref().map(strassen_model::staged_media_digest).filter(|clip| !clip.is_empty())
             {
-                let env = ChildCallEnvelope::new(Value::Object(watch::asked(&clip, &bundle.human_prompt)))
+                let env = ChildCallEnvelope::new(Value::Object(watch::asked(&clip, &bundle.human_prompt, bundle.duration_s)))
                     .with_models(build_child_model_override("model", &checkpoint, &input.loras));
                 let does = match answer_of(req, QWEN4_ASK_OP, env).await {
                     Ok(answer) => whole(&answer).map(|does| api::think::strip_think_blocks(does).replace(['<', '>'], "").split_whitespace().collect::<Vec<_>>().join(" ")).map_err(|unused| unused.why),
@@ -3096,7 +3096,7 @@ N/A";
             calls.into_iter().map(|call| call.payload["payload"].clone()).collect::<Vec<_>>()
         };
         let calls = ask("motion_transfer");
-        assert_eq!((calls.len(), &calls[0]["videos"]), (2, &json!([digest])));
+        assert_eq!((calls.len(), &calls[0]["videos"], &calls[0]["video_end"]), (2, &json!([digest]), &json!(15.0)));
         assert!(calls[1]["prompt"].as_str().unwrap().contains("context_only: true) — what happens in it, in order: The performer kneels. They get up."), "{}", calls[1]["prompt"]);
         let calls = ask("character_swap");
         assert!(calls.len() == 1 && !calls[0]["prompt"].as_str().unwrap().contains("what happens in it"));

@@ -481,6 +481,7 @@ fn decode_all_reference_media(
     canvas_h: u32,
     default_short_edge: u32,
     locked_audio_window: Option<(f64, f64)>,
+    clip_frames: Option<usize>,
 ) -> Result<Vec<DecodedRefMedia>> {
     enum ProbedRef {
         PlateOpening,
@@ -536,6 +537,8 @@ fn decode_all_reference_media(
                 };
                 let (probe, resampled_frames) = probe_video_resampled_frame_count(path, H3_FPS)
                     .map_err(|e| Error::Config(e.to_string()))?;
+                // Of the clip that's edited no more than the film is long.
+                let resampled_frames = clip_frames.filter(|_| r.is_edit).map_or(resampled_frames, |most| resampled_frames.min(most));
                 let clip = clip_canvas_size(probe.width, probe.height)
                     .map_err(|e| Error::Config(format!("invalid reference video geometry: {e}")))?;
                 video_tokens = video_tokens.saturating_add(reference_video_vision_tokens(
@@ -1101,6 +1104,7 @@ fn prepare_or_resume_h3_inputs<'r>(
         eff_req.height,
         default_reference_image_short_edge(profile),
         locked_audio_window,
+        eff_req.clip_frames(),
     )?;
     let decoded_keyframes = eff_req.keyframes.iter()
         .map(|pinned| Ok((pinned.at, decode_and_resize_image(&pinned.picture, eff_req.width, eff_req.height)?)))
