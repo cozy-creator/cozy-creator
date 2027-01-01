@@ -875,6 +875,9 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let block = tool.as_ref().and_then(|tool| held.remove(tool));
     let mut fields: Map<String, Value> = ABOUT.iter().filter_map(|field| Some(((*field).to_owned(), held.remove(*field)?))).collect();
     fields.extend(block.and_then(|block| block.as_object().cloned()).unwrap_or_default());
+    // The full text that its model gets, where there's one that holds: `edit` finds its text there too.
+    let full = held.get(format::ENHANCED).and_then(Value::as_object).and_then(|all| all.values().find(|held| held["active"] == true)?.get("prompt").cloned());
+    fields.extend(full.map(|full| ("expanded".to_owned(), full)));
     let saw = Saw { name: name.clone(), id, etag, rev: Some(read.rev) };
     if let Some(field) = field {
         let value = one(&name, field, &fields)?;
@@ -908,7 +911,7 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     if !films.is_empty() {
         said.insert("in_films".into(), films.into_iter().map(|(film, clips)| (film, json!(clips))).collect::<Map<_, _>>().into());
     }
-    fields.retain(|field, value| ABOUT.contains(&field.as_str()) || set.contains_key(field) || named(field) || (field == node::LORAS && *value != json!([])));
+    fields.retain(|field, value| field == "expanded" || ABOUT.contains(&field.as_str()) || set.contains_key(field) || named(field) || (field == node::LORAS && *value != json!([])));
     // Its words stand below the rest just as they are, so that `edit` finds them.
     let words = [TEXT, "prompt"].iter().find(|field| fields.get(**field).and_then(Value::as_str).is_some_and(|words| !words.trim().is_empty()));
     let words = words.and_then(|field| fields.remove(*field)).and_then(|words| words.as_str().map(str::to_owned)).unwrap_or(shots);
@@ -1204,6 +1207,10 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     }
     let (now, etag) = (own(field), held.etag());
     drop(read);
+    // Its full text is looked through too: what stands in both is the short one's, and the full one is written anew from that.
+    let full = if field == "prompt" && !old.is_empty() && !now.contains(old) { full_of(&at.project.folder, &name)?.filter(|full| full.contains(old)) } else { None };
+    let in_full = full.is_some();
+    let now = full.unwrap_or(now);
     let occurrences = if old.is_empty() { usize::from(now.trim().is_empty()) } else { now.matches(old).count() };
     let words = match occurrences {
         0 => return Err(wrong(format!("Failed to edit, 0 occurrences found for old_string in {name}. No edits made. The exact text in old_string was not found. Use read_box to verify."))),
@@ -1211,7 +1218,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         n if n > 1 && args.given.get("replace_all") != Some(&Value::Bool(true)) => return Err(wrong(format!("Failed to edit. Found {n} occurrences for old_string in {name} but replace_all was not enabled."))),
         _ => now.replace(old, new),
     };
-    let given = if field == TEXT { json!({ "name": name, TEXT: words }) } else { json!({ "name": name, "fields": { "prompt": words }, "expanded": args.given.get("expanded") }) };
+    let given = if field == TEXT { json!({ "name": name, TEXT: words }) } else if in_full { json!({ "name": name, "expanded": words }) } else { json!({ "name": name, "fields": { "prompt": words }, "expanded": args.given.get("expanded") }) };
     let args = Args { of: "write_box", given: given.as_object().cloned().unwrap_or_default() };
     let doing = write_box(at, &args).await?;
     // Somebody was at it in the very moment: it's done again, on what stands there now.
@@ -1219,6 +1226,12 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         return Err(Error::new(Kind::Conflict, apply::RACED, format!("{name} changed while this was worked out.")));
     }
     Ok(doing)
+}
+
+/// The full text that box `name` shows for its model, also one that its short words have left behind.
+fn full_of(folder: &folder::Folder, name: &str) -> Result<Option<String>, Error> {
+    let doc = format::Doc::load(folder)?;
+    Ok(doc.find(name).and_then(|i| doc.assets[i].shown_enhanced()?.prompt.clone()))
 }
 
 /// Said of a full prompt for a box whose model is chosen as it's rendered.
@@ -1284,6 +1297,30 @@ async fn for_full<'a>(at: &At<'_>, args: &Args<'a>, full: &str) -> Result<(Args<
     Ok((Args { of: args.of, given }, notes.iter().map(|note| format!("\n{note}")).collect(), keeps))
 }
 
+/// A call whose prompt is its box's full text (`is_full`), with it as that, and what's said of it.
+async fn in_its_place<'a>(at: &At<'_>, args: &Args<'a>) -> Result<(Args<'a>, String), Error> {
+    let mut given = args.given.clone();
+    let as_given = |given| Ok((Args { of: args.of, given }, String::new()));
+    let words = given.get("prompt").or_else(|| given.get("fields")?.get("prompt")).and_then(Value::as_str).map(str::to_owned);
+    let Some(words) = words.filter(|_| args.words("expanded").is_none_or(|full| full.trim().is_empty())) else { return as_given(given) };
+    let held = at.project.folder.reading_boxes(|written| {
+        let held = written.get(args.named("name")?)?;
+        let own = |field: &str| held.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
+        Some((held.name.clone(), own("tool"), own("prompt")))
+    })?;
+    let Some((name, has, short)) = held else { return as_given(given) };
+    let id = args.named("tool").unwrap_or(&has);
+    if id.trim().is_empty() || !is_full(&toolbox::tool_of(at.api, id, &at.project.folder.dir).await?.package, &short, &words) {
+        return as_given(given);
+    }
+    given.remove("prompt");
+    if let Some(fields) = given.get_mut("fields").and_then(Value::as_object_mut) {
+        fields.remove("prompt");
+    }
+    given.insert("expanded".into(), words.into());
+    Ok((Args { of: args.of, given }, format!("\n{name}{ITS_PLACE}")))
+}
+
 async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let folder = &at.project.folder;
     let mut given = args.given.clone();
@@ -1301,10 +1338,11 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         }
     }
     let args = &Args { of: args.of, given };
-    let full = args.words("expanded").filter(|words| !words.trim().is_empty());
     let usual;
     let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
     // After `usually`, which finds the box that the name means.
+    let (args, moved) = &in_its_place(at, args).await?;
+    let full = args.words("expanded").filter(|words| !words.trim().is_empty());
     let with = match full { Some(full) => Some(for_full(at, args, full).await?), None => None };
     let (args, said, keeps) = with.as_ref().map_or((args, "", true), |(args, said, keeps)| (args, said.as_str(), *keeps));
     let full = full.filter(|_| keeps).map(str::to_owned);
@@ -1329,6 +1367,7 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let short = short.or_else(|| Some(read.written.get(named)?.get("prompt")?.as_str()?.to_owned()));
     let mut doing = write_onto(at, args, read, short.zip(full)).await?;
     doing.did.output += left_out;
+    doing.did.output += moved;
     doing.did.output += said;
     Ok(doing)
 }

@@ -2593,6 +2593,42 @@ fn a_full_prompt_is_kept_beside_a_short_one_that_stays() {
     });
 }
 
+/// `edit` reaches a full text as it does the short one, and a text in a model's own form is never put over the short one, by whichever function it comes.
+#[test]
+fn an_edit_reaches_the_full_text_and_leaves_the_short_one() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let now = |chat: &Chat, name: &str| {
+            let (doc, lock) = (Doc::load(&chat.project.folder).unwrap(), chat.project.folder.lock().unwrap());
+            let (i, stand) = (doc.find(name).unwrap(), doc.stand(&lock));
+            (chat.field(name, "prompt"), doc.enhanced_in_force(i, &stand).and_then(|held| held.prompt.clone()))
+        };
+        let edit = |name: &str, old: &str, new: &str| ("edit", json!({"name": name, "old_string": old, "new_string": new}));
+        // As Qwen4 did it: both texts with a name that no box has, put right one after the other.
+        let did = chat.does("A table", &[
+            ("write_box", json!({"name": "Table", "kind": "image", "tool": IMAGE, "prompt": "<Ines> at a table.", "expanded": "A photograph of the woman in <Ines>. She sits at an oak table."})),
+            edit("Table", "<Ines> at a table.", "<shot_1> at a table."),
+            edit("Table", "the woman in <Ines>. She sits", "the woman in <shot_1>. She sits"),
+            ("read_box", json!({"name": "Table"})),
+            edit("Table", "a stool", "a bench"),
+        ]).await;
+        assert!(did[..4].iter().all(|did| !did.failed) && did[4].failed, "{did:?}");
+        let full = "A photograph of the woman in <shot_1>. She sits at an oak table.";
+        assert_eq!(now(&chat, "Table"), (json!("<shot_1> at a table."), Some(full.to_owned())));
+        assert!(did[3].output.contains(full) && did[3].output.ends_with("---\n<shot_1> at a table."), "{}", did[3].output);
+
+        let walk = "summary:\n[reference generation] <Subject 1> walks on.\n\nsubject_definitions:\n<Subject 1> is the woman in <shot_1>.";
+        let run = walk.replace("walks", "runs");
+        chat.does("A film", &[("plan_timeline", json!({"name": "Film", "shots": [{"shot": "Walk", "prompt": "<shot_1> walks on.", "seconds": 6}]}))]).await;
+        for (by, full) in [(edit("Walk", "<shot_1> walks on.", walk), walk), (("write_box", json!({"name": "Walk", "prompt": run})), run.as_str())] {
+            let did = chat.does("In full", &[by]).await;
+            assert!(!did[0].failed && did[0].output.contains("so it's kept as its full text"), "{did:?}");
+            assert_eq!(now(&chat, "Walk"), (json!("<shot_1> walks on."), Some(full.to_owned())));
+        }
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// Each shot says how it follows another. That stands in its words, and the answer says what hangs together in the film.
 #[test]
 fn a_shot_says_how_it_follows() {
