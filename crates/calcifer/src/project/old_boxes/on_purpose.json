@@ -379,7 +379,7 @@
    "/write/0/spec/payload/tools/functions/5/parameters/properties/text": null,
    "/write/0/spec/payload/tools/functions/5/parameters/properties/tool/description": "Its id",
    "/write/0/spec/payload/tools/functions/5/parameters/required/0": "tool",
-   "/write/0/spec/payload/tools/functions/6/description": "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
+   "/write/0/spec/payload/tools/functions/6/description": "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot; not for a 3D scene, which begin_scene explains. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
    "/write/0/spec/payload/tools/functions/6/name": "read_guide",
    "/write/0/spec/payload/tools/functions/6/parameters/properties/name/description": "film, or a model's id",
    "/write/0/spec/payload/tools/functions/7/description": "Replaces exact text in a box's words. Read the box before. Include enough context for one exact match.",
@@ -555,7 +555,7 @@
    },
    "/write/0/spec/payload/tools/functions/14": {
     "name": "begin_scene",
-    "description": "Begins a Scene: a film planned as a crude 3D play before anything is rendered, when several shots share a place and it matters who is where. Answers how it's told.",
+    "description": "Begins a 3D scene: a film planned as a crude 3D play, with who stands where in each shot, before any picture is made. Call it first when somebody asks for a 3D scene, or to see who stands where. Answers how it's told.",
     "parameters": {
      "type": "object",
      "properties": {

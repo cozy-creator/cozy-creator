@@ -186,7 +186,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "read_guide",
-            description: "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
+            description: "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot; not for a 3D scene, which begin_scene explains. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
             parameters: takes(json!({"name": {"type": "string", "description": "film, or a model's id"}}), &["name"]),
             asks: false,
             does: "read the guide {}",
