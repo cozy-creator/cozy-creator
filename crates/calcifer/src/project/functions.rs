@@ -1209,7 +1209,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     // Its full text is looked through too: what stands in both is the short one's, and the full one is written anew from that.
     let full = if field == "prompt" && !old.is_empty() && !now.contains(old) { full_of(at.api, &at.project.folder, &name)?.filter(|(full, _)| full.contains(old)) } else { None };
     if let Some((_, false)) = full {
-        return Err(wrong(format!("Failed to edit. That stands only in {name}'s full text, which is from before its words changed: it's written anew from them before the render. What its `prompt` doesn't say yet belongs there, in a few words. To keep a full text of your own, give the whole of it to write_box as `expanded`.")));
+        return Err(wrong(format!("Failed to edit. That stands only in {name}'s full text, which isn't sent as things stand: it's written anew before a render, if prompts are rewritten. What its `prompt` doesn't say yet belongs there, in a few words. To keep a full text of your own, give the whole of it to write_box as `expanded`.")));
     }
     let in_full = full.is_some();
     let now = full.map_or(now, |(full, _)| full);
@@ -1230,7 +1230,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     Ok(doing)
 }
 
-/// The full text of box `name` for its model, and whether it holds: one from before its words changed isn't sent.
+/// The full text of box `name` for its model, and whether it's sent as things stand.
 fn full_of(api: &Api, folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
     let (doc, lock) = (format::Doc::load(folder)?, folder.lock()?);
     let Some(i) = doc.find(name) else { return Ok(None) };

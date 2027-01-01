@@ -8994,8 +8994,8 @@ impl Walk {
                                     &explicit_fields,
                                 )
                         });
-                    // A rewriter named for this render alone writes, whoever wrote what's there.
-                    let goes = |ep: &format::EnhancedPrompt| ep.goes_with(&effective_mode) && (take_rewriter.is_none() || ep.rewriter.as_deref() == Some(effective_mode.as_str()));
+                    // A rewriter named for this render alone writes, and the assistant's isn't sent.
+                    let goes = |ep: &format::EnhancedPrompt| ep.goes_with(&effective_mode) && (take_rewriter.is_none() || ep.by() == api::calcifer::project::WrittenBy::Rewriter);
                     let cached_ep = if pickup_adds_inferable {
                         None
                     } else if is_auto {
