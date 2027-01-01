@@ -123,6 +123,9 @@ fn flagship(key: &str, t: Tensor, heads: u64, outer: &[String]) -> Vec<(String, 
             return [("pre", sixth(0, 1, &[4])), ("post", sixth(1, 1, &[4])), ("res", sixth(2, 4, &[4, 4]))].map(|(what, t)| (format!("{layer}.mhc_bias_{what}_{part}"), t)).into();
         }
     }
+    if key.ends_with(".attention.sinks") {
+        return vec![(key.to_owned(), Tensor { shape: [&[1], &t.shape[..]].concat(), ..t })];
+    }
     let Some(stem) = key.strip_suffix(".weight") else { return vec![(key.to_owned(), t)] };
     if let Some(layer) = stem.strip_suffix(".mlp.merge_linear") {
         return vec![(format!("{}.merge_linear.weight", layer.replace("block.layers", "block.merges")), t)];
