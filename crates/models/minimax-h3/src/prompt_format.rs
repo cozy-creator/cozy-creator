@@ -559,9 +559,10 @@ pub fn segment_call(
     // the words without Qwen4 the guide video.
     let from_clip = used.iter().any(|r| r.kind == K::SourceVideo);
     if from_clip {
+        work = work.replace("guide video", "guide plate").replace("Guide video", "Guide plate");
         // H3 doesn't hear that clip, so it isn't told of its sound.
         work = work.lines().filter(|line| !copies_the_clips_sound(line)).collect::<Vec<_>>().join("\n");
-        for name in ["the guide plate", "The guide plate", "Guide plate", "guide plate", "the guide video", "The guide video"] {
+        for name in ["the guide plate", "The guide plate", "Guide plate", "guide plate"] {
             work = work.replace(name, "<Video 1>");
         }
     }
