@@ -332,6 +332,41 @@ fn an_older_film_is_chosen_and_a_deleted_one_comes_back() {
     });
 }
 
+/// A shot's film keeps all that its function was asked with, from the moment it's sent, and is read as a take is. One that's deleted isn't read any more.
+#[test]
+fn a_shots_film_keeps_what_was_sent() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Gulls in the light of <s1:last>.")).await;
+        film.renders().await;
+        film.accepted(1).await;
+        let first = film.sent(1).await;
+        let on_its_way: Vec<_> = film.project.folder.walk_now().unwrap().pending.values().filter_map(|sent| sent.version.request.clone()).collect();
+        assert_eq!(json!(on_its_way), json!([first]));
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        let second = film.sent(2).await;
+        assert!(first["prompt"].to_string().contains("A ferry leaves the quay.") && second["prompt"].to_string().contains("sha256:"), "{first} {second}");
+        for (shot, sent) in [("s1", first), ("s2", second)] {
+            let id = &film.films(shot)[0];
+            let read = film.asks(Method::GET, &format!("assets/Movie/films/{id}"), json!({})).await;
+            assert_eq!((&read["request"], &read["id"], &read["seed"], &read["state"]), (&sent, &json!(id), &sent["seed"], &json!("done")), "{read}");
+            assert_eq!(read["fields"]["video_shot"], json!(shot), "{read}");
+            assert!(read["file"].is_string() && read["outputs"]["video"].is_string(), "{read}");
+        }
+        let id = film.films("s2").remove(0);
+        film.project.folder.update_lock(|lock| lock.asset_mut("Movie", "").films.iter_mut().for_each(|film| film.request = None)).unwrap();
+        assert_eq!(film.asks(Method::GET, &format!("assets/Movie/films/{id}"), json!({})).await.get("request"), None, "one from before this was kept");
+        film.asks(Method::DELETE, &format!("assets/Movie/films/{id}"), json!({})).await;
+        let gone = reqwest::get(format!("{}/assets/Movie/films/{id}", film.at)).await.unwrap();
+        assert_eq!(gone.status(), 404);
+        film.api.down().await.unwrap();
+    });
+}
+
 /// A film is no take of its box: `<Movie.1>` of a box that only has an imported video goes on naming that one.
 #[test]
 fn a_film_is_no_take_of_a_box_that_has_none() {
@@ -692,6 +727,9 @@ fn nothing_is_left_of_a_deleted_videos_films() {
         let frame = files.iter().find(|file| file.extension().is_some_and(|end| end == "png") && file.file_name().unwrap().to_string_lossy().starts_with(super::folder::hex_of(&of))).expect("the frame cut for the second shot");
         let frame = std::fs::read(frame).unwrap();
         assert!(!holds(&made).is_empty() && !holds(&frame).is_empty());
+        // What the second was asked with names the frame, which holds it no longer than the film.
+        let named = film.project.folder.lock().unwrap().asset("Movie").unwrap().films_of("s2")[0].request.clone().unwrap();
+        assert!(json!(named).to_string().contains("sha256:"), "{named:?}");
 
         let folder = &film.project.folder;
         film.asks(Method::DELETE, "assets/Movie", json!({})).await;
@@ -923,9 +961,12 @@ fn whom_a_shot_takes_over_stays_in_an_encrypted_project() {
         film.searched(2, Ok(Some(&still))).await;
         film.accepted(3).await;
         assert_eq!(outside(), (vec![], true), "while the shot is made");
+        let keeps = |version: &super::folder::Version| json!(version.request).to_string().contains(MARA);
+        assert!(film.project.folder.walk_now().unwrap().pending.values().any(|sent| keeps(&sent.version)));
         film.makes(3).await;
         film.lands(1).await;
         assert_eq!(outside(), (vec![], true), "once it's made");
+        assert!(film.project.folder.lock().unwrap().asset("Movie").unwrap().films_of("s2").iter().any(|film| keeps(film)));
         film.api.down().await.unwrap();
     });
 }
