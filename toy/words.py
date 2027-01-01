@@ -12,7 +12,7 @@ if sys.argv[1] == "--compare":
         print(f"WORDS {n}, {len(w)} tokens: " + "; ".join(said))
     sys.exit()
 import torch; sys.path.insert(0, sys.argv[1]); src = open(sys.argv[1] + "/inference/pipeline/inference_engine.py").read(); i = src.index("NEGATIVE_PROMPT ="); import ast
-none = ast.literal_eval(next(n.value for n in ast.parse(src).body if isinstance(n, ast.Assign) and n.targets[0].id == "NEGATIVE_PROMPT"))
+line = next(n for n in ast.parse(src).body if isinstance(n, ast.Assign) and n.targets[0].id == "NEGATIVE_PROMPT"); none = eval(compile(ast.Expression(line.value), "upstream", "eval"), {})
 import importlib.util; spec = importlib.util.spec_from_file_location("q", sys.argv[1] + "/inference/model/qwen35.py"); q = importlib.util.module_from_spec(spec); spec.loader.exec_module(q)
 out = pathlib.Path(sys.argv[3]); texts = [none] + [open(p).read().strip() for p in sys.argv[4:]]
 for bits, t in ((32, torch.float32), (16, torch.bfloat16)):
