@@ -1336,6 +1336,7 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     locked_params: Mapping[str, JsonValue] | None
     ref_limits: Mapping[str, JsonValue] | None
     images: Sequence[MediaInput]
+    clip: MediaInput | None
     guide: str | None
     mode: Literal["qwen4", "official"]
     target_model: str | None
