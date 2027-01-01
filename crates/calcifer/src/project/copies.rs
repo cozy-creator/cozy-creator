@@ -47,8 +47,7 @@ pub(super) fn clear(api: &Api, folder: &Folder) -> Result<Left, Error> {
     let here: Vec<PathBuf> = gone.iter().filter_map(|sha256| folder.path(&lock.files.get(sha256)?.path)).collect();
     if !here.is_empty() {
         folder.update_lock(|lock| lock.files.retain(|sha256, _| !gone.contains(sha256)))?;
-        here.iter().for_each(|path| purge::remove(path));
-        purge::forget_derived(&folder.dir, &gone);
+        purge::forget_files(&folder.dir, &gone, &here);
     }
     let digests: BTreeSet<Digest> = gone.iter().filter_map(|sha256| sha256.parse().ok()).collect();
     // Uploaded since the last deletion, it's being added again: a file like any other, which the next deletion looks at.
