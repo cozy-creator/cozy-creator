@@ -241,7 +241,6 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             ),
             asks: false,
             does: "look for something in {}",
-            tells: None,
             run: |at, args| Box::pin(find(at, args)),
         },
     ]
