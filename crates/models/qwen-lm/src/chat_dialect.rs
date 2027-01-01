@@ -365,7 +365,7 @@ pub fn render_qwen_chat(
                 let (mut words, mut made) = (false, 0);
                 for part in *parts {
                     match part {
-                        Part::Thinking(_) => {}
+                        Part::Thinking(_) | Part::Calling(_) => {}
                         Part::Text(txt)
                             if txt.trim().is_empty()
                                 && (dialect.trims || dialect.compact_thinking) => {}

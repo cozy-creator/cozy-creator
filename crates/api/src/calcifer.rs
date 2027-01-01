@@ -1283,6 +1283,17 @@ pub enum Event {
         delta: String,
         byte_offset: u64,
     },
+    /// What is known of a call that a model is writing: live, and never kept. The answer's record has the call once it's whole. One of
+    /// the same `index` says it anew.
+    #[serde(rename = "call.writing")]
+    CallWriting {
+        /// Its place among the answer's calls, from 0.
+        index: u32,
+        /// Its function.
+        name: String,
+        /// Its first argument, as a call's arguments are said; `{}` until that's written.
+        arguments: String,
+    },
 }
 
 impl Event {
@@ -1356,7 +1367,7 @@ impl Event {
                 sequence_number, ..
             } => Some(*sequence_number),
             Event::Progress { .. } | Event::Waiting { .. } | Event::Arriving { .. } | Event::OutputTextDelta { .. }
-            | Event::ReasoningTextDelta { .. } => None,
+            | Event::ReasoningTextDelta { .. } | Event::CallWriting { .. } => None,
         }
     }
 

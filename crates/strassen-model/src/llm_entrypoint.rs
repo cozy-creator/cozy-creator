@@ -616,7 +616,7 @@ pub(crate) async fn run_llm_plan(
             match part {
                 Part::ToolCall { id, name, arguments } => calls.push(PlanCall { id, name, arguments }),
                 Part::Thinking(words) => thought.push_str(&words),
-                Part::Text(_) => {}
+                Part::Text(_) | Part::Calling(_) => {}
             }
         }
         let parsed_json =

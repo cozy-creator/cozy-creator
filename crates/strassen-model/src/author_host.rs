@@ -1899,6 +1899,7 @@ impl HostAuthorSession {
                     let (part_kind, chunk) = match &delta.part {
                         Part::Text(s) => ("text", s.as_str()),
                         Part::Thinking(s) => ("thinking", s.as_str()),
+                        Part::Calling(s) => ("calling", s.as_str()),
                         Part::ToolCall { .. } => return,
                     };
                     if chunk.is_empty() {
