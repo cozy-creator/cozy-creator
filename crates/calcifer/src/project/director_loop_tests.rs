@@ -1289,7 +1289,7 @@ fn watch_shot_diagnosis_retry_limit_candidate_films_single_undo_and_note_protect
             .expect("w1 tool message present");
         let imgs = watch_msg["images"].as_array().expect("watch_shot attached images");
         assert_eq!(imgs.len(), 3, "watch_shot must send extracted keyframes to Qwen-4");
-        let clips_dir = director_loop::watch_cache_dir(&project.folder, api.machines.hubs.home()).unwrap();
+        let clips_dir = director_loop::watch_cache_dir(&project.folder).unwrap().to_path_buf();
         let video_hex = final_view.candidate_films[0]
             .video_sha256
             .as_deref()
@@ -1489,7 +1489,7 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
 
         // While OPEN: watch/cutout cache directory MUST live strictly inside the mounted vault view!
         let clips_dir =
-            director_loop::watch_cache_dir(&project.folder, api.machines.hubs.home()).unwrap();
+            director_loop::watch_cache_dir(&project.folder).unwrap().to_path_buf();
         assert!(
             clips_dir.starts_with(&project.folder.dir),
             "encrypted watch/cutout cache must stay inside vault view ({}), got {}",

@@ -982,7 +982,7 @@ fn cut(
     let seen = seen(pieces, &ranges);
     let native = |piece: &Piece, probe: &Probe| probe.steady && piece.shape.is_some_and(|shape| !retimed(&shape, fps));
     let io = |e: std::io::Error| failed(format!("Cozy couldn't use its cut cache at {}: {e}.", cache.display()));
-    std::fs::create_dir_all(cache).map_err(io)?;
+    let _place = crate::private_io::place(cache)?;
     let work = tempfile::tempdir_in(cache).map_err(io)?;
     let video = work.path().join("video.mp4");
     // A picture's bitrate says nothing of a video's.
