@@ -115,7 +115,7 @@ fn main() {
                     })?;
                     Ok(made.into_iter().flatten().collect())
                 }).unwrap();
-                let mut be = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig::default());
+                let mut be = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig { enable_cuda_graphs: std::env::var_os("GRAPHS").is_some(), ..LiveBackendConfig::default() });
                 be.bind_weight_source(weights.clone());
                 let plan = match compile_plan_for(&graph, &be, &budget).and_then(|ladder| ladder.primary().cloned()) {
                     Ok(plan) => plan,
