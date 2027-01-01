@@ -315,7 +315,8 @@ async fn encrypted_while_cropped(config: &HarnessConfig, runner: &CozyRunner) ->
     let (at, pass) = (scratch.path.to_string_lossy().into_owned(), scratch.write_support_file("pass.txt", &random_hex(16))?.to_string_lossy().into_owned());
     let made = runner.run_json("new, unencrypted, for a crop", &["new", &at, "--unencrypted", "--no-open", "--json"], &scratch.support_dir)?;
     let (id, picture) = (made["id"].as_str().unwrap_or_default(), scratch.support_dir.join("large.png"));
-    let drawn = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=14000x14000,noise=alls=20:allf=t", "-compression_level", "1", "-frames:v", "1"]).arg(&picture).status()?;
+    // Small as a file, so the encryption is quick, and long to crop.
+    let drawn = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=14000x14000", "-frames:v", "1"]).arg(&picture).status()?;
     if !drawn.success() { return Err(failed("ffmpeg made no picture".into())); }
     runner.run_ok_stdin("bring in a large picture", &["apply", "-f", "-", "--json"], &scratch.path, &format!("large:\n  kind: image\n  takes:\n    - file: {}\n", picture.display()))?;
     let (url, token) = calcifer(runner)?;
