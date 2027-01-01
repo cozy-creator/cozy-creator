@@ -2586,6 +2586,10 @@ fn a_shot_says_how_it_follows() {
         ]).await;
         assert_eq!((chat.field("Low", "prompt"), full(&chat, "Low").as_deref()), (json!("<first-frame:shot_2> A quay, <shot_1> on it."), Some("summary:\nShe stands on the quay, <shot_1>.")), "{said:?}");
         assert!(said[2].output.contains("as its full text is written for them"), "{said:?}");
+        // Given in its model's own form where the short words belong, it's the full text all the same.
+        let formed = chat.does("In full, in the wrong place", &[gate("summary:\nShe waits on the quay, <shot_1>.", json!({})), ("read_box", json!({"name": "Low"}))]).await;
+        assert!(formed[0].output.contains("so it's kept as its full text"), "{formed:?}");
+        assert_eq!((chat.field("Low", "prompt"), full(&chat, "Low").as_deref()), (json!("<first-frame:shot_2> A quay, <shot_1> on it."), Some("summary:\nShe waits on the quay, <shot_1>.")));
         // What a person wrote there stays, and no text for other words is sent in its place.
         chat.edits("Low", json!({"fields": {"prompt": "A quay in the snow."}})).await;
         let theirs = chat.does("Again", &[gate("A quay in the sun.", json!({"expanded": "summary:\nSun."})), ("read_box", json!({"name": "Low"}))]).await;

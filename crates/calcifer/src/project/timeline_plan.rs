@@ -608,11 +608,19 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let mut stays = false;
         // Given again as they were first written, they lack only what this function has put into them since.
         let plain = |words: &str| without(words, &["pickup", "first_frame", "last_frame"]);
-        if let Some(prompt) = shot.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty() && said.is_none_or(|said| plain(said) != plain(prompt))) {
+        let given = |words: &Option<String>| words.as_deref().map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned);
+        let (mut short, mut whole) = (given(&shot.prompt), given(&shot.expanded));
+        // Words in its model's own form are its full text, wherever they're given: the short ones, with what they go on from, stay.
+        let in_form = |words: &str| ::api::guides::written_in_form(&tool.package, words);
+        if said.is_some_and(|said| !in_form(said)) && whole.is_none() && short.as_deref().is_some_and(in_form) {
+            whole = short.take();
+            notes.push(format!("{name}'s `prompt` is written in its model's own form, so it's kept as its full text, and the short one stays."));
+        }
+        if let Some(prompt) = short.as_deref().filter(|prompt| said.is_none_or(|said| plain(said) != plain(prompt))) {
             let own = || history::last_by(folder, &name, Some(&words.field)).is_some_and(|by| by.via == history::CHAT);
             match said {
                 // Its own words, which no full text stands for or a new one comes with: what they follow and begin on is kept.
-                Some(said) if own() && (shot.expanded.is_some() || !in_full(there)) => drop(block.insert(words.field.clone(), with_slots(prompt, said).into())),
+                Some(said) if own() && (whole.is_some() || !in_full(there)) => drop(block.insert(words.field.clone(), with_slots(prompt, said).into())),
                 Some(_) if own() => notes.push(format!("{name}'s words stay as they are, as its full text is written for them. edit changes them.")),
                 Some(_) => {
                     notes.push(format!("{name}'s words stay as they are: the person changed them. Read them with read_box, and give its `expanded` for them, without a `prompt`."));
@@ -704,8 +712,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
             did.push(name.clone());
         }
         let mut node = Map::from_iter([(id, Value::Object(block))]);
-        if let Some(full) = shot.expanded.as_deref().map(str::trim).filter(|full| !full.is_empty() && !stays) {
-            expanded.push((name.clone(), full.to_owned()));
+        if let Some(full) = whole.filter(|_| !stays) {
+            expanded.push((name.clone(), full));
         }
         if there.is_some() {
             node.insert("rev".into(), rev.clone().into());
