@@ -43,12 +43,11 @@ pub(super) fn clear(api: &Api, folder: &Folder) -> Result<Left, Error> {
         let _ = folder.copies_gone();
         return Ok(Left::Nothing);
     }
-    let (pieces, mut waits) = pieces(api, folder, &lock, &mut gone)?;
+    let (pieces, mut waits) = pieces(folder, &lock, &mut gone)?;
     let here: Vec<PathBuf> = gone.iter().filter_map(|sha256| folder.path(&lock.files.get(sha256)?.path)).collect();
     if !here.is_empty() {
         folder.update_lock(|lock| lock.files.retain(|sha256, _| !gone.contains(sha256)))?;
-        here.iter().for_each(|path| purge::remove(path));
-        purge::forget_derived(&folder.dir, &gone);
+        purge::forget_files(&folder.dir, &gone, &here);
     }
     let digests: BTreeSet<Digest> = gone.iter().filter_map(|sha256| sha256.parse().ok()).collect();
     // Uploaded since the last deletion, it's being added again: a file like any other, which the next deletion looks at.
@@ -69,10 +68,9 @@ pub(super) fn clear(api: &Api, folder: &Folder) -> Result<Left, Error> {
 
 /// The clips cut from the films `gone`, and from those clips, each with its hash, which joins `gone`. But for one that's a file of the project that something
 /// still needs; and whether that can't be told now. What a cut of an earlier Calcifer's left as that was killed goes, as nothing tells of which film it is.
-fn pieces(api: &Api, folder: &Folder, lock: &Lock, gone: &mut BTreeSet<String>) -> Result<(BTreeMap<PathBuf, String>, bool), Error> {
+fn pieces(folder: &Folder, lock: &Lock, gone: &mut BTreeSet<String>) -> Result<(BTreeMap<PathBuf, String>, bool), Error> {
     let own = folder.dir.join(private_io::OWN).join("clips");
-    let clips: Vec<(String, PathBuf)> = purge::caches(api).into_iter().chain([own])
-        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
+    let clips: Vec<(String, PathBuf)> = std::fs::read_dir(own).into_iter().flatten().flatten()
         .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path())).collect();
     let earlier = |path: &Path| files::changed_ms(path).is_some_and(|at| at < purge::started_ms());
     clips.iter().filter(|(name, path)| name.starts_with(clip::UNFINISHED) && earlier(path)).for_each(|(_, path)| purge::remove(path));

@@ -266,7 +266,7 @@
    },
    "/write/0/spec/payload/tools/functions/12": {
     "name": "render",
-    "description": "Makes new takes of boxes. Of a Timeline it makes the shots that have none yet; once all have one, it puts the film together.",
+    "description": "Makes new takes of boxes. It answers at once, and they're made while you go on: you're told as the first is there, and once all are. Of a Timeline it makes the shots that have none yet; once all have one, it puts the film together.",
     "parameters": {
      "type": "object",
      "properties": {
@@ -282,6 +282,40 @@
        "minimum": 1,
        "maximum": 8,
        "description": "Of each. Left out: 1"
+      },
+      "more": {
+       "type": "boolean",
+       "description": "These come on top of takes of it that are on their way"
+      }
+     },
+     "required": [
+      "names"
+     ],
+     "additionalProperties": false
+    }
+   },
+   "/write/0/spec/payload/tools/functions/14": {
+    "name": "list_renders",
+    "description": "Lists what is being rendered now, and what waits.",
+    "parameters": {
+     "type": "object",
+     "properties": {},
+     "required": [],
+     "additionalProperties": false
+    }
+   },
+   "/write/0/spec/payload/tools/functions/15": {
+    "name": "cancel_render",
+    "description": "Stops renders that aren't needed any more, running or waiting. Of a Timeline, its shots'.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "names": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "minItems": 1
       }
      },
      "required": [

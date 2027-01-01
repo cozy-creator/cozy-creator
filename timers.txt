@@ -63,6 +63,7 @@ crates/calcifer/src/project/mod.rs | Projects::linger | tokio::sleep_until | dyn
 crates/calcifer/src/project/mod.rs | heard_of | elapsed_cmp | HEARD_FOR | n | cache TTL for recently seen project metadata
 crates/calcifer/src/project/mod.rs | stop | instant_deadline | LOCK_DRAIN | e | a moved project's opening waits for its database's uses where it was, or is refused; ends none
 crates/calcifer/src/project/purge.rs | start | tokio::timeout | wait | d | wake purge loop when next undo/retention deadline arrives
+crates/calcifer/src/project/thumbs.rs | lighten | recv_timeout | LOOKS | n | sampling cadence: whether the light copy being made has to make way
 crates/calcifer/src/project/vault.rs | create_new | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before locking new vault
 crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | post-unmount retry window to clean up runtime folder
 crates/calcifer/src/project/vault.rs | end_moved | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before ending a moved project's view
@@ -140,6 +141,7 @@ crates/cozy-journeys/src/journeys/j10_kept_projects.rs | User::previewed | elaps
 crates/cozy-journeys/src/journeys/j10_kept_projects.rs | records | busy_timeout | 10s | a | the journey's write to a Calcifer's records waits for that one's own
 crates/cozy-journeys/src/journeys/j10_kept_projects.rs | within | elapsed_cmp | 300ms | e | how long the journey waits for a state it needs, given by its caller, before it fails
 crates/cozy-journeys/src/journeys/j10_kept_projects/gaps.rs | run | elapsed_cmp | 1s | e | how long the journey lets the computer be gone, looking each second that nothing closes
+crates/cozy-journeys/src/journeys/j1_vault.rs | encrypted_among_thumbnails | instant_deadline | 120s | e | how long the journey waits for one thumbnail before it fails
 crates/cozy-journeys/src/journeys/j8_rental_disk.rs | until | instant_deadline | 90s | e | how long the journey waits for a state it needs before it fails
 crates/cozy-runtime/src/activity.rs | listed | elapsed_cmp | UNSEEN | n | prune inactive client activity entries from UI listing
 crates/cozy-runtime/src/ahead.rs | make_way | wait_timeout_while | LET_GO | e | post-cancel drain grace for speculative prepare tasks to release holds

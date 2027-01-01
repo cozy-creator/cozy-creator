@@ -1,4 +1,4 @@
-//! `GET|HEAD /v1/projects/{id}/thumbs/{sha256}?w=&strip=&preview=&wave=`: a small picture of a project's file, by Calcifer's own ffmpeg: a
+//! `GET|HEAD /v1/projects/{id}/thumbs/{sha256}?w=&strip=&preview=&wave=&light=&at=`: a small picture of a project's file, by Calcifer's own ffmpeg: a
 //! picture with its alpha, a video's poster, a strip of its frames side by side or its preview, a sound's waveform or a video's. Each is kept
 //! in its project, in `.thumbs/` beside `files/` (an encrypted project's inside its encrypted store), named by hash, size and strip, so it
 //! never changes. What the canvas draws of a file (a picture, a video's poster and its preview) is made as the file lands (cl-982; Paul,
@@ -32,8 +32,11 @@ use crate::{
 
 /// The ffmpegs a project's files may have going at once, for this and for measuring.
 pub(super) static FFMPEGS: Semaphore = Semaphore::const_new(2);
+type Line = LazyLock<(Mutex<Queue>, Notify)>;
 /// What's to be drawn: what a page waits on first, then what landed.
-static QUEUE: LazyLock<(Mutex<Queue>, Notify)> = LazyLock::new(Default::default);
+static QUEUE: Line = LazyLock::new(Default::default);
+/// The light copies to be made, one after the other (`light`): each takes minutes, and holds up no picture.
+static COPIES: Line = LazyLock::new(Default::default);
 
 /// Where a project keeps its thumbnails, beside `files/`.
 pub(super) const STORE: &str = ".thumbs";
@@ -52,6 +55,10 @@ const FLAT: f64 = 12.0;
 /// The one row of a video's frames that the page asks for, on a timeline and under a pointer on a box (its `ROW_FRAMES`, `ROW_WIDTH`):
 /// how many, and how wide each is.
 const ROW: (u32, u32) = (16, 256);
+/// The ending of the empty file that says a video needs no light copy.
+const PLAYS: &str = "plays";
+/// What the name of a light copy that isn't finished goes on with.
+const UNFINISHED: &str = ".unfinished-";
 /// How long a preview lasts, and its longer side.
 const PREVIEW_S: f64 = 3.0;
 const PREVIEW_SIDE: u32 = 480;
@@ -68,6 +75,11 @@ pub(super) struct Asked {
     /// A video's sound as a waveform: none if it has no sound.
     #[serde(default)]
     wave: bool,
+    /// A video's light copy, for the Timeline's player (`light`): `204` if the file itself plays well.
+    #[serde(default)]
+    light: bool,
+    /// A video's picture at this second, as large as the video and never kept: what a person takes from it, where the page shows a copy.
+    at: Option<f64>,
     /// A media element's request: each `Range` answer at most a megabyte (`files::Asked`, cl-1220).
     #[serde(default)]
     pieces: bool,
@@ -81,7 +93,6 @@ struct Drawing {
     /// The file, under `root`.
     source: PathBuf,
     sha256: String,
-    private: bool,
     field: &'static str,
     /// How long it lasts, when that is measured.
     seconds: f64,
@@ -91,12 +102,23 @@ struct Drawing {
     wave: bool,
     /// An orbit's: its poster and preview start at its front, frame 0, the picture it turns from (cl-1131).
     front: bool,
+    /// Its light copy.
+    light: Option<Light>,
+}
+
+#[derive(Clone)]
+struct Light {
+    /// Whose file it is, as the queue names it.
+    asset: String,
+    /// A run made it.
+    ours: bool,
 }
 
 impl Drawing {
     fn name(&self) -> String {
         let hex = folder::hex_of(&self.sha256).to_ascii_lowercase();
         let front = if self.front { "-front" } else { "" };
+        if self.light.is_some() { return format!("{hex}-light") }
         match (self.preview, self.field, self.frames) {
             (true, "audio", _) => format!("{hex}-audio-playback"),
             (true, ..) => format!("{hex}-preview{front}"),
@@ -109,6 +131,10 @@ impl Drawing {
     /// Its store and name: what it's queued under.
     fn key(&self) -> String {
         format!("{}\0{}", self.root.display(), self.name())
+    }
+
+    fn line(&self) -> &'static Line {
+        if self.light.is_some() { &COPIES } else { &QUEUE }
     }
 }
 
@@ -140,10 +166,10 @@ pub(super) async fn thumb(
             .get(&format!("sha256:{hex}"))
             .and_then(|file| {
                 let path = folder.path(&file.path).filter(|at| std::fs::symlink_metadata(at).is_ok_and(|meta| meta.file_type().is_file()))?;
-                Some((file.field(), file.lasts_ms() as f64 / 1000.0, path, lock.turns(&file.sha256)))
+                Some((file.field(), file.lasts_ms() as f64 / 1000.0, path, lock.turns(&file.sha256), (asked.light && file.field() == "video").then(|| Light::of(&lock, &file.sha256))))
             })
     };
-    let Some((field, seconds, source, turns)) = here else {
+    let Some((field, seconds, source, turns, light)) = here else {
         // A take's file still on its way here, its run ended on its machine (cl-1108): not drawn yet, as one being drawn isn't. It's
         // drawn as it lands, and the `thumb` event says so.
         let digest = format!("sha256:{hex}");
@@ -161,6 +187,9 @@ pub(super) async fn thumb(
     if !matches!(field, "image" | "video" | "audio") {
         return Err(Refusal(Error::new(Kind::Validation, "thumb_unsupported", format!("{named} is {field}, and Cozy makes thumbnails only of pictures, videos and sounds."))));
     }
+    if let Some(at) = asked.at.filter(|at| field == "video" && at.is_finite()) {
+        return taken(&api, &project.root, source, at).await.map_err(Refusal);
+    }
     let preview = asked.preview && matches!(field, "video" | "audio");
     let wave = asked.wave && field == "video" && !preview;
     let frames = asked.strip.filter(|_| field == "video" && !preview && !wave).map_or(0, |n| n.clamp(1, MOST_FRAMES));
@@ -168,7 +197,7 @@ pub(super) async fn thumb(
     let source = super::vault::logical(&source);
     let width = asked.w.unwrap_or(PICTURE).clamp(16, WIDEST);
     let front = turns && field == "video";
-    let drawing = Drawing { root: project.root.clone(), source, sha256: format!("sha256:{hex}"), private, field, seconds, width, frames, preview, wave, front };
+    let drawing = Drawing { root: project.root.clone(), source, sha256: format!("sha256:{hex}"), field, seconds, width, frames, preview, wave, front, light };
     let name = drawing.name();
     let Some(at) = kept(&folder.dir.join(STORE), &name) else {
         // Drawn next: `202 thumb_pending` now, which is no picture and no error, and the page hears `thumb` when it's there.
@@ -179,12 +208,36 @@ pub(super) async fn thumb(
         failed.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return Ok(failed);
     };
+    if at.extension().is_some_and(|ext| ext == PLAYS) {
+        return Ok((StatusCode::NO_CONTENT, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))]).into_response());
+    }
     let unreadable = |e: std::io::Error| Refusal(Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't read {}: {e}.", at.display())));
     let opened = std::fs::File::open(&at).map_err(unreadable)?;
     let len = opened.metadata().map_err(unreadable)?.len();
     let mut response = crate::files::send(opened, len, media_type(&at), &format!("\"{name}\""), &headers, asked.pieces).map_err(unreadable)?;
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(if private { "private, no-store" } else { crate::files::IMMUTABLE }));
     Ok(response)
+}
+
+/// The picture that a player of `source` shows at second `at`, as it looks there.
+async fn taken(api: &Arc<Api>, root: &FsPath, source: PathBuf, at: f64) -> Result<Response, Error> {
+    let (ffmpeg, ffprobe) = Host::new(api).ffmpeg().await?;
+    let access = super::vault::admit_root(root).await?;
+    let (dir, source) = (super::vault::resolve_path(root)?.join(STORE), super::vault::resolve_path(&source)?);
+    let png = tokio::task::spawn_blocking(move || {
+        let _access = access.here();
+        let failed = |why: String| Error::new(Kind::Validation, "frame_missing", format!("Cozy couldn't take a picture from this video: {why}."));
+        let (from, looks) = super::light::shown(&ffprobe, &source, at).map_err(failed)?;
+        // By its file, so it goes with that, whatever becomes of Cozy meanwhile.
+        let called = format!("{}-frame", source.file_stem().unwrap_or_default().to_string_lossy());
+        let dir = crate::private_io::place(&dir)?;
+        let take = |look: &String| tools::frame(&ffmpeg, &source, Some(from), Some(look), (&dir, &called));
+        let (picture, _) = take(&looks[0]).or_else(|why| looks.get(1).map_or(Err(why), take))?;
+        std::fs::read(picture.path()).map_err(|e| failed(e.to_string()))
+    })
+    .await
+    .map_err(|e| Error::internal("thumb_failed", e.to_string()))??;
+    Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, no-store")], png).into_response())
 }
 
 /// `202 Accepted`, `thumb_pending`: a thumbnail not there yet, which the page waits for, its `thumb` event or a while, as no error.
@@ -205,9 +258,8 @@ pub(super) fn landed(source: PathBuf, sha256: &str, field: &str, seconds: f64, f
         "video" => "video",
         _ => return,
     };
-    let private = super::vault::encrypted(&root);
     let sha256 = format!("sha256:{}", folder::hex_of(sha256).to_ascii_lowercase());
-    let picture = Drawing { root, source, sha256, private, field, seconds, width: PICTURE, frames: 0, preview: false, wave: false, front: front && field == "video" };
+    let picture = Drawing { root, source, sha256, field, seconds, width: PICTURE, frames: 0, preview: false, wave: false, front: front && field == "video", light: None };
     // Its frames before its preview: a timeline shows them at once, and a preview waits for a pointer.
     let more = (field == "video").then(|| [Drawing { width: ROW.1, frames: ROW.0, ..picture.clone() }, Drawing { width: 0, preview: true, ..picture.clone() }]);
     ask(picture, field == "image");
@@ -218,8 +270,8 @@ pub(super) fn landed(source: PathBuf, sha256: &str, field: &str, seconds: f64, f
 
 /// `drawing` queued, `first` when a page waits on it. False: ffmpeg couldn't draw it.
 fn ask(drawing: Drawing, first: bool) -> bool {
-    let key = drawing.key();
-    let mut queue = QUEUE.0.lock().expect("thumbnail queue");
+    let (key, line) = (drawing.key(), drawing.line());
+    let mut queue = line.0.lock().expect("thumbnail queue");
     if queue.failed.contains(&key) {
         return false;
     }
@@ -234,13 +286,13 @@ fn ask(drawing: Drawing, first: bool) -> bool {
         false => queue.jobs.push_back(drawing),
     }
     drop(queue);
-    QUEUE.1.notify_one();
+    line.1.notify_one();
     true
 }
 
 /// The next to draw, marked as being drawn.
-fn next() -> Option<Drawing> {
-    let mut queue = QUEUE.0.lock().expect("thumbnail queue");
+fn next(line: &Line) -> Option<Drawing> {
+    let mut queue = line.0.lock().expect("thumbnail queue");
     while let Some(drawing) = queue.jobs.pop_front() {
         let key = drawing.key();
         if queue.held.get(&key) == Some(&false) {
@@ -252,18 +304,17 @@ fn next() -> Option<Drawing> {
 }
 
 /// Draws what's queued, `DRAWERS` at a time, and tells each project's pages of each it drew, or couldn't. What Calcifer kept before
-/// thumbnails were kept in their projects goes.
+/// thumbnails and clips were kept in their projects goes.
 pub(crate) fn previews(api: Arc<Api>) {
-    let old = api.machines.hubs.home().root().join("cache").join("thumbs");
-    tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_dir_all(old);
-    });
-    for _ in 0..DRAWERS {
+    let home = api.machines.hubs.home();
+    let old = [home.cache_dir(), home.root().join("cache")].into_iter().flat_map(|cache| ["thumbs", "clips"].map(|made| cache.join(made))).collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || old.into_iter().for_each(|made| drop(std::fs::remove_dir_all(made))));
+    for line in std::iter::repeat_n(&QUEUE, DRAWERS).chain([&COPIES]) {
         let api = api.clone();
         tokio::spawn(async move {
             loop {
-                let Some(drawing) = next() else {
-                    QUEUE.1.notified().await;
+                let Some(drawing) = next(line) else {
+                    line.1.notified().await;
                     continue;
                 };
                 let (key, root, sha256) = (drawing.key(), drawing.root.clone(), drawing.sha256.clone());
@@ -276,12 +327,12 @@ pub(crate) fn previews(api: Arc<Api>) {
                     Err(error) => {
                         // Said, as a page only hears it failed (cl-1054: a Mac stored none, and nothing said why). Not an encrypted
                         // project's: what failed can name its files.
-                        if !drawing.private { warn!("thumbnail {} not made: {}: {}", drawing.name(), error.code, error.message); }
+                        if !super::vault::encrypted(&root) && error.kind != Kind::Conflict { warn!("thumbnail {} not made: {}: {}", drawing.name(), error.code, error.message); }
                         Err(error)
                     }
                 };
                 {
-                    let mut queue = QUEUE.0.lock().expect("thumbnail queue");
+                    let mut queue = line.0.lock().expect("thumbnail queue");
                     queue.held.remove(&key);
                     // What a lock or an unlock cut short, or no ffmpeg here yet, is drawn when it's asked again; what else failed isn't.
                     if made.as_ref().is_err_and(|error| !matches!(error.kind, Kind::Conflict | Kind::Unavailable)) {
@@ -297,8 +348,8 @@ pub(crate) fn previews(api: Arc<Api>) {
 /// `drawing`, set aside until its project's lock lets go: then queued first again, or forgotten if the project locked, as a lock or an
 /// unlock forgets what it cut short (a page asks for it again). One waiter a project.
 fn wait_for_project(drawing: Drawing) {
-    let root = drawing.root.clone();
-    let mut queue = QUEUE.0.lock().expect("thumbnail queue");
+    let (root, line) = (drawing.root.clone(), drawing.line());
+    let mut queue = line.0.lock().expect("thumbnail queue");
     let waiting = queue.waiting.entry(root.clone()).or_default();
     let first = waiting.is_empty();
     waiting.push(drawing);
@@ -308,7 +359,7 @@ fn wait_for_project(drawing: Drawing) {
     }
     tokio::spawn(async move {
         let open = super::vault::admit_root(&root).await.is_ok();
-        let mut queue = QUEUE.0.lock().expect("thumbnail queue");
+        let mut queue = line.0.lock().expect("thumbnail queue");
         for drawing in queue.waiting.remove(&root).unwrap_or_default() {
             let key = drawing.key();
             match open {
@@ -320,23 +371,38 @@ fn wait_for_project(drawing: Drawing) {
             }
         }
         drop(queue);
-        QUEUE.1.notify_waiters();
+        line.1.notify_waiters();
     });
 }
 
 /// A moment's admission to `drawing`'s project, now or not at all: `None` while a lock waits for it or holds it, and the drawing waits
 /// its turn on a task of its own (`wait_for_project`). Waiting here would hold up every other project's thumbnails behind one
-/// project's lock (cl-1025). A plain project has no gate.
-fn admitted(drawing: &Drawing) -> Result<Option<Option<super::vault::Read>>, Error> {
-    if !drawing.private {
-        return Ok(Some(None));
-    }
-    Ok(super::vault::try_admit_root(&drawing.root)?.map(Some))
+/// project's lock (cl-1025). A plain project has that gate too: its storage can change.
+fn admitted(drawing: &Drawing) -> Result<Option<super::vault::Read>, Error> {
+    super::vault::try_admit_root(&drawing.root)
 }
 
 /// The thumbnail called `name` in `dir`, if it is there.
 fn kept(dir: &FsPath, name: &str) -> Option<PathBuf> {
-    ["webp", "png", "jpg", "mp4", "flac"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|at| at.is_file())
+    ["webp", "png", "jpg", "mp4", "flac", PLAYS].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|at| at.is_file())
+}
+
+/// An encrypted project keeps its thumbnails and clips inside its store. What lies in its folder `root` instead goes: they're made again there.
+/// Only what's called as they are, and nothing that a link leads to.
+pub(super) fn clear_outside(root: &FsPath) {
+    let own = root.join(crate::private_io::OWN);
+    let there = |at: &FsPath| std::fs::symlink_metadata(at).is_ok_and(|meta| meta.is_dir());
+    if there(&own) && let Err(error) = std::fs::remove_dir_all(&own) { warn!(kind = %error.kind(), "clips outside their project's store stay"); }
+    let dir = root.join(STORE);
+    if !there(&dir) { return; }
+    let ours = |name: &str| name.starts_with(".making") || name.split_once('-').is_some_and(|(hex, _)| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) && ours(&entry.file_name().to_string_lossy()) && let Err(error) = std::fs::remove_file(entry.path()) {
+            warn!(kind = %error.kind(), "a thumbnail outside its project's store stays");
+        }
+    }
+    // Anything else in it keeps it.
+    let _ = std::fs::remove_dir(&dir);
 }
 
 /// `drawing` drawn into its project's store, unless it's there already. `None`: a lock waits for its project, or holds it.
@@ -358,7 +424,7 @@ async fn make(host: Host, mut drawing: Drawing) -> Result<Option<PathBuf>, Error
         let width = drawing.width;
         let thumb_name = name.clone();
         let fast = tokio::task::spawn_blocking(move || {
-            let _access = access.map(super::vault::Read::here);
+            let _access = access.here();
             draw_image_fast(&source, width, &dir, &thumb_name)
         })
         .await
@@ -370,13 +436,16 @@ async fn make(host: Host, mut drawing: Drawing) -> Result<Option<PathBuf>, Error
     // ffmpeg first, holding no turn and nothing of the project, then its turn: waiting for the ffmpeg Calcifer's start installs never
     // holds up another project's thumbnail (red 44170838119), and a lock queued on the project waits for neither (cl-1025).
     let (ffmpeg, ffprobe) = host.ffmpeg().await?;
+    if let Some(light) = drawing.light.clone() {
+        return lighten(&host, drawing, light, ffmpeg, ffprobe).await;
+    }
     let permit = FFMPEGS.acquire().await.expect("ffmpeg's turns never close");
     let Some(access) = admitted(&drawing)? else { return Ok(None) };
     let dir = super::vault::resolve_path(&drawing.root)?.join(STORE);
     drawing.source = super::vault::resolve_path(&drawing.source)?;
     tokio::task::spawn_blocking(move || {
         // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
-        let _access = access.map(super::vault::Read::here);
+        let _access = access.here();
         let _permit = permit;
         // The source path can disappear while waiting for FFmpeg. Only a successful draw is kept; a failed one is said by its drawer.
         crate::tools::quietly(|| draw(&ffmpeg, &ffprobe, &drawing, &dir, &name))
@@ -385,6 +454,110 @@ async fn make(host: Host, mut drawing: Drawing) -> Result<Option<PathBuf>, Error
     .await
     .map_err(|e| Error::new(Kind::Internal, "thumb_failed", e.to_string()))?
     .map(Some)
+}
+
+impl Light {
+    fn of(lock: &folder::Lock, sha256: &str) -> Self {
+        let held = lock.assets.values().filter(|asset| asset.files().any(|file| file == sha256));
+        let (mut asset, mut ours) = (String::new(), false);
+        for one in held {
+            if asset.is_empty() { asset.clone_from(&one.name); }
+            ours |= one.on_record().any(|version| version.run.is_some() && !version.imported && version.made().any(|file| file == sha256));
+        }
+        Self { asset, ours }
+    }
+}
+
+/// The light copy that's being made, by its file, for who deletes that.
+static LIGHTENING: Mutex<Option<(String, Arc<super::light::Making>)>> = Mutex::new(None);
+/// Held while one is made: however that ends, whoever waits for its end hears of it.
+struct Lightening(Arc<super::light::Making>);
+
+impl Lightening {
+    fn of(sha256: &str, making: &Arc<super::light::Making>) -> Self {
+        *LIGHTENING.lock().expect("light copy") = Some((sha256.to_owned(), making.clone()));
+        Self(making.clone())
+    }
+}
+
+impl Drop for Lightening {
+    fn drop(&mut self) {
+        *LIGHTENING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.0.over();
+    }
+}
+
+/// How often it's looked whether anybody waits for the project, or the file is gone.
+const LOOKS: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// No light copy of one of `files` is made any more as this returns, so nothing of Cozy's holds them open for one.
+pub(super) fn end_copies_of(files: &std::collections::BTreeSet<String>) {
+    let now = LIGHTENING.lock().expect("light copy").as_ref().filter(|(sha256, _)| files.contains(sha256)).map(|(_, making)| making.clone());
+    if let Some(making) = now { making.end_and_wait(); }
+}
+
+/// `make` of a light copy, listed in the queue while it's made, or word that the file needs none. It takes minutes, so it's made under the
+/// project's gate, a plain one's too, and ends for whoever waits there. It's made anew once they let go.
+async fn lighten(host: &Host, drawing: Drawing, light: Light, ffmpeg: PathBuf, ffprobe: PathBuf) -> Result<Option<PathBuf>, Error> {
+    let Some(access) = super::vault::try_admit_root(&drawing.root)? else { return Ok(None) };
+    let (dir, source) = (super::vault::resolve_path(&drawing.root)?.join(STORE), super::vault::resolve_path(&drawing.source)?);
+    let (calcifer, stopped) = (host.api().calcifer.clone(), host.api().stopped());
+    let making = Arc::new(super::light::Making::default());
+    let ending = making.clone();
+    let stopping = tokio::spawn(async move {
+        stopped.await;
+        ending.end();
+    });
+    let made = tokio::task::spawn_blocking(move || {
+        let _access = access.here();
+        let listed = Lightening::of(&drawing.sha256, &making);
+        let waited_for = || super::vault::lock_waiting(&drawing.root);
+        let made = std::thread::scope(|threads| {
+            let (going, over) = std::sync::mpsc::channel::<()>();
+            let (waited_for, source, making) = (&waited_for, &source, &making);
+            // What ffmpeg says of itself isn't waited for: it's silent while it puts a long film in order.
+            threads.spawn(move || while over.recv_timeout(LOOKS) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if waited_for() || !source.is_file() { making.end(); }
+            });
+            let made = crate::tools::quietly(|| lightened(making, &drawing, &light, calcifer, &ffmpeg, &ffprobe, source, &dir));
+            drop(going);
+            made
+        });
+        // What's made of a file goes with it: who deletes one ends its copy, then takes the file, then what was made of it meanwhile.
+        let made = made.and_then(|at| if source.is_file() { Ok(at) } else { drop(std::fs::remove_file(at)); Err("its file is gone".into()) });
+        drop(listed);
+        match made {
+            Ok(at) => Ok(Some(at)),
+            Err(_) if waited_for() => Ok(None),
+            Err(why) if making.ended() || !source.is_file() => Err(Error::new(Kind::Conflict, "thumb_ended", why)),
+            Err(why) => Err(Error::new(Kind::Validation, "thumb_failed", format!("ffmpeg can't make a light copy of this file: {why}."))),
+        }
+    })
+    .await;
+    stopping.abort();
+    made.map_err(|e| Error::new(Kind::Internal, "thumb_failed", e.to_string()))?
+}
+
+/// The light copy of `source` in `dir`, or the file that says it needs none.
+#[allow(clippy::too_many_arguments)]
+fn lightened(making: &super::light::Making, drawing: &Drawing, light: &Light, calcifer: Arc<crate::Calcifer>, ffmpeg: &FsPath, ffprobe: &FsPath, source: &FsPath, dir: &FsPath) -> Result<PathBuf, String> {
+    let _place = crate::private_io::place(dir).map_err(|e| e.into_message())?;
+    let needs = super::light::needed(making, ffprobe, source, light.ours)?;
+    let ext = if needs.is_some() { "mp4" } else { PLAYS };
+    // One is made at a time: what lies there is left from one that Cozy's end cut short. Each is called by its file, and goes with it.
+    let left = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|entry| entry.file_name().to_string_lossy().contains(UNFINISHED));
+    left.for_each(|entry| drop(std::fs::remove_file(entry.path())));
+    let out = tempfile::Builder::new().prefix(&format!("{}{UNFINISHED}", drawing.name())).suffix(&format!(".{ext}")).tempfile_in(dir).map_err(|e| e.to_string())?;
+    if let Some(needs) = needs {
+        let project = super::Located::named(&super::project_id(&drawing.root), &drawing.root);
+        let row = crate::doing::Listed::of(calcifer, "local", Some(&project), api::calcifer::OperationKind::Edit, &light.asset, 0);
+        row.aside();
+        row.stage("a light copy for the Timeline");
+        super::light::copy(making, ffmpeg, source, &needs, out.path(), &|frames| if drawing.seconds > 0.0 { row.share(frames as f64 / (drawing.seconds * needs.fps)); })?;
+    }
+    let at = dir.join(format!("{}.{ext}", drawing.name()));
+    out.persist(&at).map_err(|e| e.error.to_string())?;
+    Ok(at)
 }
 
 /// Fast pure-Rust thumbnailer for standard lossless WebP (`VP8L`) and 8-bit PNG images.
@@ -409,7 +582,7 @@ fn draw_image_fast(source: &FsPath, max_width: u32, dir: &FsPath, name: &str) ->
         downscale_rgba_area(&rgba, src_w as usize, src_h as usize, dst_w, dst_h)
     };
     let encoded = cozy_runtime::strassen_media::encode_webp_rgba(&resized, dst_w as u32, dst_h as u32).ok()?;
-    std::fs::create_dir_all(dir).ok()?;
+    let _place = crate::private_io::place(dir).ok()?;
     let mut part = tempfile::Builder::new().prefix(".making").suffix(".webp").tempfile_in(dir).ok()?;
     part.write_all(&encoded).ok()?;
     let at = dir.join(format!("{name}.webp"));
@@ -567,7 +740,7 @@ fn input(source: &str) -> Vec<OsString> {
 
 /// Draws `drawing` as the thumbnail called `name`, whole or not there at all.
 fn draw(ffmpeg: &FsPath, ffprobe: &FsPath, drawing: &Drawing, dir: &FsPath, name: &str) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let _place = crate::private_io::place(dir).map_err(|e| e.into_message())?;
     let source = drawing.source.to_string_lossy().into_owned();
     let width = drawing.width;
     let scale = format!("scale='min(iw,{width})':-2");
@@ -749,6 +922,142 @@ mod tests {
         let queue = QUEUE.0.lock().unwrap();
         let names: Vec<String> = queue.jobs.iter().filter(|job| job.sha256.ends_with(&hex)).map(Drawing::name).collect();
         assert_eq!(names, [format!("{hex}-512-poster"), format!("{hex}-256-16"), format!("{hex}-preview")]);
+    }
+
+    /// Of a folder whose project is encrypted only thumbnails go, and with the last of them their own folder.
+    #[test]
+    fn only_thumbnails_outside_their_store_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, hex) = (dir.path(), "ab".repeat(32));
+        clear_outside(root);
+        let store = root.join(STORE);
+        std::fs::create_dir(&store).unwrap();
+        let ours = [format!("{hex}-512-0.webp"), format!("{hex}-512-poster.jpg"), format!("{hex}-preview.mp4"), ".makingX1y2z3.png".to_owned()];
+        let others = ["notes.txt", "holiday-1.png", "abab-512-0.webp"];
+        for name in ours.iter().map(String::as_str).chain(others) { std::fs::write(store.join(name), b"x").unwrap(); }
+        std::fs::write(root.join(format!("{hex}-512-0.webp")), b"x").unwrap();
+        std::fs::create_dir(store.join(format!("{hex}-kept"))).unwrap();
+        let clips = root.join(crate::private_io::OWN).join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        std::fs::write(clips.join("cut.mp4"), b"x").unwrap();
+        clear_outside(root);
+        assert!(!clips.parent().unwrap().exists());
+        let left = |at: &FsPath| std::fs::read_dir(at).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(left(&store), others.iter().map(|name| (*name).to_owned()).chain([format!("{hex}-kept")]).collect());
+        assert!(left(root).contains(&format!("{hex}-512-0.webp")));
+        others.iter().for_each(|name| std::fs::remove_file(store.join(name)).unwrap());
+        std::fs::remove_dir(store.join(format!("{hex}-kept"))).unwrap();
+        clear_outside(root);
+        assert!(!store.exists());
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::fs::write(elsewhere.join(&ours[0]), b"x").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &store).unwrap();
+            clear_outside(root);
+            assert!(elsewhere.join(&ours[0]).exists());
+        }
+    }
+
+    /// What a person takes from a player is the frame it stands at, wherever in that frame, whatever the rate, and where frames aren't evenly long.
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
+    fn a_picture_taken_is_the_frame_that_was_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ffmpeg, ffprobe) = (FsPath::new("ffmpeg"), FsPath::new("ffprobe"));
+        for (rate, uneven) in [("24", false), ("30000/1001", false), ("60", false), ("30", true)] {
+            let video = dir.path().join("video.mp4");
+            let keeps = if uneven { "select='lt(n,10)+not(mod(n,7))+not(mod(n,11))'" } else { "null" };
+            ran(ffmpeg, &strs(&["-f", "lavfi", "-i", &format!("testsrc2=s=160x90:r={rate}:d=3"), "-vf", keeps, "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p"]), &video).unwrap();
+            let times = Media::new(ffprobe).args(["-v", "error", "-select_streams", "V:0", "-show_entries", "frame=best_effort_timestamp_time", "-of", "csv=p=0"]).input(&video).output().unwrap();
+            let times: Vec<f64> = String::from_utf8(times.stdout).unwrap().lines().filter_map(|time| time.trim_end_matches(',').parse().ok()).collect();
+            for n in [0, 1, 12, times.len() - 2] {
+                let wanted = dir.path().join("wanted.png");
+                ran(ffmpeg, &[input(&video.to_string_lossy()), strs(&["-vf", &format!("select=eq(n\\,{n})"), "-frames:v", "1", "-update", "1"])].concat(), &wanted).unwrap();
+                for within in [0.1, 0.5, 0.95] {
+                    let (from, looks) = super::super::light::shown(ffprobe, &video, times[n] + within * (times[n + 1] - times[n])).unwrap();
+                    let (taken, past) = tools::frame(ffmpeg, &video, Some(from), Some(&looks[0]), (dir.path(), "frame")).unwrap();
+                    assert!(!past && std::fs::read(taken.path()).unwrap() == std::fs::read(&wanted).unwrap(), "{rate}, uneven {uneven}: {n} and {within}");
+                }
+            }
+        }
+    }
+
+    /// A project with two videos that need a light copy, each long in the making, and what's asked for one of them.
+    async fn with_long_ones(base: &FsPath) -> (Arc<Api>, Arc<super::super::Project>, [Drawing; 2]) {
+        let (api, project, _) = super::super::plain_tests::stage(base).await;
+        let drawings = ["testsrc2", "testsrc"].map(|picture| {
+            let video = base.join("long.mp4");
+            ran(FsPath::new("ffmpeg"), &strs(&["-f", "lavfi", "-i", &format!("{picture}=s=1280x720:r=24:d=240"), "-c:v", "libx264", "-preset", "ultrafast", "-g", "250", "-sc_threshold", "0", "-pix_fmt", "yuv420p"]), &video).unwrap();
+            let sha256 = project.folder.keep(&video).unwrap();
+            let source = project.folder.path(&project.folder.lock().unwrap().files[&sha256].path).unwrap();
+            Drawing { root: project.root.clone(), source, sha256, field: "video", seconds: 240.0, width: 0, frames: 0, preview: false, wave: false, front: false, light: Some(Light { asset: "long".into(), ours: false }) }
+        });
+        (api, project, drawings)
+    }
+
+    fn lights(project: &super::super::Project) -> Vec<String> {
+        let held = std::fs::read_dir(project.folder.dir.join(STORE)).into_iter().flatten().flatten();
+        held.map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.contains("light")).collect()
+    }
+
+    async fn begun(project: &super::super::Project) {
+        let begins = async { while lights(project).is_empty() { tokio::time::sleep(std::time::Duration::from_millis(5)).await } };
+        tokio::time::timeout(std::time::Duration::from_secs(60), begins).await.expect("it begins");
+    }
+
+    /// Whoever takes a project for themselves waits for no light copy of it, an ordinary project's either, and finds none half made. None
+    /// begins meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
+    async fn a_light_copy_makes_way_for_who_needs_the_project() {
+        let base = tempfile::tempdir().unwrap();
+        let (api, project, [one, other]) = with_long_ones(base.path()).await;
+        let making = tokio::spawn(make(Host::new(&api), one));
+        begun(&project).await;
+        let root = project.root.clone();
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::task::spawn_blocking(move || super::super::vault::reads_ended(&root))).await;
+        assert!(waited.is_ok() && making.await.unwrap().unwrap().is_none() && lights(&project).is_empty(), "{:?}", lights(&project));
+        let root = project.root.clone();
+        let (takes, taken) = std::sync::mpsc::channel::<()>();
+        let (holds, held) = tokio::sync::oneshot::channel();
+        let holder = std::thread::spawn(move || {
+            let _alone = super::super::vault::try_transition(&root).expect("nobody reads it");
+            holds.send(()).unwrap();
+            let _ = taken.recv();
+        });
+        held.await.unwrap();
+        assert!(make(Host::new(&api), other).await.unwrap().is_none() && lights(&project).is_empty());
+        drop(takes);
+        holder.join().unwrap();
+        api.down().await.unwrap();
+    }
+
+    /// A video that goes for good while its copy is made leaves none, whether its deletion ends the copy or only takes the file, and also where
+    /// a chat still names it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
+    async fn a_light_copy_goes_with_its_video() {
+        let base = tempfile::tempdir().unwrap();
+        let (api, project, [one, other]) = with_long_ones(base.path()).await;
+        for (drawing, whole) in [(one, true), (other, false)] {
+            let (freed, source) = (std::collections::BTreeSet::from([drawing.sha256.clone()]), drawing.source.clone());
+            let making = tokio::spawn(make(Host::new(&api), drawing));
+            begun(&project).await;
+            // ffmpeg has the video open by now: it writes.
+            let writes = || lights(&project).iter().any(|name| std::fs::metadata(project.folder.dir.join(STORE).join(name)).is_ok_and(|meta| meta.len() > 0));
+            tokio::time::timeout(std::time::Duration::from_secs(60), async { while !writes() { tokio::time::sleep(std::time::Duration::from_millis(5)).await } }).await.expect("it writes");
+            let began = std::time::Instant::now();
+            if whole {
+                super::super::purge::forget_files(&project.folder.dir, &freed, &[source]);
+                assert!(lights(&project).is_empty() && began.elapsed().as_secs() < 5, "{:?}", lights(&project));
+            } else {
+                std::fs::remove_file(source).unwrap();
+            }
+            assert!(making.await.unwrap().is_err() && lights(&project).is_empty() && began.elapsed().as_secs() < 5, "{:?}", lights(&project));
+        }
+        api.down().await.unwrap();
     }
 
     /// Drawn as it's looked at, a still is the frame `poster` draws of the moment chosen; a faint one in the middle is drawn again.

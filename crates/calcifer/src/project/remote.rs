@@ -101,9 +101,10 @@ async fn fetch(project: &Project, endpoint: &Endpoint, wanted: folder::File, row
     drop(file);
     let checking = part.clone();
     let access = super::vault::admit_work(project).await.map_err(|e| local(e.into_message()))?;
+    let reads = access.share();
     let got = tokio::task::spawn_blocking(move || {
         // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
-        let _access = access.here();
+        let _reads = reads.here();
         folder::hash(&checking)
     }).await.map_err(local)?;
     if got.as_deref().map(hex).ok() != Some(hex(&sha256)) {
@@ -130,9 +131,9 @@ pub(super) async fn pull_one(api: &Api, project: &Project, hub: &str, file: fold
     crate::events::project_settled(&project.folder.dir);
     let store = project.folder.dir.join(folder::FILES);
     let row = api.calcifer.listed("local", Some(&project.located()), OperationKind::Import, name, file.length);
-    let fetched = match std::fs::create_dir_all(&store) {
+    let fetched = match crate::private_io::place(&store).map(drop) {
         Ok(()) => fetch(project, &endpoint, file, &row).await.map_err(|e| failed(e).into_message()),
-        Err(e) => Err(format!("{}: {e}", store.display())),
+        Err(e) => Err(e.into_message()),
     };
     // Its move ended: a transition waiting on it looks again.
     drop(held);

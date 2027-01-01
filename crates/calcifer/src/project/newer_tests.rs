@@ -66,11 +66,11 @@ fn turn() -> chat::Turn {
     let did = chat::Did {
         output: "Read it.".into(), said: "Read pier".into(), failed: true, file: Some(chat::Looked { name: "pier".into(), kind: "image".into(), sha256: sha('2'), of: Some(sha('3')) }),
         saw: Some(chat::Saw { name: "pier".into(), id: "box-2".into(), etag: "\"e\"".into(), rev: Some("4".into()) }),
-        again: true, refused: vec!["pier".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }],
+        again: true, refused: vec!["pier".into()], made: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }], later: true,
     };
     chat::Turn {
         after: Some("take-0".into()), prompt: json!({"text": "A lamp in the fog", "references": [{"key": "pier", "file": sha('2')}]}), field: "words".into(), pasted: vec![(0, 2)],
-        told: "The project has two boxes.".into(), returned: vec![Returned { call: "call-0".into(), output: "done".into() }], at: Some(at()),
+        told: "The project has two boxes.".into(), landed: vec!["take-1".into()], stopped: vec![Made { box_id: "box-2".into(), name: "pier".into(), takes: vec!["take-1".into()] }], returned: vec![Returned { call: "call-0".into(), output: "done".into() }], at: Some(at()),
         calls: vec![Called { id: "call-1".into(), name: "read_box".into(), arguments: "{}".into(), own: true, did: "Read pier".into(), failed: true, made: vec![] }],
         thinking: "Look first.".into(), functions: BTreeSet::from(["read_box".into()]), did: BTreeMap::from([("call-1".into(), did)]), again: true, ended: "It stopped.".into(),
         room: Some(compaction::Room { tokens: 10, fits: 100, target: 50, short_of_ram: true }), summed: Some(summed()), ahead: Some(summed()),
@@ -145,9 +145,8 @@ fn walk() -> WalkFile {
         chat: Some(next.clone()), character_look: Some("look-1".into()), with: Some(api::calcifer::project::With { tool: "painter/upscale".into(), fields: Map::from_iter([("image".into(), json!("<self.1>"))]), of: Some("take-1".into()) }), draft: Some(super::draft_takes::Drafted { id: "draft-1".into(), said: "0123".into() }), video_shot: Some("shot-1".into()), video_span: Some("span-1".into()), seed: Some(4), rewriter: Some("off".into()), no_enhance: true, roomless: 1,
     };
     let landed = RunFile { id: "row-2".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') };
-    let work = |waits| chat_work::Work { name: BOX.into(), target: target(), waits: Some(chat_work::Waits { call: "call-1".into(), what: waits }) };
+    let work = |rests| chat_work::Work { name: BOX.into(), target: target(), rests };
     let wants = functions::Wants { what: "render pier".into(), takes: BTreeMap::from([("pier-1".into(), 2)]), of: BTreeMap::from([("box-2".into(), "pier".into())]) };
-    let started = functions::Started { ask: "render-1".into(), jobs: vec![("take-9".into(), "pier".into())], said: vec!["One picture.".into()] };
     let message = chat_line::Message { key: "take-8".into(), of: "box-1".into(), text: "And gulls?".into(), pasted: vec![(0, 1)], after: Some("take-1".into()), returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], target: target(), at: Some(at()), goes: chat_line::Goes::Held, failure: Some(refusal()) };
     WalkFile {
         bound: None,
@@ -157,10 +156,10 @@ fn walk() -> WalkFile {
             asked: BTreeMap::from([("key-1".into(), "digest".into())]), renames: vec![("lamp".into(), BOX.into())],
             runs: BTreeMap::from([(6, Some(Coming { name: BOX.into(), id: "take-7".into(), number: 7, take: false }))]), landing: vec![landed],
             works: BTreeMap::from([
-                ("take-1".into(), work(chat_work::Waited::Yes { wants: wants.clone(), given: json!({"box": "pier"}) })),
-                ("take-2".into(), work(chat_work::Waited::End(started))),
+                ("take-1".into(), work(false)),
+                ("take-2".into(), work(true)),
             ]),
-            open: vec![chat_work::Open { answer: "take-3".into(), work: work(chat_work::Waited::Yes { wants, given: json!({"box": "pier"}) }), stood: BTreeMap::from([("box-2".into(), "\"e\"".into())]) }],
+            open: vec![chat_work::Open { answer: "take-3".into(), call: "call-1".into(), name: BOX.into(), target: target(), wants, given: json!({"box": "pier"}), stood: BTreeMap::from([("box-2".into(), "\"e\"".into())]) }],
             sums: BTreeMap::from([("take-1".into(), chat_fit::Sum { name: BOX.into(), target: target() })]), messages: vec![message],
         },
         unread: vec![], anew: false,

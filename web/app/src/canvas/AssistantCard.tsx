@@ -19,7 +19,7 @@ export function AssistantButton({ slot }: { slot: HTMLElement | null }) {
   // What there is as the project is first read isn't news.
   const seen = useRef<number>(undefined)
   if (open || (asset && seen.current === undefined)) seen.current = landed
-  const news = !open && (landed > (seen.current ?? landed) || Boolean(asset?.work?.some((work) => work.asks && !work.open)))
+  const news = !open && landed > (seen.current ?? landed)
   // Where the caret was before it went to the chat.
   const cameFrom = useRef<Element | null>(null)
   const toCaret = useCallback(() => {

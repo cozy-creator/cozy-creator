@@ -1588,7 +1588,8 @@ impl DeviceMemView for ArenaSliceMemView {
     }
 }
 
-const DEFAULT_DECLINED_CAPTURE_CAP: usize = 512;
+/// More than the pieces of a few steps: MAGI-2's Flagship has some 660 in each.
+const DEFAULT_DECLINED_CAPTURE_CAP: usize = 4096;
 
 /// Bounded FIFO set remembering `(plan_layout_digest, segment_idx)` captures that already
 /// declined recoverably (`L1`), preventing repeated re-record + decline loops on every step.
@@ -4475,6 +4476,9 @@ impl LiveExecBackend {
             })
             .unwrap_or((0, 0));
         let plan_layout_digest = digest_plan_layout(plan, exec_gen);
+        if let Some(state) = self.cuda_state.as_mut() {
+            state.graphlets.step_begins(plan.graph_fingerprint);
+        }
 
         let mut saw_terminal_join = false;
         for segment in partition_schedule_into_segments(graph, plan) {
@@ -4697,7 +4701,22 @@ impl LiveExecBackend {
         {
             self.engine.destroy_graph_slots(&[stale]);
         }
-        let (owner_weak, graph_ns, preferred) = self
+        // Where graphs of this step alone fill the card, the rest of it is launched without one, each time. Throwing its own away
+        // would leave none to replay, and waits for the card each time. Those of another step only go once this one runs again: two
+        // that take turns would else throw each other's away.
+        while self.engine.cuda_inner().is_ok_and(|cuda| !cuda.takes_another_graph())
+            && let Some(state) = self.cuda_state.as_mut()
+        {
+            if !state.graphlets.runs_again() {
+                return self.run_schedule_compute_range(graph, plan, start_op, end_op);
+            }
+            let of_another_step = state.graphlets.take_another_step(plan.graph_fingerprint);
+            if of_another_step.is_empty() {
+                break;
+            }
+            self.engine.destroy_graph_slots(&of_another_step);
+        }
+        let (owner_weak, graph_ns, own) = self
             .cuda_state
             .as_ref()
             .map(|s| {
@@ -4716,7 +4735,7 @@ impl LiveExecBackend {
             .engine
             .cuda_inner()
             .map_err(|e| map_strassen_err("cuda_graphlet_slot", 0, e))?
-            .graph_slot_for(slot_key, &owner_weak, &[], &preferred);
+            .graph_slot_for(slot_key, &owner_weak, &own, &[]);
         let begin_res = match slot_res {
             Ok(lease) => match self
                 .engine
@@ -4764,18 +4783,9 @@ impl LiveExecBackend {
             .end_and_launch_capture_segment(slot_lease.slot_idx, cap_guard);
         match end_res {
             Ok(_) => {
-                let evicted = self
-                    .cuda_state
-                    .as_mut()
-                    .map(|s| {
-                        s.graphlets.insert(CapturedGraphlet {
-                            key,
-                            lease: slot_lease,
-                        })
-                    })
-                    .unwrap_or_default();
-                if !evicted.is_empty() {
-                    self.engine.destroy_graph_slots(&evicted);
+                let superseded = self.cuda_state.as_mut().and_then(|s| s.graphlets.insert(CapturedGraphlet { key, lease: slot_lease }));
+                if let Some(superseded) = superseded {
+                    self.engine.destroy_graph_slots(&[superseded]);
                 }
                 self.stats.cuda_graphlet_captures =
                     self.stats.cuda_graphlet_captures.saturating_add(1);

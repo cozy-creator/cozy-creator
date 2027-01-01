@@ -221,12 +221,6 @@ pub(super) fn started_ms() -> i64 {
     *STARTED
 }
 
-/// Where Calcifer's clips are that are in no project.
-pub(super) fn caches(api: &Api) -> [PathBuf; 2] {
-    let home = api.machines.hubs.home();
-    [home.cache_dir().join("clips"), home.root().join("cache").join("clips")]
-}
-
 /// Project `id`, at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later. And what's left of the
 /// copies.
 fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> (Option<i64>, Left) {
@@ -378,11 +372,7 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
     if freed.is_empty() && paths.is_empty() && films.is_empty() {
         return Ok(next);
     }
-    // What's made of them first, so once a file is gone, all of it is.
-    forget_derived(&folder.dir, &freed);
-    for path in &paths {
-        remove(path);
-    }
+    forget_files(&folder.dir, &freed, &paths);
     for name in &films {
         let mut comps = Path::new(name).components();
         if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some() {
@@ -521,6 +511,15 @@ impl Used {
     pub(super) fn uses(&self, held: &super::folder::Asset) -> bool {
         self.any || self.boxes.contains(&held.id) || self.boxes.contains(&graph::name_key(&held.name)) || held.files().any(|file| self.files.contains(file)) || held.on_record().any(|version| version.run.is_some_and(|run| self.runs.contains(&run)))
     }
+}
+
+/// The files at `paths` go, those of `freed`, with what's made of them: that first, so once a file is gone, all of it is, and again after them,
+/// for what was still being made.
+pub(super) fn forget_files(dir: &Path, freed: &BTreeSet<String>, paths: &[std::path::PathBuf]) {
+    super::thumbs::end_copies_of(freed);
+    forget_derived(dir, freed);
+    paths.iter().for_each(|path| remove(path));
+    forget_derived(dir, freed);
 }
 
 /// What Calcifer made of each of `freed` and keeps by its hash in the project's own store, gone: thumbnails, posters and previews (`<hex>-…`).
