@@ -1435,7 +1435,7 @@ impl Planning<'_> {
                     let spec = self.slot_spec(&slot_key).map(|s| (s.field.clone(), s.accept.clone(), s.multiple));
                     match spec {
                         // A word of the model, or one for something finished: what it runs is said as the project is read (`workflows`).
-                        None if self.keywords.iter().any(|keyword| keyword.eq_ignore_ascii_case(raw_prefix)) => {}
+                        None if read.comes_after() || self.keywords.iter().any(|keyword| keyword.eq_ignore_ascii_case(raw_prefix)) => {}
                         None => {
                             let avail = if self.tool_slots.is_empty() {
                                 String::new()

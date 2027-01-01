@@ -6,7 +6,7 @@ use api::{
     error::{Error, Kind},
     machine::Priority,
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -22,6 +22,42 @@ use crate::{api::Api, placement, vlm};
 
 /// The key of its file in a take's metadata of it.
 const PICTURE: &str = "picture";
+/// The first of the two that `<after:Quay>` is sent as: the last whole frame of Quay's take that shows everybody, kept with it under this name, beside notes of what the
+/// take really showed (cl-1952). The shot after the cut is written from both.
+pub(super) const ENDED: &str = "as_it_ended";
+/// And the frame that shows the thing that matters at its best: with it, its design stayed (3.83 of 4, 2.33 without).
+pub(super) const BEST: &str = "at_its_best";
+const NOTES: &str = "notes";
+/// The most characters of a shot's words in that question, which takes 4,096 in all.
+const MOST_WORDS: usize = 2000;
+/// The most of what an earlier shot showed of its things, in the same question.
+const MOST_THINGS: usize = 700;
+const EVERYBODY: &str = "The last moment that shows everybody who is in it, whole or nearly so, and most of the place.";
+const MATTERS: &str = "The moment that best shows the thing that matters most for the story: large, whole, sharp and uncovered. No person, and nothing that belongs to the place.";
+const ASKS: &str = "You keep the continuity notes of a film. The next shot is made from your notes by somebody who hasn't seen this one. Write down what the pictures show, \
+    not what the words ask for, and be concrete: numbers, colours, materials, positions. Leave out what can't be seen. \
+    Place: what kind of place, what stands where in it. Light: time of day, weather, where the light comes from, colours. \
+    People: each by the name that the words give in angle brackets: only where they stand as the shot ends, in the last picture: left, middle or right of it, in front or behind, and beside what; \
+    which way their body and face point there; each piece of clothing with its colour, \
+    what they hold, what is different on them from the beginning, how they seem. Things: those that matter for the story, at most three, each with shape, material, colours and marks, \
+    so that it could be drawn again, and where it is at the end. Ground, sea, walls and furniture belong to the place. Others: how many people without a name, where, what they do. \
+    As it ends: who and what is where in the last picture, in two sentences.";
+
+/// `text` with each `<after:Quay>` spelled out as the frames kept of Quay's take, `<Quay.as_it_ended> <Quay.at_its_best>`. Where nothing is kept yet, as
+/// Quay isn't made or nobody has looked, it's gone; and where the shot begins on a picture of its own, which those frames would pull it away from.
+pub(crate) fn with_frames<'t>(doc: &Doc, lock: &Lock, stand: &[Standing], own: Option<usize>, text: &'t str) -> Cow<'t, str> {
+    let after: Vec<&str> = graph::mentions(text).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.comes_after())).collect();
+    let begun = graph::mentions(text).into_iter().filter_map(graph::mention).any(|read| read.slot_key().as_deref() == Some("first_frame"));
+    after.into_iter().fold(Cow::Borrowed(text), |text, inner| {
+        let of = own.and_then(|i| doc.mentioned(i, inner)).and_then(|(j, number)| Some((&doc.assets[j].name, number, take(doc, lock, stand, j, number)?.1)));
+        let frames = of.into_iter().flat_map(|(name, number, version)| {
+            let number = number.map_or_else(String::new, |number| format!(".{number}"));
+            [ENDED, BEST].into_iter().filter(|called| !begun && version.picture(called).is_some()).map(move |called| format!("<{name}{number}.{called}> "))
+        }).collect::<String>();
+        let said = format!("<{inner}>");
+        Cow::Owned(text.replace(&format!("{said} "), &frames).replace(&said, frames.trim_end()))
+    })
+}
 
 /// What was asked of the film, as `FRAME_FINDER` is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -59,6 +95,11 @@ impl Version {
             Value::String(sha256) => Some(sha256),
             _ => None,
         }
+    }
+
+    /// What it really showed, for the shot that comes after it. None: nobody has looked yet.
+    pub(crate) fn notes(&self) -> Option<&str> {
+        self.metadata.get(ENDED)?.get(NOTES)?.as_str()
     }
 
     /// The files of all that's kept with it.
@@ -189,7 +230,115 @@ pub(super) fn owed(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Vec<
     all
 }
 
+/// What the shots before box `i` showed of their things. A later shot may show one worse: a wooden box was noted as brass, and then made of it.
+fn things_before(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Option<String> {
+    let notes = shots_before(doc, lock, stand, i)?;
+    let things = notes.split("Things:").skip(1).filter_map(|rest| rest.split("Others:").next()?.split("As it ends:").next()).map(str::trim).collect::<Vec<_>>().join(" ");
+    (!things.is_empty()).then(|| things.chars().take(MOST_THINGS).collect())
+}
+
+/// A take that box `i` comes after and that nobody has looked over yet.
+pub(super) struct Before {
+    of: String,
+    number: u32,
+    film: String,
+    words: String,
+    things: Option<String>,
+}
+
+/// How a shot hangs on the one that `said` names: after a cut, going on from it, or beginning on its last picture. None: it only shows it.
+fn hangs(said: &str) -> Option<&'static str> {
+    let read = graph::mention(said)?;
+    match read.slot_key()?.as_str() {
+        graph::AFTER => Some("the shot before the cut"),
+        "pickup" => Some("this shot goes on from it without a cut"),
+        "first_frame" if read.span.is_some() => Some("this shot begins on its last picture"),
+        _ => None,
+    }
+}
+
+/// What the shots that box `i` comes after really showed, each under its name. None: it comes after none, or nobody has looked.
+pub(crate) fn shots_before(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Option<String> {
+    let notes = doc.effective_mentions_of(i).iter().filter_map(|said| {
+        let (hangs, (j, number)) = (hangs(said)?, doc.mentioned(i, said)?);
+        let notes = take(doc, lock, stand, j, number)?.1.notes().filter(|notes| !notes.trim().is_empty())?;
+        Some(format!("{} ({hangs}): {}", doc.assets[j].name, notes.trim()))
+    }).collect::<Vec<_>>();
+    (!notes.is_empty()).then(|| notes.join("\n\n"))
+}
+
+/// Whether somebody has looked over a take that box `i` comes after, by a cut. What goes on from a take carries its last frames with it, and keeps the
+/// full text that was planned.
+pub(super) fn seen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> bool {
+    let after = |said: &String| graph::mention(said).filter(|read| read.comes_after()).and_then(|_| doc.mentioned(i, said));
+    doc.effective_mentions_of(i).iter().filter_map(after).any(|(j, number)| take(doc, lock, stand, j, number).is_some_and(|(_, version)| version.notes().is_some()))
+}
+
+/// The takes that box `i` comes after, to be looked over before it's written out.
+pub(super) fn unseen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Vec<Before> {
+    let mut all: Vec<Before> = vec![];
+    for said in doc.effective_mentions_of(i) {
+        let Some(read) = hangs(&said).and_then(|_| graph::mention(&said)) else { continue };
+        // What's planned in full for a shot that goes on is sent as it stands.
+        if !read.comes_after() && stand.get(i).is_some_and(|now| now.enhanced) { continue }
+        let Some((j, number)) = doc.mentioned(i, &said) else { continue };
+        let Some((held, version)) = take(doc, lock, stand, j, number) else { continue };
+        let Some(film) = version.files.get("video").filter(|_| version.notes().is_none()) else { continue };
+        let of = doc.assets[j].name.clone();
+        if !all.iter().any(|one| one.of == of) {
+            all.push(Before { of, number: version.number, film: film.clone(), words: held.text_of(version.number).unwrap_or_default().to_owned(), things: things_before(doc, lock, stand, j) });
+        }
+    }
+    all
+}
+
 impl Walk {
+    /// Looks over the takes that box `name` comes after, before job `job` makes it: how each ended, and what it showed. Both stay with the take.
+    pub(super) async fn looks_over(&self, job: &str, name: &str, before: &[Before], target: &Target, priority: Priority) -> Result<(), Error> {
+        let _one_at_a_time = tokio::select! {
+            turn = self.looking.lock() => turn,
+            () = self.canceled(job) => return Err(Error::new(Kind::Validation, CANCELED, "The render was canceled.")),
+        };
+        for Before { of, number, film, words, things } in before {
+            let there = self.folder().reading_lock(|lock| lock.asset(of).and_then(|held| held.version(*number)).is_none_or(|version| version.notes().is_some()))?;
+            if there { continue }
+            let ended = Sought { query: EVERYBODY.into(), from_s: Some(-2.0) };
+            let whom = format!("how {of} ended");
+            let (last, taking) = self.searched(job, name, film, (FRAME_FINDER, ended.asks()), &whom, target, priority).await?;
+            let mut whole = Sought { query: MATTERS.into(), from_s: None }.asks();
+            let things = things.as_ref().map(|things| format!(" An earlier shot showed these things, and the same thing keeps its shape, material, colours and marks from there; add only what this shot changed on it: {things}")).unwrap_or_default();
+            whole.insert("also".into(), json!(format!("{ASKS}{things} The words that the video was made from: {}", words.chars().take(MOST_WORDS).collect::<String>())));
+            let (notes, taking_too) = self.searched(job, name, film, (FRAME_FINDER, whole), &whom, target, priority).await?;
+            let best = notes.clone();
+            let notes = notes.result.as_ref().and_then(|said| said.get("answer")?.as_str()).unwrap_or_default().to_owned();
+            let access = vault::admit_work(&self.project).await?;
+            tokio::task::block_in_place(|| {
+                let _read = access.here();
+                let Value::Object(mut said) = json!(ended) else { unreachable!("a struct is an object") };
+                let frame = |one: Found| [(PICTURE.to_owned(), json!(one.sha256)), ("at_s".to_owned(), json!(one.at_s)), ("why".to_owned(), json!(one.why))];
+                // Without such a frame the notes alone are given.
+                if let Ok(one) = found(self.folder(), &last)? {
+                    said.extend(frame(one));
+                }
+                said.insert(NOTES.to_owned(), json!(notes));
+                let best = found(self.folder(), &best)?.ok().map(|one| {
+                    let Value::Object(mut said) = json!(Sought { query: MATTERS.into(), from_s: None }) else { unreachable!("a struct is an object") };
+                    said.extend(frame(one));
+                    said
+                });
+                self.folder().act(|| self.folder().update_lock(|lock| {
+                    if let Some(best) = &best {
+                        assets::set_metadata(lock, of, *number, BEST, best.clone());
+                    }
+                    assets::set_metadata(lock, of, *number, ENDED, said.clone());
+                }))?;
+                drop((taking, taking_too));
+                Ok::<_, Error>(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Looks for what box `name` is `owed` in the takes that it mentions it of, before job `job` makes it. Then what it reads is to be read again.
     pub(super) async fn finds_again(&self, job: &str, name: &str, owed: &[Owed], target: &Target, priority: Priority) -> Result<(), Error> {
         // Another take of it may look for the same: it's looked for once.

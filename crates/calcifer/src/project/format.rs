@@ -693,6 +693,13 @@ pub(crate) struct Reading {
     pub said: String,
 }
 
+impl Reading {
+    /// `<after:Quay>` and nothing else names it: it's waited for where both are made, and not needed.
+    pub(crate) fn only_after(&self) -> bool {
+        self.number.is_none() && graph::mention(&self.said).is_some_and(|read| read.comes_after())
+    }
+}
+
 /// A function Calcifer runs itself, free, with no machine.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Tool {
@@ -1294,10 +1301,14 @@ impl Doc {
                         }
                     }
                     Some((j, None)) => {
+                        let after = graph::mention(&mention).is_some_and(|read| read.comes_after());
+                        let said = if after || self.assets[j].character().is_some() { mention } else { self.assets[j].name.clone() };
                         if j != i && !upstream[i].contains(&j) {
                             upstream[i].push(j);
-                            let said = if self.assets[j].character().is_some() { mention } else { self.assets[j].name.clone() };
                             reads[i].push(Reading { asset: j, number: None, said });
+                        } else if !after && let Some(read) = reads[i].iter_mut().find(|read| read.asset == j && read.only_after()) {
+                            // Named for itself as well, it's needed.
+                            read.said = said;
                         }
                     }
                 }
@@ -1445,7 +1456,7 @@ impl Doc {
             PRIMARY_PROMPT_FIELDS.iter().find_map(|field| typed.get(*field)?.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned))
         };
         let (asset, own) = (&self.assets[i], words(&self.assets[i])?);
-        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none_or(|slot| slot != "pickup" && read.span.is_none())));
+        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none_or(|slot| slot != "pickup" && !read.comes_after() && read.span.is_none())));
         let shown: BTreeMap<String, Value> = shown.filter_map(|inner| self.mentioned(i, inner)).map(|(j, _)| {
             let other = &self.assets[j];
             (other.name.clone(), words(other).map_or_else(|| json!([other.description, other.text]), Value::from))
@@ -1814,7 +1825,8 @@ impl Doc {
                 .shown_enhanced()
                 .is_some_and(|ep| match ep.basis.as_deref() {
                     None => false,
-                    Some(held) if held.starts_with(PLANNED) => self.planned_basis(i).as_deref() == Some(held),
+                    // Written before the shot it comes after was there: once that's known, it's written out again from what it showed.
+                    Some(held) if held.starts_with(PLANNED) => self.planned_basis(i).as_deref() == Some(held) && !super::kept::seen(self, lock, done, i),
                     held => basis_holds(held, basis.as_deref()) && self.mentions_chosen(i, ep),
                 });
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
@@ -1867,7 +1879,8 @@ impl Doc {
             }
             match &done[j].files {
                 Some(files) => reads.push(ReadNow { name, asset: j, files: files.clone(), number: None }),
-                None if tool => {}
+                // What it only comes after isn't needed: it's made without.
+                None if tool || read.only_after() => {}
                 None => return None,
             }
         }
@@ -1881,10 +1894,13 @@ impl Doc {
         }
         // Of the pictures kept with a take, those that are mentioned by name.
         for said in self.effective_mentions_of(i) {
-            let Some((part, (j, number))) = graph::mention(&said).and_then(|read| read.part).zip(self.mentioned(i, &said)) else { continue };
+            let Some((asked, (j, number))) = graph::mention(&said).zip(self.mentioned(i, &said)) else { continue };
             let Some(read) = reads.iter_mut().find(|read| read.asset == j && read.number == number) else { continue };
-            if let Some(picture) = super::kept::picture(self, lock, done, j, number, part) {
-                read.files.entry(part.to_owned()).or_insert(picture);
+            let parts = if asked.comes_after() { vec![super::kept::ENDED, super::kept::BEST] } else { asked.part.into_iter().collect() };
+            for part in parts {
+                if let Some(picture) = super::kept::picture(self, lock, done, j, number, part) {
+                    read.files.entry(part.to_owned()).or_insert(picture);
+                }
             }
         }
         (!tool || !reads.is_empty()).then_some(reads)

@@ -5451,6 +5451,7 @@ pub(crate) mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
+            shots_before: None,
         };
 
         let rewriting: crate::enhance::Rewriting = serde_json::from_value(json!({

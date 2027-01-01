@@ -368,6 +368,9 @@ pub struct PromptBundle {
     /// Optional source-audio conditioning flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hear_source_audio: Option<bool>,
+    /// What the shots before this one really showed, as notes (cl-1952): only for who writes the prompt, never for its model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shots_before: Option<String>,
 }
 
 impl PromptBundle {
@@ -969,6 +972,7 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
+            shots_before: None,
         }
     }
 
@@ -1151,6 +1155,7 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
+            shots_before: None,
         };
 
         let mut body = PromptBody::Text("<ashlyn.winter> stands in snowfall.".into());
@@ -1230,6 +1235,7 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
+            shots_before: None,
         };
 
         // `find_asset` skips `slot_only` entries and returns the selectable user asset.

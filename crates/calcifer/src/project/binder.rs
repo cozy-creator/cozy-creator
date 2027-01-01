@@ -895,7 +895,7 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         }
         _ => return None,
     };
-    let expanded = call.doc.expand_text_mentions(raw, call.reserved);
+    let expanded = call.doc.expand_text_mentions(&call.with_frames(raw).unwrap_or_else(|| raw.to_owned()), call.reserved);
     let binder = Binder::new(call, true);
     let prompt_spec = call
         .callable
@@ -1004,6 +1004,14 @@ pub(crate) fn primary_prompt_field(callable: &Callable) -> Option<&str> {
 }
 
 impl Call<'_> {
+    /// `text` with what its box comes after spelled out (`kept::with_frames`). None: it comes after nothing.
+    fn with_frames(&self, text: &str) -> Option<String> {
+        match super::kept::with_frames(self.doc, self.lock, self.stand, self.own, text) {
+            Cow::Owned(text) => Some(text),
+            Cow::Borrowed(_) => None,
+        }
+    }
+
     /// The nonempty Enhanced value used by this call, also reported by the render preview.
     pub(super) fn enhanced_value(&self, field: &Field) -> Option<&str> {
         let enhanced = self.enhanced?;
@@ -1023,7 +1031,10 @@ impl<'a> Binder<'a> {
         if let Some(value) = self.call.enhanced_value(field) {
             return Some(Cow::Owned(Value::String(value.to_owned())));
         }
-        self.call.fields.get(&field.name).map(Cow::Borrowed)
+        self.call.fields.get(&field.name).map(|value| match value {
+            Value::String(text) => self.call.with_frames(text).map_or(Cow::Borrowed(value), |text| Cow::Owned(Value::String(text))),
+            _ => Cow::Borrowed(value),
+        })
     }
 
     /// Resolves a validated inferred top-level parameter from `call.enhanced.inferred_params`
@@ -1101,7 +1112,7 @@ impl<'a> Binder<'a> {
         }
         self.call.enhanced_value(field)?;
         let raw = self.call.fields.get(&field.name).and_then(Value::as_str).unwrap_or_default();
-        Some(self.call.doc.expand_text_mentions(raw, self.call.reserved))
+        Some(self.call.doc.expand_text_mentions(&self.call.with_frames(raw).unwrap_or_else(|| raw.to_owned()), self.call.reserved))
     }
     fn declared_slot(&self, slot_key: &str) -> Option<DeclaredSlot<'a>> {
         let field = self
@@ -2172,6 +2183,7 @@ impl<'a> Binder<'a> {
                 duration_s: None,
                 generate_audio: None,
                 hear_source_audio: None,
+                shots_before: None,
             };
             bundle.lock_required_single_reference();
             // What it chose and can't be found is never left out: the person sees which, and nothing is sent.
@@ -2587,7 +2599,13 @@ impl<'a> Binder<'a> {
         let made_by = version.and_then(|version| version.tool.clone()).unwrap_or_default();
         let metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
         let asset_type = asset.asset_type.clone();
-        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description: asset.description.clone(), metadata, made_by, own: Some(j) == self.call.own, asset_type, uncut: false }))
+        // The frame of how the shot before ended says where everything stands. It isn't what the box itself is described as.
+        let (description, asset_type) = match mention.part {
+            Some(super::kept::ENDED) => (String::new(), Some("environment".to_owned())),
+            Some(super::kept::BEST) => (String::new(), Some("prop".to_owned())),
+            _ => (asset.description.clone(), asset_type),
+        };
+        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description, metadata, made_by, own: Some(j) == self.call.own, asset_type, uncut: false }))
     }
 
     /// The run's own reference `mention` names, whole: no version, part or range of it.
