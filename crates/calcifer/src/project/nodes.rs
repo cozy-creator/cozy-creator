@@ -211,19 +211,31 @@ impl Take<'_> {
     }
 }
 
+/// The file of `version` that people mean by it, if it's on this computer.
+fn file_of(version: &folder::Version, lock: &Lock, dir: &FsPath) -> Option<String> {
+    let file = lock.files.get(version.main()?).filter(|file| file.here)?;
+    Some(folder::safe_file_path(dir, &file.path)?.to_string_lossy().into_owned())
+}
+
+/// A shot's film as a take read in full.
+pub(super) async fn film(api: &Arc<Api>, project: &Arc<super::Project>, film: &folder::Version, lock: &Lock) -> Result<Value, Error> {
+    let mut take = Take {
+        number: Some(folder::shown(film.number)), state: "done", file: file_of(film, lock, &project.folder.dir), id: &film.id,
+        run: film.run, why: None, landed: Some((film, lock)), upscales: vec![], prompt_read: None,
+    };
+    take.prompt_read = prompt_read(api, project, &take).await?;
+    Ok(take.value(true))
+}
+
 /// Asset `name`'s takes: each version that landed, then what runs and what waits.
 pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [TakeNow]) -> Vec<Take<'a>> {
     let held = lock.asset(name);
     let mut takes: Vec<Take<'_>> = held.into_iter().flat_map(|held| &held.versions)
         .map(|version| {
-            let file_of = |version: &folder::Version| version.main().and_then(|hash| lock.files.get(hash))
-                .filter(|file| file.here)
-                .and_then(|file| folder::safe_file_path(dir, &file.path))
-                .map(|path| path.to_string_lossy().into_owned());
-            let file = file_of(version);
+            let file = file_of(version, lock, dir);
             let picked = held.and_then(|held| held.picked(version)).map(|upscale| &upscale.id);
             let upscales = held.map(|held| held.upscales(version, &lock.files)).unwrap_or_default().into_iter().map(|(upscale, of)| json!({
-                "id": upscale.id, "size": of.size, "nth": of.nth, "tool": upscale.tool, "seed": upscale.seed, "file": file_of(upscale), "picked": picked == Some(&upscale.id),
+                "id": upscale.id, "size": of.size, "nth": of.nth, "tool": upscale.tool, "seed": upscale.seed, "file": file_of(upscale, lock, dir), "picked": picked == Some(&upscale.id),
             })).collect();
             Take {
                 number: Some(version.number), state: if version.is_failed() { "failed" } else { "done" }, file, id: &version.id,
