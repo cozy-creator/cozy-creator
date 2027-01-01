@@ -1284,7 +1284,6 @@ mod tests {
     use super::quantization_implementation;
     use crate::format::encode;
 
-
     #[test]
     fn rows_encoded_on_all_cores_are_those_of_one() {
         let (rows, cols) = (300_usize, 512_usize);
