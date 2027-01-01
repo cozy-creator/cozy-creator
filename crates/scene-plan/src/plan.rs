@@ -221,7 +221,6 @@ impl Film {
 }
 
 impl Plan {
-    /// Its shots in the order they follow each other.
     /// It in words: who and what there is, and a line for each shot with what happens in it.
     pub fn words(&self) -> String {
         let names = |what: &str, names: Vec<String>| if names.is_empty() { String::new() } else { format!("{what}: {}\n", names.join(", ")) };
@@ -240,6 +239,7 @@ impl Plan {
         words
     }
 
+    /// Its shots in the order they follow each other.
     pub fn in_order(&self) -> Vec<(&String, &Shot)> {
         let mut shots: Vec<_> = self.shots.iter().collect();
         shots.sort_by(|a, b| a.1.nth.total_cmp(&b.1.nth));
