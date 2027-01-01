@@ -1356,11 +1356,17 @@ impl<'a> Binder<'a> {
 
     /// `inner`, written at `at`, names nothing.
     fn missing(&mut self, at: &str, inner: &str) {
+        if self.comes(inner) { return }
         let why = match self.in_no_project() {
             true => format!("There's no {} here, as this run is in no project. {}.", graph::strip_role(inner).1, self.out(at)),
             false => self.call.doc.missing_reason(self.call.own, inner, self.call.reserved, self.call.lock, &self.out(at)),
         };
         self.broke(inner, why, None);
+    }
+
+    /// Whether `inner` is a picture kept of a take that's looked for in the new one before this box is made.
+    fn comes(&self, inner: &str) -> bool {
+        self.call.own.is_some_and(|i| super::kept::comes(self.call.doc, self.call.lock, self.call.stand, i, inner))
     }
 
     /// Whether there's no box that a name could mean.
@@ -2452,7 +2458,10 @@ impl<'a> Binder<'a> {
             },
         };
         let (kind, file) = match mention.part {
-            Some(part) => (part.to_owned(), files.get(part)?.clone()),
+            Some(part) => match files.get(part) {
+                Some(file) => (part.to_owned(), file.clone()),
+                None => ("image".to_owned(), lock.asset(&asset.name)?.version(number?)?.picture(part)?.clone()),
+            },
             None => {
                 let main = folder::main_of(&files)?.clone();
                 let role = files.iter().find(|(_, sha256)| **sha256 == main).map(|(role, _)| role.clone()).unwrap_or_default();

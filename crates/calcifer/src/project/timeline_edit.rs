@@ -25,8 +25,8 @@ use strassen_media::timeline::{
     ContinuityLedger, DepKind, EditSourceClip, EntityKind, EntityOrigin, EntityState,
     MAX_SHOT_FRAMES_H3, MAX_SHOT_KEYFRAMES, PropState, Rate, RefMediaKind,
     ScreenSide, Shot, ShotEditMode, ShotKeyframe, ShotRef, ShotRefRole, TIMELINE_V2,
-    Timeline, VALID_CARRIED_FRAMES, VideoTrack, extract_bracketed_mentions, is_valid_sha256,
-    is_valid_shot_id, name_key, parse_inline_frame_mention,
+    Timeline, VALID_CARRIED_FRAMES, VideoTrack, is_valid_sha256,
+    is_valid_shot_id, name_key,
 };
 
 use super::{
@@ -1247,8 +1247,8 @@ fn shot_ref_matches_spec(old: &ShotRef, spec: &RefSpec) -> bool {
                 return old.whom().zip(spec.name.as_deref()).is_some_and(|((name, _), now)| name_key(name) == name_key(now));
             }
             let new_inner = strip_angles(raw);
-            parse_inline_frame_mention(new_inner).is_some_and(|p| {
-                name_key(p.name) == name_key(shot_id) && p.selector == Some(*selector)
+            graph::mention(new_inner).is_some_and(|p| {
+                name_key(p.name) == name_key(shot_id) && p.frame() == Some(*selector)
             })
         }
     }
@@ -1366,11 +1366,11 @@ fn keyframe_matches_spec(old: &ShotKeyframe, spec: &KeyframeSpec) -> bool {
             true
         } else {
             match (
-                parse_inline_frame_mention(old_inner),
-                parse_inline_frame_mention(new_inner),
+                graph::mention(old_inner),
+                graph::mention(new_inner),
             ) {
-                (Some(a), Some(b)) if a.selector.is_some() || b.selector.is_some() => {
-                    name_key(a.name) == name_key(b.name) && a.selector == b.selector
+                (Some(a), Some(b)) if a.frame().is_some() || b.frame().is_some() => {
+                    name_key(a.name) == name_key(b.name) && a.frame() == b.frame()
                 }
                 _ => name_key(old_inner) == name_key(new_inner),
             }
@@ -3231,7 +3231,7 @@ pub(super) fn apply_and_validate(
                 }
                 let normalized = normalize_mention_target(raw);
                 let inner = strip_angles(&normalized);
-                let parsed_inline = parse_inline_frame_mention(inner);
+                let parsed_inline = graph::mention(inner);
                 let whom = match (&rspec.name, &rspec.looks) {
                     (None, None) => None,
                     (Some(name), Some(looks)) if parsed_inline.as_ref().is_some_and(|p| shot_durations.contains_key(&name_key(p.name))) => {
@@ -3278,7 +3278,7 @@ pub(super) fn apply_and_validate(
                         ));
                         continue;
                     }
-                    match p.selector {
+                    match p.frame() {
                         Some(sel) => {
                             if let Err(e) = sel.resolve_editorial_frame(*target_frames, fps) {
                                 errors.push(TimelineValidationError::simple(
@@ -3556,7 +3556,7 @@ pub(super) fn apply_and_validate(
                     ShotRef::Mention { mention, .. } => {
                         let normalized = normalize_mention_target(mention);
                         let inner = strip_angles(&normalized);
-                        if let Some(p) = parse_inline_frame_mention(inner)
+                        if let Some(p) = graph::mention(inner)
                             && let Some((target_id, target_frames, target_dur)) =
                                 shot_durations.get(&name_key(p.name))
                         {
@@ -3571,7 +3571,7 @@ pub(super) fn apply_and_validate(
                                 ));
                                 continue;
                             }
-                            if let Some(sel) = p.selector {
+                            if let Some(sel) = p.frame() {
                                 if let Err(e) = sel.resolve_editorial_frame(*target_frames, fps) {
                                     errors.push(TimelineValidationError::simple(
                                         "ref_selector_out_of_bounds",
@@ -3756,7 +3756,7 @@ pub(super) fn apply_and_validate(
             if !is_valid_sha256(&kf.image) {
                 let inner = strip_angles(&kf.image);
                 let mut valid = false;
-                if let Some(p) = parse_inline_frame_mention(inner)
+                if let Some(p) = graph::mention(inner)
                     && let Some((target_id, target_frames, target_dur)) = shot_durations.get(&name_key(p.name))
                 {
                     if name_key(target_id) == self_key {
@@ -3770,7 +3770,7 @@ pub(super) fn apply_and_validate(
                         ));
                         continue;
                     }
-                    match p.selector {
+                    match p.frame() {
                         Some(sel) => {
                             if let Err(e) = sel.resolve_editorial_frame(*target_frames, fps) {
                                 errors.push(TimelineValidationError::simple(
@@ -4193,9 +4193,9 @@ fn validate_shot_prompt_grammar(
     for chip in named_ref_chips {
         let chip_inner = strip_angles(chip);
         let chip_key = name_key(chip_inner.split(':').next().unwrap_or(chip_inner));
-        let cited = extract_bracketed_mentions(prompt).into_iter().any(|inner| {
+        let cited = graph::bracketed(prompt).into_iter().any(|inner| {
             inner.eq_ignore_ascii_case(chip_inner)
-                || parse_inline_frame_mention(inner)
+                || graph::mention(inner)
                     .is_some_and(|p| name_key(p.name) == chip_key)
                 || graph::mention(inner).is_some_and(|m| name_key(m.name) == chip_key)
         });
@@ -4216,11 +4216,11 @@ fn validate_shot_prompt_grammar(
 
     let whom: Vec<(&str, &str)> = shot.refs.iter().filter_map(strassen_media::timeline::ShotRef::whom).collect();
     // Check unknown `<Tag>` mentions inside `prompt` (ignoring H3's own tags).
-    for inner in extract_bracketed_mentions(prompt) {
+    for inner in graph::bracketed(prompt) {
         if is_h3_reserved_tag(inner) || named.contains(&name_key(inner)) || whom.iter().any(|(name, _)| name_key(name) == name_key(inner)) {
             continue;
         }
-        if let Some(p) = parse_inline_frame_mention(inner)
+        if let Some(p) = graph::mention(inner)
             && shot_durations.contains_key(&name_key(p.name))
         {
             if name_key(p.name) == name_key(&shot.id) {

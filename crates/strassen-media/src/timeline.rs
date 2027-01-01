@@ -1266,157 +1266,6 @@ pub fn is_valid_shot_id(id: &str) -> bool {
         && !id.eq_ignore_ascii_case("self")
 }
 
-/// Parsed single-frame selector reference from `<name:selector>` or `<slot:name:selector>`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedShotMention<'a> {
-    pub name: &'a str,
-    pub selector: Option<FrameSelector>,
-    /// True if a colon span was present but is NOT a single-frame selector (e.g. `:48-120` range).
-    pub non_single_span: bool,
-}
-
-fn parse_single_frame_selector(text: &str) -> Option<FrameSelector> {
-    if text.eq_ignore_ascii_case("last") {
-        return Some(FrameSelector::Last);
-    }
-    if text.contains('-') {
-        return None;
-    }
-    if let Some(digits) = text.strip_suffix('s') {
-        let (whole, frac) = digits.split_once('.').unwrap_or((digits, "0"));
-        let plain = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-        if plain(whole) && plain(frac) {
-            let at_s = digits.parse::<f64>().ok()?;
-            if at_s.is_finite() && at_s >= 0.0 {
-                return Some(FrameSelector::Seconds { at_s });
-            }
-        }
-        return None;
-    }
-    if text.len() > 1 && text.starts_with('0') {
-        return None;
-    }
-    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
-        return text.parse::<u32>().ok().map(|frame| FrameSelector::Frame { frame });
-    }
-    None
-}
-
-fn is_known_media_slot_prefix(head: &str) -> bool {
-    let key = head.replace('-', "_").to_ascii_lowercase();
-    matches!(
-        key.as_str(),
-        "first_frame" | "firstframe" | "last_frame" | "lastframe" | "plate" | "mask" | "face"
-    )
-}
-
-fn is_role_prefix(text: &str) -> bool {
-    !text.is_empty()
-        && text.as_bytes()[0].is_ascii_alphabetic()
-        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn looks_like_any_span(text: &str) -> bool {
-    if parse_single_frame_selector(text).is_some() {
-        return true;
-    }
-    let decimal_deg = |s: &str| -> bool {
-        let Some(digits) = s.strip_suffix("deg") else { return false };
-        let (w, f) = digits.split_once('.').unwrap_or((digits, "0"));
-        !w.is_empty()
-            && !f.is_empty()
-            && w.bytes().all(|b| b.is_ascii_digit())
-            && f.bytes().all(|b| b.is_ascii_digit())
-    };
-    if let Some((from, to)) = text.split_once('-') {
-        if from.ends_with("deg") {
-            return decimal_deg(from) && decimal_deg(to);
-        }
-        let uint = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        return uint(from) && (to.is_empty() || uint(to));
-    }
-    decimal_deg(text)
-}
-
-/// Parse the inner text of `<...>` into `(name, optional single-frame selector)`.
-/// Mirrors `calcifer::project::graph::mention` disambiguation for `<16:9>`, `<3:00>`, `<0:07>`,
-/// `<https://...>`, and `<first-frame:last>`.
-pub fn parse_inline_frame_mention(inner: &str) -> Option<ParsedShotMention<'_>> {
-    let rest = if let Some((head, tail)) = inner.split_once(':') {
-        if head.eq_ignore_ascii_case("edit") {
-            tail
-        } else if is_role_prefix(head) && !tail.starts_with("//") {
-            if !tail.contains(':') && looks_like_any_span(tail) {
-                if tail.eq_ignore_ascii_case("last") && is_known_media_slot_prefix(head) {
-                    tail
-                } else {
-                    inner
-                }
-            } else {
-                tail
-            }
-        } else {
-            inner
-        }
-    } else {
-        inner
-    };
-
-    let (head, raw_span) = match rest.split_once(':') {
-        None => (rest, None),
-        Some((h, s)) => (h, Some(s)),
-    };
-    let name = head.split('.').next()?;
-    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')) {
-        return None;
-    }
-    match raw_span {
-        None => Some(ParsedShotMention {
-            name,
-            selector: None,
-            non_single_span: false,
-        }),
-        Some(span_str) => {
-            if let Some(sel) = parse_single_frame_selector(span_str) {
-                if name.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                Some(ParsedShotMention {
-                    name,
-                    selector: Some(sel),
-                    non_single_span: false,
-                })
-            } else if looks_like_any_span(span_str) {
-                Some(ParsedShotMention {
-                    name,
-                    selector: None,
-                    non_single_span: true,
-                })
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Extract every `<...>` inner slice (without nested `<`, `>`, or newline) in order.
-pub fn extract_bracketed_mentions(text: &str) -> Vec<&str> {
-    let mut found = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('<') {
-        let after = &rest[open + 1..];
-        match after.find(['<', '>', '\n']) {
-            Some(end) if end > 0 && after.as_bytes()[end] == b'>' => {
-                found.push(&after[..end]);
-                rest = &after[end + 1..];
-            }
-            Some(end) => rest = &after[end..],
-            None => break,
-        }
-    }
-    found
-}
-
 /// If `text` is a single `<...>` mention, return its inner slice.
 pub fn unwrap_single_mention(text: &str) -> Option<&str> {
     let trimmed = text.trim();
@@ -2021,7 +1870,7 @@ impl Timeline {
                         ));
                         continue;
                     };
-                    let Some(parsed) = parse_inline_frame_mention(inner) else {
+                    let Some(parsed) = crate::mention::mention(inner) else {
                         issues.push(TimelineIssue::new(
                             format!("shots[{si}].keyframes[{ki}].image"),
                             "invalid_keyframe_mention",
@@ -2031,7 +1880,7 @@ impl Timeline {
                         continue;
                     };
                     if let Some((_, target_shot)) = shot_by_key.get(&name_key(parsed.name)).copied() {
-                        match parsed.selector {
+                        match parsed.frame() {
                             Some(sel) if fps_valid => {
                                 if let Err(e) = sel.resolve_editorial_frame(target_shot.frames, self.fps) {
                                     issues.push(TimelineIssue::new(
@@ -2102,10 +1951,10 @@ impl Timeline {
                     }
                     ShotRef::Mention { mention, .. } => {
                         if let Some(inner) = unwrap_single_mention(mention)
-                            && let Some(parsed) = parse_inline_frame_mention(inner)
+                            && let Some(parsed) = crate::mention::mention(inner)
                             && let Some((_, target_shot)) = shot_by_key.get(&name_key(parsed.name)).copied()
                         {
-                            match parsed.selector {
+                            match parsed.frame() {
                                 Some(sel) if fps_valid => {
                                     if let Err(e) = sel.resolve_editorial_frame(target_shot.frames, self.fps) {
                                         issues.push(TimelineIssue::new(
@@ -2156,12 +2005,12 @@ impl Timeline {
             }
 
             // Prompt inline cross-shot mentions validation
-            for inner in extract_bracketed_mentions(&shot.prompt) {
-                let Some(parsed) = parse_inline_frame_mention(inner) else {
+            for inner in crate::mention::bracketed(&shot.prompt) {
+                let Some(parsed) = crate::mention::mention(inner) else {
                     continue;
                 };
                 if let Some((_, target_shot)) = shot_by_key.get(&name_key(parsed.name)).copied() {
-                    match parsed.selector {
+                    match parsed.frame() {
                         Some(sel) if fps_valid => {
                             if let Err(e) = sel.resolve_editorial_frame(target_shot.frames, self.fps) {
                                 issues.push(TimelineIssue::new(
