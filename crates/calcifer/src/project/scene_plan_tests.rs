@@ -8,19 +8,19 @@ use crate::project::{apply, assets, plain_tests::{self, deep}};
 pub(in crate::project) fn kiosk() -> Value {
     json!({
         "seconds": 14,
-        "places": {"Kiosk": {"kind": "small_room", "light": "grey morning"}},
+        "places": {"Kiosk": {"nth": 1.0, "kind": "small_room", "light": "grey morning"}},
         "people": {
-            "Orla": {"place": "Kiosk", "where": "behind", "of": "counter", "pose": "stands", "facing": "us"},
+            "Orla": {"colour": "#c8b090", "start": {"nth": 2.0, "place": "Kiosk", "where": "behind", "of": "counter", "pose": "stands", "facing": "us"}},
             "Bastian": {},
         },
         "things": {
-            "counter": {"kind": "counter", "place": "Kiosk", "where": "in the middle"},
-            "umbrella": {"kind": "umbrella", "place": "Kiosk", "where": "held by", "of": "Bastian"},
+            "counter": {"kind": "counter", "start": {"nth": 1.0, "place": "Kiosk", "where": "in the middle"}},
+            "umbrella": {"kind": "umbrella", "start": {"nth": 3.0, "place": "Kiosk", "where": "held by", "of": "Bastian"}},
         },
         "shots": {
-            "He comes": {"nth": 1.0, "place": "Kiosk", "seconds": 8, "view": {"shows": ["Orla", "Bastian"], "size": "wide"}, "does": [
-                {"do": "go", "who": "Bastian", "to": {"where": "in front of", "of": "counter", "facing": "Orla"}, "story": "Bastian comes in"},
-                {"do": "lay", "who": "Bastian", "thing": "umbrella", "to": {"where": "on", "of": "counter"}, "story": "He lays the umbrella down"},
+            "He comes": {"nth": 1.0, "place": "Kiosk", "seconds": 10, "view": {"shows": ["Orla", "Bastian"], "size": "wide"}, "does": [
+                {"do": "go", "who": "Bastian", "to": {"nth": 0.0, "where": "in front of", "of": "counter", "facing": "Orla"}, "story": "Bastian comes in"},
+                {"do": "lay", "who": "Bastian", "thing": "umbrella", "to": {"nth": 0.0, "where": "on", "of": "counter"}, "story": "He lays the umbrella down"},
             ]},
             "He goes": {"nth": 2.0, "place": "Kiosk", "seconds": 6, "goes_on": true, "view": {"shows": ["umbrella"], "size": "close"}, "does": [
                 {"do": "leave", "who": "Bastian", "story": "Bastian leaves"},
@@ -36,14 +36,13 @@ fn what_is_wrong_with_a_scene_is_said_in_a_sentence() {
     assert_eq!(plan.in_order().iter().map(|shot| shot.0.as_str()).collect::<Vec<_>>(), ["He comes", "He goes"]);
     assert_eq!(serde_json::to_value(&plan).unwrap(), kiosk(), "read and written it's the same");
 
-    let spoiled: [(&str, Value, &str, &str); 9] = [
-        ("/things/counter/place", json!("Bakery"), "things.counter.place", "There's no place called Bakery."),
-        ("/people/Orla/of", json!("till"), "people.Orla.of", "There's nobody and nothing called till."),
+    let spoiled: [(&str, Value, &str, &str); 8] = [
+        ("/things/counter/start/place", json!("Bakery"), "things.counter.start.place", "There's no place called Bakery."),
+        ("/things/counter/kind", json!("altar"), "things.counter.kind", "There's no kind of thing called altar."),
+        ("/people/Orla/colour", json!("cream"), "people.Orla.colour", "A colour is written as #rrggbb, not cream."),
         ("/shots/He goes/view/shows", json!([]), "shots.He goes.view.shows", "Say whom or what the picture shows."),
-        ("/shots/He goes/view/over", json!("counter"), "shots.He goes.view.over", "There's nobody called counter."),
+        ("/shots/He goes/place", json!("Bakery"), "shots.He goes.place", "There's no place called Bakery."),
         ("/shots/He comes/seconds", json!(16), "shots.He comes.seconds", "A shot lasts 1 to 15 seconds, not 16."),
-        ("/shots/He comes/does/0/who", json!("Bastien"), "shots.He comes.does.0.who", "There's nobody called Bastien."),
-        ("/shots/He comes/does/1/thing", json!("Orla"), "shots.He comes.does.1.thing", "There's no thing called Orla."),
         ("/people/Umbrella", json!({}), "things.umbrella", "There's a person called umbrella already. Each needs a name of its own."),
         ("/seconds", json!(0), "seconds", "A film lasts 1 to 600 seconds, not 0."),
     ];
@@ -76,7 +75,7 @@ fn a_scene_is_a_box_like_any_other() {
         drop(read);
 
         let mut moved = kiosk();
-        moved["people"]["Orla"]["pose"] = json!("sits");
+        moved["people"]["Orla"]["start"]["pose"] = json!("sits");
         let blind = write(json!({"scene": moved})).await;
         assert_eq!(blind.errors.iter().map(|said| said.message.as_str()).collect::<Vec<_>>(), ["no rev; run `cozy get Morning` first"]);
         assert_eq!(held(), Some(kiosk()));
@@ -86,9 +85,9 @@ fn a_scene_is_a_box_like_any_other() {
         assert_eq!(held(), Some(moved.clone()));
 
         let mut wrong = moved.clone();
-        wrong["people"]["Orla"]["of"] = json!("till");
+        wrong["people"]["Orla"]["start"]["place"] = json!("Bakery");
         let refused = write(json!({"scene": wrong, "rev": rev()})).await;
-        assert_eq!(refused.errors.iter().map(|said| (said.path.as_str(), said.message.as_str())).collect::<Vec<_>>(), [("Morning.scene.people.Orla.of", "There's nobody and nothing called till.")]);
+        assert_eq!(refused.errors.iter().map(|said| (said.path.as_str(), said.message.as_str())).collect::<Vec<_>>(), [("Morning.scene.people.Orla.start.place", "There's no place called Bakery.")]);
         assert_eq!(held(), Some(moved));
         let elsewhere = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": {"Note": {"kind": "text", "text": "a", "scene": kiosk()}}}).to_string()))).await.unwrap_or_else(|why| panic!("{:?}", why.0)).0;
         assert_eq!(elsewhere.errors[0].path, "Note.scene");
@@ -140,4 +139,44 @@ async fn an_encrypted_projects_scene_is_there_after_a_lock() {
     opened_again(&api, &vault);
     let project = api.projects.open(&api, &vault.root).unwrap();
     assert_eq!(project.folder.written().unwrap().get("Morning").and_then(|held| held.get("scene").cloned()), Some(scene));
+}
+
+/// Told through the functions, as a client of the API calls them: the first makes the box and says how it's done, each later one is an edit of it with
+/// an Undo of its own, and one that can't be done changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scene_is_told_through_the_functions() {
+    use crate::project::functions;
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let call = async |name: &str, arguments: Value| {
+        let body = Bytes::from(json!({ "arguments": arguments }).to_string());
+        functions::call(State(api.clone()), Path((project.id.clone(), name.to_owned())), Ok(body)).await.map(|did| did.0.output).map_err(|why| why.0.message.to_string())
+    };
+    let held = |name: &str| project.folder.written().unwrap().get(name).and_then(|held| held.get("scene").cloned());
+    assert_eq!(call("who_is_where", json!({})).await.unwrap_err(), "There's no Scene yet. Call begin_scene first.");
+    let begun = call("begin_scene", json!({"name": "Morning", "seconds": 14})).await.unwrap();
+    assert!(begun.starts_with("The film is to be 14 seconds long.") && begun.contains("You plan a film as a crude 3D play"), "{begun}");
+    let calls = [
+        ("new_place", json!({"name": "Kiosk", "kind": "small_room", "light": "grey morning"}), "Kiosk is there, empty."),
+        ("put_thing", json!({"name": "counter", "kind": "counter", "place": "Kiosk", "where": "in the middle"}), "counter is in the middle in Kiosk."),
+        ("put_person", json!({"name": "Orla", "place": "Kiosk", "where": "behind", "of": "counter", "pose": "stands", "facing": "us", "colour": "#c8b090"}), "Orla stands at counter in Kiosk, faces us. Orla is there from the first picture on."),
+        ("put_thing", json!({"name": "umbrella", "kind": "umbrella", "place": "Kiosk", "where": "held by", "of": "Bastian"}), "umbrella is held by Bastian in Kiosk."),
+        ("shot", json!({"name": "He comes", "place": "Kiosk", "seconds": 10, "begins": "cut", "shows": ["Orla", "Bastian"], "size": "wide", "view": "any"}), "Shot He comes begins, the film is 10 of 14 seconds long. Bastian isn't in Kiosk now."),
+        ("go", json!({"who": "Bastian", "where": "in front of", "of": "counter", "facing": "Orla", "story": "Bastian comes in"}), "Bastian stands at counter in Kiosk, faces Orla, holds umbrella."),
+        ("lay", json!({"who": "Bastian", "thing": "umbrella", "where": "on", "of": "counter", "story": "He lays the umbrella down"}), "Bastian stands at counter in Kiosk, faces Orla."),
+    ];
+    for (name, arguments, said) in calls {
+        assert_eq!(call(name, arguments).await.as_deref(), Ok(said), "{name}");
+    }
+    let told = held("Morning").unwrap();
+    let wanted = kiosk();
+    assert_eq!((&told["people"]["Orla"], &told["shots"]["He comes"]["does"]), (&wanted["people"]["Orla"], &wanted["shots"]["He comes"]["does"]));
+    assert_eq!(call("take", json!({"who": "Bastian", "thing": "till", "story": "s"})).await.unwrap_err(), "There's no thing called till. Or call put_thing for it first, such as held by somebody. There are: counter, umbrella.");
+    assert_eq!(held("Morning"), Some(told.clone()), "nothing changed");
+
+    // A second one: from then on a call says which.
+    call("begin_scene", json!({"name": "Evening", "seconds": 20})).await.unwrap();
+    assert_eq!(call("finish", json!({})).await.unwrap_err(), "Say which Scene in `scene`. There are: Morning, Evening.");
+    assert_eq!(call("finish", json!({"scene": "Morning"})).await.as_deref(), Ok("The film is 10 of 14 seconds long."));
+    api.down().await.unwrap();
 }

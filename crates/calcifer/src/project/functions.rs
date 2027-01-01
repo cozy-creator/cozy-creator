@@ -41,7 +41,7 @@ use super::{
     graph::{self, name_key},
     history, kept, keyed,
     nodes::{self, Shown},
-    planned, render_scoped, timeline_plan, vault,
+    planned, render_scoped, scene_plan, timeline_plan, vault,
     written::Boxed,
 };
 use crate::{
@@ -83,22 +83,53 @@ pub(super) struct Function {
     asks: bool,
     /// What it does, for a person: `{}` is the box it names.
     does: &'static str,
+    /// Offered to a chat only where there's a Scene, or to begin one.
+    of_scene: bool,
     run: Run,
 }
 
 type Run = for<'a> fn(&'a At<'a>, &'a Args<'a>) -> BoxFuture<'a, Result<Doing, Error>>;
 
+/// What a call that tells a Scene comes to (`scene_plan`).
+pub(super) struct Written {
+    pub name: String,
+    pub output: String,
+    pub said: String,
+    /// None: it only read.
+    pub worked: Option<Worked>,
+}
+
+async fn tell_scene(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let Written { name, output, said, worked } = scene_plan::call(at, args, args.of).await?;
+    Ok(match worked {
+        None => Doing::read(output, said),
+        Some(worked) => Doing { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Write { name, worked: Box::new(worked), expanded: None } },
+    })
+}
+
+/// Whether `name` is one of those that tell a Scene.
+fn tells_scene(name: &str) -> bool {
+    FUNCTIONS.iter().any(|function| function.name == name && function.of_scene)
+}
+
 static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
     let name = json!({"type": "string", "description": "The box's name"});
     let kinds = json!({"type": "string", "enum": ["image", "video", "audio", "text"]});
     let takes = |properties: Value, required: &[&str]| json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
-    vec![
+    let scenes = scene_plan::rows().into_iter().map(|(name, description, mut properties, required)| {
+        if name != scene_plan::BEGIN {
+            properties["scene"] = json!({"type": "string", "description": "Which Scene, if there are several"});
+        }
+        Function { name, description, parameters: takes(properties, required), asks: false, does: "plan the Scene", of_scene: true, run: |at, args| Box::pin(tell_scene(at, args)) }
+    });
+    let ours = vec![
         Function {
             name: "list_boxes",
             description: "Lists the names and kinds of the project's boxes, those used last first.",
             parameters: takes(json!({}), &[]),
             asks: false,
             does: "list the boxes",
+            of_scene: false,
             run: |at, _| Box::pin(async move { list_boxes(at) }),
         },
         Function {
@@ -110,6 +141,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             }), &["pattern"]),
             asks: false,
             does: "search the boxes",
+            of_scene: false,
             run: |at, args| Box::pin(async move { grep_search(at, args) }),
         },
         Function {
@@ -122,6 +154,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             }), &["name"]),
             asks: false,
             does: "read {}",
+            of_scene: false,
             run: |at, args| Box::pin(read_box(at, args)),
         },
         Function {
@@ -130,6 +163,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"name": name, "take": {"type": "integer", "minimum": 1, "description": "Left out: the approved one, else the newest"}}), &["name"]),
             asks: false,
             does: "look at {}",
+            of_scene: false,
             run: |at, args| Box::pin(async move { look_at(at, args) }),
         },
         Function {
@@ -138,6 +172,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"kind": kinds}), &[]),
             asks: false,
             does: "list the tools",
+            of_scene: false,
             run: |at, args| Box::pin(list_tools(at, args)),
         },
         Function {
@@ -146,6 +181,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"tool": {"type": "string", "description": "Its id"}, "field": {"type": "string", "description": "Only this one"}}), &["tool"]),
             asks: false,
             does: "read about a tool",
+            of_scene: false,
             run: |at, args| Box::pin(explain_tool(at, args)),
         },
         Function {
@@ -154,6 +190,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"name": {"type": "string", "description": "film, or a model's id"}}), &["name"]),
             asks: false,
             does: "read the guide {}",
+            of_scene: false,
             run: |_, args| Box::pin(async move { read_guide(args) }),
         },
         Function {
@@ -168,6 +205,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             }), &["name", "old_string", "new_string"]),
             asks: false,
             does: "change {}",
+            of_scene: false,
             run: |at, args| Box::pin(edit(at, args)),
         },
         Function {
@@ -186,6 +224,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             ),
             asks: false,
             does: "change {}",
+            of_scene: false,
             run: |at, args| Box::pin(write_box(at, args)),
         },
         Function {
@@ -194,6 +233,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: timeline_plan::parameters(),
             asks: false,
             does: "plan {}",
+            of_scene: false,
             run: |at, args| Box::pin(plan_timeline(at, args)),
         },
         Function {
@@ -202,6 +242,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"name": name}), &["name"]),
             asks: false,
             does: "delete {}",
+            of_scene: false,
             run: |at, args| Box::pin(delete_box(at, args)),
         },
         Function {
@@ -210,6 +251,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({}), &[]),
             asks: false,
             does: "undo the last change",
+            of_scene: false,
             run: |at, _| Box::pin(async move { undo(at) }),
         },
         Function {
@@ -224,6 +266,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             ),
             asks: true,
             does: "render",
+            of_scene: false,
             run: |at, args| Box::pin(render(at, args)),
         },
         Function {
@@ -241,9 +284,11 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             ),
             asks: false,
             does: "look for something in {}",
+            of_scene: false,
             run: |at, args| Box::pin(find(at, args)),
         },
-    ]
+    ];
+    ours.into_iter().chain(scenes).collect()
 });
 
 pub(super) fn function(name: &str) -> Result<&'static Function, Error> {
@@ -277,7 +322,9 @@ pub(super) fn theirs(tools: &mut Value) -> Vec<Value> {
 /// there (the project's assistant is told otherwise), before its
 /// own System text, and Cozy's functions before its app's. Which of Cozy's those are: none if its model calls no functions, nor one that its
 /// app has another of by that name. When no person asked (`asked`), it never has to call something, or it would never end.
-pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<String>, asked: bool, assistant: bool) -> BTreeSet<String> {
+///
+/// `scene`: the project has one, so what changes it is offered too.
+pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<String>, asked: bool, assistant: bool, scene: bool) -> BTreeSet<String> {
     let calls = accepts.contains(FIELD);
     if accepts.contains(SYSTEM) {
         let own = payload.get(SYSTEM).and_then(Value::as_str).unwrap_or_default().trim();
@@ -290,7 +337,7 @@ pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<Strin
     }
     let mut tools = payload.remove(FIELD).filter(Value::is_object).unwrap_or_else(|| json!({}));
     let theirs = theirs(&mut tools);
-    let ours: Vec<&Function> = FUNCTIONS.iter().filter(|function| theirs.iter().all(|other| other["name"] != function.name)).collect();
+    let ours: Vec<&Function> = FUNCTIONS.iter().filter(|function| !function.of_scene || scene || function.name == scene_plan::BEGIN).filter(|function| theirs.iter().all(|other| other["name"] != function.name)).collect();
     let written = ours.iter().map(|Function { name, description, parameters, .. }| json!({"name": name, "description": description, "parameters": parameters}));
     tools["functions"] = written.chain(theirs).collect();
     if !asked && tools["choice"] == "required" {
@@ -427,6 +474,7 @@ pub(super) fn meant(name: &str, arguments: &Value) -> String {
 pub(super) fn failed(name: &str, error: &Error) -> String {
     match name {
         "edit" | "write_box" | "delete_box" | "plan_timeline" => format!("Not done: this call changed nothing. {}", error.message),
+        _ if tells_scene(name) => format!("Not done: {}", error.message),
         _ => error.message.to_string(),
     }
 }
@@ -732,7 +780,12 @@ impl<'a> Args<'a> {
         self.words(key).map(plainly).filter(|name| !name.is_empty())
     }
 
-    fn name(&self, key: &str) -> Result<&str, Error> {
+    /// All it was given.
+    pub(super) fn given(&self) -> &Map<String, Value> {
+        &self.given
+    }
+
+    pub(super) fn name(&self, key: &str) -> Result<&str, Error> {
         self.named(key).ok_or_else(|| wrong(format!("{}: say `{key}`.", self.of)))
     }
 

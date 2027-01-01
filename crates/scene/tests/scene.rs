@@ -29,6 +29,7 @@ fn proofs() -> Vec<Proof> {
         name: text(&p["name"]),
         height: n(&p["height"]),
         colour: colour(&p["colour"]),
+        head: colour(&p["colour"]),
         steps: (list(&p["steps"]).iter())
             .map(|s| Step {
                 t: n(&s["t"]),
@@ -144,7 +145,7 @@ fn stands(at: [f64; 2], turn: f64) -> Stance {
 }
 
 fn person(steps: Vec<Step>) -> Person {
-    Person { name: "Ada".into(), height: 1.72, colour: [201, 112, 74], steps }
+    Person { name: "Ada".into(), height: 1.72, colour: [201, 112, 74], head: [214, 148, 119], steps }
 }
 
 fn placed(at: [f64; 2], turn: f64) -> Person {

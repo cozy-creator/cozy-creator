@@ -6,7 +6,7 @@ use scene::Pose;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::film::pick;
+use crate::film::{Cast, pick};
 use crate::kinds;
 use crate::solve::Told;
 use crate::tell::{self, Call, Teller, View as Shown, Where};
@@ -262,6 +262,11 @@ impl Plan {
     /// The film as the plan has it. What doesn't fit is left out, and said.
     pub fn film(&self) -> Film {
         self.film_to(None)
+    }
+
+    /// Everybody and everything of it in numbers, each figure in that person's own colour.
+    pub fn cast(&self) -> Cast {
+        Cast::of(&self.film().shots()).dressed(|name| crate::colour(self.people.get(name)?.colour.as_ref()?))
     }
 
     /// The film until `last` is done, that included.

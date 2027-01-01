@@ -182,3 +182,24 @@ fn a_finished_film_is_changed_in_one_place() {
     assert_eq!(changed, ["e", "h"], "one told anew, one taken out");
     assert_eq!(plan.open, None);
 }
+
+/// Each figure is in its own clothes' colour, its head lighter. Who has none gets one unlike the others'.
+#[test]
+fn a_figure_wears_its_own_colour() {
+    let mut plan = Plan::default();
+    for (name, args) in [
+        ("new_place", serde_json::json!({"name": "Pier", "kind": "outdoors", "light": "noon"})),
+        ("put_person", serde_json::json!({"name": "Amara", "place": "Pier", "where": "in the middle", "pose": "stands", "colour": "#f0e6d2"})),
+        ("put_person", serde_json::json!({"name": "Joost", "place": "Pier", "where": "left of", "of": "Amara", "pose": "stands", "colour": "#c9704a"})),
+        ("put_person", serde_json::json!({"name": "Wim", "place": "Pier", "where": "right of", "of": "Amara", "pose": "stands"})),
+        ("shot", serde_json::json!({"name": "a", "place": "Pier", "seconds": 5, "begins": "cut", "shows": ["Amara"], "size": "wide", "view": "any"})),
+    ] {
+        plan = plan.call(name, args.as_object().unwrap()).unwrap().0;
+    }
+    let cast = plan.cast();
+    assert_eq!(cast.names, ["Amara", "Joost", "Wim"]);
+    let [amara, joost, wim] = &cast.people[..] else { unreachable!() };
+    assert_eq!((amara.colour, amara.head), ([240, 230, 210], [245, 238, 225]));
+    assert_eq!(joost.colour, [201, 112, 74]);
+    assert_eq!(wim.colour, [74, 124, 158], "the one furthest from both");
+}

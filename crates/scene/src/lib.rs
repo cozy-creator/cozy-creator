@@ -44,7 +44,9 @@ pub struct Room {
 pub struct Person {
     pub name: String,
     pub height: f64,
+    /// The whole figure's, but for the head's.
     pub colour: Rgb,
+    pub head: Rgb,
     /// In the order of time. Before the first one they're nowhere.
     pub steps: Vec<Step>,
 }

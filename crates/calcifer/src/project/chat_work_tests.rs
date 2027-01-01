@@ -1419,7 +1419,7 @@ fn a_box_lists_only_its_apps_functions() {
     let accepts = |fields: &[&str]| fields.iter().map(|field| (*field).to_owned()).collect::<BTreeSet<_>>();
     let offered = |payload: Value, takes: &[&str], asked: bool| {
         let mut payload = payload.as_object().unwrap().clone();
-        let names = functions::offered(&mut payload, &accepts(takes), asked, false);
+        let names = functions::offered(&mut payload, &accepts(takes), asked, false, false);
         (names, Value::Object(payload))
     };
     let both = ["system", "tools"];

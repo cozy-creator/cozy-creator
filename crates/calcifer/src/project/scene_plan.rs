@@ -1,196 +1,135 @@
-//! What a box of kind `scene` holds (cl-1955): a crude plan that shots are filmed from, said by how things stand to each other. Places, people, things
-//! and shots are maps by name, so two people's changes to different ones merge. Nothing here is a number of a drawing: those are worked out from it.
-use std::collections::BTreeMap;
+//! A box's Scene (cl-1955) as the project holds it, and the assistant's functions that tell one (cl-1957). What it says and how each function changes
+//! it is the crate `scene-plan`'s; here is where it's kept, and when a chat is offered what.
+use api::{
+    calcifer::node::{self, Apply},
+    error::{Error, Kind},
+};
+use scene_plan::{kinds, plan};
+use serde_json::{Map, Value, json};
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use super::graph::name_key;
+use super::{
+    apply,
+    folder::NodeSnapshot,
+    functions::{At, Args, Written as Wrote},
+    graph,
+    history,
+    written::Boxed,
+};
 
 pub(super) const FIELD: &str = "scene";
-/// Seconds: the shortest and the longest shot, and the longest film.
-const SHOT_S: (u32, u32) = (1, 15);
-const FILM_S: u32 = 600;
+/// The one function of these that's there before there is a Scene.
+pub(super) const BEGIN: &str = "begin_scene";
+/// How a Scene is told, which the model reads as it begins one.
+const GUIDE: &str = include_str!("scene_guide.md");
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct Plan {
-    /// How long the film is to be, as it was asked for.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seconds: Option<u32>,
-    pub places: BTreeMap<String, Place>,
-    pub people: BTreeMap<String, Spot>,
-    pub things: BTreeMap<String, Thing>,
-    pub shots: BTreeMap<String, Shot>,
+/// The Scene in `value`, or all that's wrong with it, each with where in it.
+pub(super) fn read(value: &Value) -> Result<plan::Plan, Vec<(String, String)>> {
+    plan::read(value)
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Place {
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub light: String,
+fn is_scene(held: &Boxed) -> bool {
+    held.get(super::format::NODE_KIND).and_then(Value::as_str) == Some(FIELD)
 }
 
-/// Where somebody or something is, by what it stands to.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Spot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub place: Option<String>,
-    #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
-    pub at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub of: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pose: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub facing: Option<String>,
+/// Whether the project has one: only then a chat is offered what changes it.
+pub(super) fn any(boxes: &[super::format::Asset]) -> bool {
+    boxes.iter().any(|held| held.node_kind.as_deref() == Some(FIELD))
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Thing {
-    pub kind: String,
-    pub place: String,
-    #[serde(rename = "where")]
-    pub at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub of: Option<String>,
+/// Name, what a model reads of it, its arguments and those it needs.
+type Row = (&'static str, &'static str, Value, &'static [&'static str]);
+
+/// The functions, in the words that the trials of cl-1955 settled on.
+pub(super) fn rows() -> Vec<Row> {
+    let text = |about: &str| json!({"type": "string", "description": about});
+    let one = |of: &[&str], about: &str| json!({"type": "string", "enum": of, "description": about});
+    let pose = || one(&["stands", "sits", "lies"], "How they are then");
+    let facing = || text("The name of whom or what they look at");
+    let of = || text("The name of the thing or person that where belongs to; left out for a wall, side or the middle");
+    let story = || text("What happens, in a short sentence");
+    let stands: Vec<&str> = kinds::WHERE.into_iter().filter(|at| !["held by", "in"].contains(at)).collect();
+    let things = kinds::THINGS.map(|kind| kind.0);
+    let places = kinds::PLACES.map(|kind| kind.0);
+    let (sizes, views) = (["close", "medium", "wide"], ["any", "face", "back", "looking left", "looking right"]);
+    let size = || one(&sizes, "A face, to the waist, or all of them whole");
+    let colour = || text("The main colour of their own clothes as #rrggbb, from their description: their figure is drawn in it. Only for somebody new");
+    let names = |about: &str| json!({"type": "array", "items": {"type": "string"}, "description": about});
+    let seconds = |about: &str| json!({"type": "integer", "minimum": 4, "maximum": 15, "description": about});
+    vec![
+        (BEGIN, "Begins a Scene: a film planned as a crude 3D play before anything is rendered, when several shots share a place and it matters who is where. Answers how it's told.", json!({"name": text("A name for it, as a box"), "seconds": {"type": "integer", "minimum": 5, "maximum": 600, "description": "How long the film is to be, as it was asked for"}}), &["name", "seconds"]),
+        ("new_place", "Makes a place of the film, empty.", json!({"name": text("Its name"), "kind": one(&places, "How large"), "light": text("Its light, in a sentence")}), &["name", "kind", "light"]),
+        ("put_thing", "Puts a thing somewhere, without anybody doing it: it's there from the beginning.", json!({"name": text("Its name"), "kind": one(&things, "What it is, or what comes nearest in size"), "place": text("The place"), "where": one(&kinds::WHERE, "How it stands to of. held by: somebody has it in their hand. in: it's in a bag or box, out of sight"), "of": of()}), &["name", "kind", "place", "where"]),
+        ("put_person", "Puts a person somewhere, without their walking there: where they are at the beginning, or in a new shot. Whoever comes in later isn't put: they come with go.", json!({"name": text("Their name"), "place": text("The place"), "where": one(&stands, "How they stand to of"), "of": of(), "pose": pose(), "facing": facing(), "colour": colour()}), &["name", "place", "where", "pose"]),
+        ("shot", "Begins the next shot. What people do after that, happens in it, one after the other.", json!({"name": text("Two or three words"), "place": text("The place"), "seconds": seconds("How long"), "begins": one(&["cut", "goes on"], "A cut to a new view, or the camera runs on from the shot before"), "shows": names("Names of whom and what the picture is to show, the most important first"), "size": size(), "view": one(&views, "How we see the first of them. any: from where all can be seen"), "over": text("Over whose shoulder, if so")}), &["name", "place", "seconds", "begins", "shows", "size", "view"]),
+        ("go", "Somebody walks somewhere, in this shot. Whoever isn't here yet, comes in.", json!({"who": text("Who"), "where": one(&stands, "How it stands to of"), "of": of(), "from": text("Only for whoever comes in: the door or thing they come in by"), "pose": pose(), "facing": facing(), "colour": colour(), "story": story()}), &["who", "where", "story"]),
+        ("change", "Somebody sits down, stands up, lies down or turns to somebody, where they are.", json!({"who": text("Who"), "pose": pose(), "facing": facing(), "story": story()}), &["who", "story"]),
+        ("take", "Somebody takes a thing into their hand, also out of somebody else's.", json!({"who": text("Who"), "thing": text("What"), "story": story()}), &["who", "thing", "story"]),
+        ("lay", "Somebody puts down what they hold.", json!({"who": text("Who"), "thing": text("What"), "where": one(&["on", "in", "at", "in front of", "left of", "right of"], "How it lies to of"), "of": of(), "story": story()}), &["who", "thing", "where", "of", "story"]),
+        ("leave", "Somebody goes out of this place.", json!({"who": text("Who"), "by": text("The door or thing they leave by"), "story": story()}), &["who", "story"]),
+        ("camera", "The camera moves on to another view, in this shot.", json!({"shows": names("Whom and what it shows then"), "size": size(), "view": one(&views, "How we see the first of them")}), &["shows", "size", "view"]),
+        ("who_is_where", "Says where everybody is now and what they hold.", json!({}), &[]),
+        ("take_back", "Takes back the last thing done in the last shot, or that shot if nothing is done in it.", json!({}), &[]),
+        ("open_shot", "Opens a shot of the finished film to change it. Everything done in it is taken out and told anew with go, change, take, lay, leave and camera; its name, length and view can be given anew too. Nothing else changes. Close it with close_shot.", json!({"shot": text("Its name, or: the beginning, to change where people and things are before the first shot"), "seconds": seconds("Only if it changes"), "begins": one(&["cut", "goes on"], "Only if it changes"), "shows": names("Only if it changes: whom and what the picture is to show"), "size": one(&sizes, "Only if it changes"), "view": one(&views, "Only if it changes")}), &["shot"]),
+        ("close_shot", "Closes the opened shot. Answers what the shots after it make of the change.", json!({}), &[]),
+        ("remove", "Takes somebody or something out, while the beginning is open: they aren't there from then on. Or takes out a whole shot.", json!({"name": text("Who, what, or the shot's name")}), &["name"]),
+        ("tell_shot", "Says what is done in a shot, call by call.", json!({"shot": text("Its name")}), &["shot"]),
+        ("finish", "Say that the story is told. Answers how long the film is.", json!({}), &[]),
+    ]
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Shot {
-    /// Shots follow each other by this, and by their names where it's the same: a map has no order of its own.
-    pub nth: f64,
-    pub place: String,
-    pub seconds: u32,
-    /// The camera runs on from the shot before.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub goes_on: bool,
-    pub view: View,
-    /// Who and what is elsewhere as it begins than the shot before left them.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub begins: BTreeMap<String, Spot>,
-    /// What happens, one after the other.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub does: Vec<Does>,
+fn wrong(said: impl Into<String>) -> Error {
+    Error::new(Kind::Validation, "function_call", said.into())
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct View {
-    /// The most important first.
-    pub shows: Vec<String>,
-    pub size: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub over: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Does {
-    Go { who: String, to: Spot, #[serde(default, skip_serializing_if = "Option::is_none")] from: Option<String>, story: String },
-    Change { who: String, to: Spot, story: String },
-    Take { who: String, thing: String, story: String },
-    Lay { who: String, thing: String, to: Spot, story: String },
-    Leave { who: String, #[serde(default, skip_serializing_if = "Option::is_none")] by: Option<String>, story: String },
-    Camera { view: View },
-}
-
-impl Plan {
-    /// Its shots in the order they follow each other.
-    pub(super) fn in_order(&self) -> Vec<(&String, &Shot)> {
-        let mut shots: Vec<_> = self.shots.iter().collect();
-        shots.sort_by(|a, b| a.1.nth.total_cmp(&b.1.nth));
-        shots
-    }
-
-    /// What's wrong with it, each with where. Names it speaks of have to be there; whether somebody can do a thing is seen when it's worked out.
-    fn wrong(&self) -> Vec<(String, String)> {
-        let mut said = vec![];
-        let mut names: BTreeMap<String, &str> = BTreeMap::new();
-        for (name, what) in self.people.keys().map(|name| (name, "person")).chain(self.things.keys().map(|name| (name, "thing"))) {
-            if name.trim().is_empty() {
-                said.push((String::new(), format!("A {what} has no name.")));
-            } else if let Some(other) = names.insert(name_key(name), what) {
-                said.push((format!("{what}s.{name}").replace("persons", "people"), format!("There's a {other} called {name} already. Each needs a name of its own.")));
-            }
-        }
-        let place = |at: String, name: &str, said: &mut Vec<_>| if !self.places.contains_key(name) { said.push((at, format!("There's no place called {name}."))) };
-        let there = |at: String, name: &str, said: &mut Vec<_>| if !names.contains_key(&name_key(name)) { said.push((at, format!("There's nobody and nothing called {name}."))) };
-        let person = |at: String, name: &str, said: &mut Vec<_>| if names.get(&name_key(name)) != Some(&"person") { said.push((at, format!("There's nobody called {name}."))) };
-        let thing = |at: String, name: &str, said: &mut Vec<_>| if names.get(&name_key(name)) != Some(&"thing") { said.push((at, format!("There's no thing called {name}."))) };
-        let spot = |at: &str, spot: &Spot, said: &mut Vec<_>| {
-            if let Some(name) = &spot.place { place(format!("{at}.place"), name, said) }
-            if let Some(name) = &spot.of { there(format!("{at}.of"), name, said) }
-            if let Some(name) = spot.facing.as_ref().filter(|name| *name != "us") { there(format!("{at}.facing"), name, said) }
-        };
-        let view = |at: &str, view: &View, said: &mut Vec<_>| {
-            if view.shows.is_empty() { said.push((format!("{at}.shows"), "Say whom or what the picture shows.".to_owned())) }
-            for name in &view.shows { there(format!("{at}.shows"), name, said) }
-            if let Some(name) = &view.over { person(format!("{at}.over"), name, said) }
-        };
-        if let Some(seconds) = self.seconds.filter(|seconds| !(1..=FILM_S).contains(seconds)) {
-            said.push(("seconds".into(), format!("A film lasts 1 to {FILM_S} seconds, not {seconds}.")));
-        }
-        for (name, held) in &self.people { spot(&format!("people.{name}"), held, &mut said) }
-        for (name, held) in &self.things {
-            place(format!("things.{name}.place"), &held.place, &mut said);
-            if let Some(of) = &held.of { there(format!("things.{name}.of"), of, &mut said) }
-        }
-        for (name, shot) in &self.shots {
-            let at = format!("shots.{name}");
-            place(format!("{at}.place"), &shot.place, &mut said);
-            if !(SHOT_S.0..=SHOT_S.1).contains(&shot.seconds) {
-                said.push((format!("{at}.seconds"), format!("A shot lasts {} to {} seconds, not {}.", SHOT_S.0, SHOT_S.1, shot.seconds)));
-            }
-            view(&format!("{at}.view"), &shot.view, &mut said);
-            for (who, held) in &shot.begins {
-                there(format!("{at}.begins.{who}"), who, &mut said);
-                spot(&format!("{at}.begins.{who}"), held, &mut said);
-            }
-            for (nth, does) in shot.does.iter().enumerate() {
-                let at = format!("{at}.does.{nth}");
-                match does {
-                    Does::Go { who, to, from, .. } => {
-                        person(format!("{at}.who"), who, &mut said);
-                        spot(&format!("{at}.to"), to, &mut said);
-                        if let Some(from) = from { there(format!("{at}.from"), from, &mut said) }
-                    }
-                    Does::Change { who, to, .. } => {
-                        person(format!("{at}.who"), who, &mut said);
-                        spot(&format!("{at}.to"), to, &mut said);
-                    }
-                    Does::Take { who, thing: what, .. } => {
-                        person(format!("{at}.who"), who, &mut said);
-                        thing(format!("{at}.thing"), what, &mut said);
-                    }
-                    Does::Lay { who, thing: what, to, .. } => {
-                        person(format!("{at}.who"), who, &mut said);
-                        thing(format!("{at}.thing"), what, &mut said);
-                        spot(&format!("{at}.to"), to, &mut said);
-                    }
-                    Does::Leave { who, by, .. } => {
-                        person(format!("{at}.who"), who, &mut said);
-                        if let Some(by) = by { there(format!("{at}.by"), by, &mut said) }
-                    }
-                    Does::Camera { view: next } => view(&at, next, &mut said),
-                }
-            }
-        }
-        said
+/// The box a call is about: the one it names, else the only Scene there is.
+fn about(read: &NodeSnapshot, named: Option<&str>) -> Result<String, Error> {
+    let scenes: Vec<&Boxed> = read.written.boxes.iter().filter(|held| is_scene(held)).collect();
+    let all = || scenes.iter().map(|held| held.name.as_str()).collect::<Vec<_>>().join(", ");
+    match (named, scenes.as_slice()) {
+        (_, []) => Err(wrong(format!("There's no Scene yet. Call {BEGIN} first."))),
+        (Some(name), _) => read.written.get(name).filter(|held| is_scene(held)).map(|held| held.name.clone()).ok_or_else(|| wrong(format!("There's no Scene called {name}. There are: {}.", all()))),
+        (None, [one]) => Ok(one.name.clone()),
+        (None, _) => Err(wrong(format!("Say which Scene in `scene`. There are: {}.", all()))),
     }
 }
 
-/// The plan in `value`, or all that's wrong with it, each with where in it.
-pub(super) fn read(value: &Value) -> Result<Plan, Vec<(String, String)>> {
-    let plan = Plan::deserialize(value).map_err(|why| vec![(String::new(), format!("This is no Scene: {why}."))])?;
-    let wrong = plan.wrong();
-    if wrong.is_empty() { Ok(plan) } else { Err(wrong) }
+/// What a call of one of them comes to, nothing of it written yet.
+pub(super) async fn call(at: &At<'_>, args: &Args<'_>, function: &str) -> Result<Wrote, Error> {
+    let read = at.project.folder.node_snapshot()?;
+    let mut given: Map<String, Value> = args.given().clone();
+    let begins = function == BEGIN;
+    let name = if begins { args.name("name")?.to_owned() } else { about(&read, given.remove("scene").as_ref().and_then(Value::as_str))? };
+    let held = read.written.get(&name);
+    if begins {
+        if !graph::is_name(&name) {
+            return Err(wrong(format!("{name:?} can't be a box's name: only letters, digits, _ and -.")));
+        }
+        if held.is_some_and(|held| !is_scene(held)) {
+            return Err(wrong(format!("{name} is another box. Give the Scene a name that no box has.")));
+        }
+    }
+    let was = match held.and_then(|held| held.get(FIELD)).filter(|scene| !scene.is_null()) {
+        None => plan::Plan::default(),
+        Some(scene) => plan::read(scene).map_err(|wrongs| wrong(format!("{name} can't be changed as it stands: {}", wrongs.into_iter().map(|(at, why)| format!("{at}: {why}")).collect::<Vec<_>>().join(" "))))?,
+    };
+    let (next, said) = was.call(if begins { "begin" } else { function }, &given).map_err(wrong)?;
+    let output = if begins { format!("{said}\n\n{GUIDE}") } else { said };
+    if next == was && held.is_some() {
+        return Ok(Wrote { name, output, said: "Read the Scene".into(), worked: None });
+    }
+    let mut node = Map::from_iter([("kind".to_owned(), json!(FIELD)), (FIELD.to_owned(), json!(next))]);
+    if held.is_some() {
+        node.insert("rev".into(), node::rev_of(&read.heads).into());
+    }
+    let worked = apply::worked(at.api, at.project, &Apply { nodes: Map::from_iter([(name.clone(), Value::Object(node))]), ..Apply::default() }).await?;
+    if let Some(said) = worked.answer.errors.first() {
+        return Err(wrong(format!("{}: {}", said.path, said.message)));
+    }
+    if !worked.answer.conflicts.is_empty() {
+        return Err(Error::new(Kind::Conflict, apply::RACED, format!("{name} changed while this was worked out. Call it again.")));
+    }
+    let said = if held.is_some() { format!("Changed the Scene {}", history::listing(&[name.as_str()])) } else { format!("Made the Scene {name}") };
+    Ok(Wrote { name, output, said, worked: Some(worked) })
 }
 
 #[cfg(test)]

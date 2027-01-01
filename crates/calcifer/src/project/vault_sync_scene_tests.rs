@@ -8,10 +8,10 @@ fn scene(dir: &FsPath) -> Value {
     names::opened(dir).written.boxes[0].get("scene").cloned().unwrap()
 }
 
-/// One computer turns Orla and the other sends Bastian elsewhere, and each adds a shot. All of it stands on both, and Undo takes back the
+/// One computer gives Orla other clothes and the other Bastian, and each adds a shot. All of it stands on both, and Undo takes back the
 /// newest change alone, whichever computer made it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_computers_move_two_people() {
+async fn two_computers_change_two_people() {
     for b_first in [false, true] {
         let f = Fixture::new().await;
         edit(&f.a, |_, written| {
@@ -24,9 +24,9 @@ async fn two_computers_move_two_people() {
         let (mut on_a, mut on_b) = (kiosk(), kiosk());
         on_a["shots"]["Before"] = shot(0.5);
         on_b["shots"]["After"] = shot(3.0);
-        for (of, first, change) in [(&a, on_a, ("Orla", "facing", "Bastian")), (&b, on_b, ("Bastian", "place", "Kiosk"))] {
+        for (of, first, change) in [(&a, on_a, ("Orla", "#a04030")), (&b, on_b, ("Bastian", "#305080"))] {
             let mut then = first.clone();
-            then["people"][change.0][change.1] = json!(change.2);
+            then["people"][change.0]["colour"] = json!(change.1);
             for scene in [first, then] {
                 let (status, said) = ask("PATCH", of, "assets/one", json!({"fields": {"scene": scene}})).await;
                 assert_eq!(status, 200, "{said}");
@@ -38,8 +38,8 @@ async fn two_computers_move_two_people() {
         let mut both = kiosk();
         both["shots"]["Before"] = shot(0.5);
         both["shots"]["After"] = shot(3.0);
-        both["people"]["Orla"]["facing"] = json!("Bastian");
-        both["people"]["Bastian"]["place"] = json!("Kiosk");
+        both["people"]["Orla"]["colour"] = json!("#a04030");
+        both["people"]["Bastian"]["colour"] = json!("#305080");
         assert_eq!((scene(&a.1), scene(&b.1)), (both.clone(), both.clone()), "B first {b_first}");
 
         let (status, said) = ask("POST", &a, "history/undo", json!({})).await;

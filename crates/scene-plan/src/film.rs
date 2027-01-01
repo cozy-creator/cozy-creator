@@ -1,5 +1,5 @@
 //! What carries over from shot to shot: whoever and whatever is somewhere stays there until a shot says otherwise.
-use scene::{Look, Pose, Rests, Room, Scene, Shape, Stance};
+use scene::{Look, Pose, Rests, Rgb, Room, Scene, Shape, Stance};
 
 use crate::tell::Shot;
 use crate::solve::{Act, Body, Done, Go, PersonIn, Put, Solved, Source, Spot, Step, Thing, ThingIn, Told, found, is_seat, near, seat_of, set, solve};
@@ -261,6 +261,24 @@ pub struct Cast {
 }
 
 impl Cast {
+    /// Each figure in the main colour of that person's own clothes, the head a shade lighter: a video model takes the figure's colour for the clothes'.
+    /// Who has none gets one that's unlike the others'.
+    pub fn dressed(mut self, own: impl Fn(&str) -> Option<Rgb>) -> Self {
+        const OTHERS: [Rgb; 6] = [[201, 112, 74], [74, 124, 158], [108, 138, 76], [146, 104, 160], [196, 160, 62], [90, 90, 96]];
+        let apart = |a: Rgb, b: Rgb| (0..3).map(|i| f64::from(a[i].abs_diff(b[i])).powi(2)).sum::<f64>();
+        let mut worn: Vec<Rgb> = self.names.iter().filter_map(|name| own(name)).collect();
+        for (name, person) in self.names.iter().zip(&mut self.people) {
+            person.colour = own(name).unwrap_or_else(|| {
+                let far = |colour: &Rgb| worn.iter().map(|held| apart(*colour, *held)).fold(f64::MAX, f64::min);
+                let free = OTHERS.into_iter().reduce(|a, b| if far(&b) > far(&a) { b } else { a }).expect("six of them");
+                worn.push(free);
+                free
+            });
+            person.head = person.colour.map(|v| v + (255 - v) / 3);
+        }
+        self
+    }
+
     /// The shots of a film one after the other.
     pub fn of(shots: &[Shot]) -> Self {
         let (mut cast, mut from) = (Self::default(), 0.);
@@ -279,7 +297,7 @@ impl Cast {
     fn person(&mut self, name: &str) -> usize {
         self.names.iter().position(|held| held == name).unwrap_or_else(|| {
             self.names.push(name.to_owned());
-            self.people.push(scene::Person { name: name.to_owned(), height: 1.72, colour: [0; 3], steps: vec![] });
+            self.people.push(scene::Person { name: name.to_owned(), height: 1.72, colour: [0; 3], head: [0; 3], steps: vec![] });
             self.names.len() - 1
         })
     }
