@@ -301,3 +301,46 @@ async fn projects_out_of_reach_stay_listed() {
     assert_eq!(listed().await, before[..1]);
     assert!(super::super::nowhere(api.calcifer.store(), &id));
 }
+
+/// Who knew a project's folder from before it was encrypted writes nothing there any more: a crop, a clip, or any other that asks for its
+/// place. In the open view it's written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_from_before_an_encryption_takes_nothing() {
+    use crate::{private_io, runs::clip::{Clips, Range}};
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(temp.path()).unwrap();
+    let (api, root) = (make_api(&base), base.join("harbour"));
+    let id = start_tests::made(&api, std::slice::from_ref(&root)).await.remove(0);
+    let before = api.projects.get(&api, &id).map_err(|refusal| refusal.0).unwrap();
+    let clips = Clips { dir: before.folder.dir.join(private_io::OWN).join("clips"), home: api.machines.hubs.home().clone() };
+    let (ffmpeg, film) = (clips.ffmpeg().await.unwrap(), base.join("film.mkv"));
+    assert!(std::process::Command::new(&ffmpeg.ffmpeg).args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=8:duration=1"]).arg(&film).status().unwrap().success());
+
+    // As its conversion leaves it: what was in its folder is in its view, and its keybag in its folder.
+    start_tests::closed(&api);
+    let (view, _ended) = (base.join("view"), CleanupRoot { id: id.clone(), root: root.clone(), views: api.machines.hubs.home().vault_views().unwrap() });
+    fs::rename(&root, &view).unwrap();
+    fs::create_dir_all(root.join(BACKING)).unwrap();
+    let created = Keybag::create(&id, SecretString::from("a passphrase of some length".to_owned())).unwrap();
+    created.keybag.save(&root.join(KEYBAG_FILE)).unwrap();
+    hold(&api, &root, &view, created.keybag, created.secret);
+    let _open = api.projects.open(&api, &root).unwrap();
+    let lies = || fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name()).collect::<BTreeSet<_>>();
+    let was = lies();
+
+    let cropped = crate::project::crop::Cropped { bytes: vec![1; 9], width: 1, height: 1, transparent: 0.0 };
+    assert!(crate::project::crop::persist_cropped(&before.folder, "lantern", cropped).is_err());
+    let access = admit_root(&root).await.unwrap();
+    assert!(clips.cut("start", &film, Range::Frame(3), 8.0, &mut vec![], ffmpeg, access).await.is_err());
+    assert!(private_io::place(&root.join("made-up/deeper")).is_err());
+    assert_eq!(lies(), was);
+    // Where the project is now it's written, and no change of its storage comes before that's done.
+    let place = private_io::place(&view.join("made-up")).unwrap();
+    assert!(view.join("made-up").is_dir());
+    let other = root.clone();
+    assert!(std::thread::spawn(move || try_transition(&other).is_none()).join().unwrap());
+    drop(place);
+    let other = root.clone();
+    assert!(std::thread::spawn(move || try_transition(&other).is_some()).join().unwrap());
+}

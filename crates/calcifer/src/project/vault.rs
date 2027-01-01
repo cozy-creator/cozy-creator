@@ -1093,7 +1093,7 @@ pub(super) fn view(root: &FsPath) -> Result<PathBuf, Error> {
 
 /// The conversion flag and filesystem classification are one observation. In
 /// particular listing cannot retire the index while its directory is renamed.
-pub(super) fn keeps_index(root: &FsPath) -> bool {
+pub(crate) fn keeps_index(root: &FsPath) -> bool {
     let guarded = guarded(root);
     let converting = CONVERTING.lock().expect("vault conversions");
     converting.contains(&guarded) || receipt_path(root).is_file() || super::Folder::is_project(root) || encrypted(root)
@@ -1524,6 +1524,13 @@ pub(super) fn reads_ended(root: &FsPath) {
     let root = guarded(root);
     let lock = gates().entry(root).or_default().lock.clone();
     drop(off_the_workers(|| block_on(None, lock.write_owned())));
+}
+
+/// [`reads_ended`], given up after `bound`: whether they had.
+#[cfg(test)]
+pub(super) fn reads_end_within(root: &FsPath, bound: Duration) -> bool {
+    let lock = gates().entry(guarded(root)).or_default().lock.clone();
+    off_the_workers(|| block_on(Some(Instant::now() + bound), lock.write_owned())).is_some()
 }
 
 /// [`ProjectInspection`], waited for in order. Only from a blocking thread.

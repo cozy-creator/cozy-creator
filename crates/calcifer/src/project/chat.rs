@@ -63,6 +63,12 @@ pub(crate) struct Turn {
     pub functions: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub did: BTreeMap<String, Did>,
+    /// The takes of its own renders that its model was told of with this: each is told once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landed: Vec<String>,
+    /// Takes of its own renders that its person stopped, as it was told here or as they stopped it: a no to those boxes, until they write again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<Made>,
     /// A person let the chat go on here: what it does for one question counts from here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
@@ -119,6 +125,9 @@ pub(crate) struct Did {
     /// The boxes it made, changed or rendered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub made: Vec<Made>,
+    /// The takes in `made` are on their way: what becomes of each is told as it's over (`Turn::landed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -230,7 +239,7 @@ impl Turn {
         if self.told.is_empty() {
             return self.prompt.clone();
         }
-        let text = json!(format!("{}\n\n{}", self.told, self.words()));
+        let text = json!(format!("{}\n\n{}", self.told, self.words()).trim_end());
         let mut question = self.prompt.clone();
         match question.as_object_mut() {
             Some(question) => drop(question.insert("text".into(), text)),
@@ -259,7 +268,12 @@ impl Turn {
 
     /// Whether its answer still had something to do: a message that goes on from it came in between, and is no end of the work.
     pub(crate) fn meanwhile(&self) -> bool {
-        self.own().next().is_some() && self.ended.is_empty()
+        self.own().next().is_some() && self.ended.is_empty() && !self.idle()
+    }
+
+    /// Whether all that its answer called for had been done before, and came to the same.
+    pub(crate) fn idle(&self) -> bool {
+        self.own().next().is_some() && self.own().all(|call| self.did.get(&call.id).is_some_and(|did| did.again))
     }
 
     /// Its answer's calls of Cozy's own functions.
@@ -530,11 +544,11 @@ impl View {
 
 /// The turn box `name`'s call bound, `payload`, asks after answer `after`, by its id, as its version keeps it, with what that answer's
 /// calls `returned`; and what was said up to there.
-pub(crate) fn turn(folder: &Folder, lock: &Lock, name: &str, prompt: &str, payload: &Map<String, Value>, after: Option<&str>, returned: &[Returned]) -> Result<(Turn, View), Error> {
+pub(crate) fn turn(folder: &Folder, lock: &Lock, name: &str, prompt: &str, payload: &Map<String, Value>, after: Option<&str>, returned: &[Returned], landed: bool) -> Result<(Turn, View), Error> {
     let turn = Turn { prompt: payload.get(prompt).cloned().unwrap_or_default(), field: other(prompt), after: after.map(str::to_owned), returned: returned.to_vec(), ..Default::default() };
     let view = after.map(|after| view(folder, lock, name, after, returned, None)).transpose()?.unwrap_or_default();
-    // What an answer's calls came to is something to go on from without a word.
-    if !turn.asks() && view.of.last().is_none_or(|last| !last.is_empty()) {
+    // What an answer's calls came to is something to go on from without a word, and so is a render that's over.
+    if !turn.asks() && !landed && view.of.last().is_none_or(|last| !last.is_empty()) {
         return Err(Error::new(Kind::Validation, "chat_empty", format!("{name}: write a message first.")));
     }
     Ok((turn, view))
@@ -590,6 +604,31 @@ pub(crate) fn line<'a>(held: &'a Asset, last: &'a folder::Version) -> (Vec<(&'a 
     (line, cut)
 }
 
+/// A render that a chat began and its model hasn't been told all of.
+pub(crate) struct Begun {
+    /// The takes it wasn't told of: each with its box's id, and its name then.
+    pub takes: Vec<(String, String, String)>,
+    /// Whether it was told of one already.
+    pub told: bool,
+}
+
+/// The takes that a chat stopped in `line` by itself.
+pub(crate) fn canceled<'a>(line: &[(&folder::Version, &'a Turn)]) -> BTreeSet<&'a String> {
+    let stops = line.iter().flat_map(|(_, turn)| turn.own().filter(|call| call.name == "cancel_render").filter_map(|call| turn.did.get(&call.id)));
+    stops.flat_map(|did| &did.made).flat_map(|made| &made.takes).collect()
+}
+
+/// The renders begun in `line` that its model wasn't told all of. What it stopped by itself it knows.
+pub(crate) fn begun(line: &[(&folder::Version, &Turn)]) -> Vec<Begun> {
+    let told: BTreeSet<&String> = line.iter().flat_map(|(_, turn)| &turn.landed).collect();
+    let canceled = canceled(line);
+    let renders = line.iter().flat_map(|(_, turn)| turn.did.values()).filter(|did| did.later).map(|did| {
+        let takes: Vec<_> = did.made.iter().flat_map(|made| made.takes.iter().map(|take| (take.clone(), made.box_id.clone(), made.name.clone()))).collect();
+        Begun { told: takes.iter().any(|(take, ..)| told.contains(take)), takes: takes.into_iter().filter(|(take, ..)| !told.contains(take) && !canceled.contains(take)).collect() }
+    });
+    renders.filter(|begun| !begun.takes.is_empty()).collect()
+}
+
 /// Where in `line`, newest first, the question stands that began the work: not one that came in between.
 pub(crate) fn began(line: &[(&folder::Version, &Turn)]) -> Option<usize> {
     (0..line.len()).find(|at| line[*at].1.asks() && !line.get(at + 1).is_some_and(|(_, before)| before.meanwhile()))
@@ -629,7 +668,7 @@ fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::V
         if !turn.thinking.is_empty() {
             answer["thinking"] = json!(turn.thinking);
         }
-        let asked = (turn.asks() && !alone(version)).then(|| json!({"role": "user", "text": turn.question()}));
+        let asked = ((turn.asks() || !turn.told.is_empty()) && !alone(version)).then(|| json!({"role": "user", "text": turn.question()}));
         let came = sent.get(at + 1).map(|(_, before)| tool_turns(before, &turn.returned)).unwrap_or_default();
         turns.push((version, turn, came.into_iter().chain(asked).chain([answer]).collect::<Vec<_>>()));
     }
@@ -640,7 +679,7 @@ fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::V
     let mut view = View { cut, ..View::default() };
     if let Some(summed) = summed {
         // What it was told last before the turns it still gets, which may count on that.
-        let told = sent.last().filter(|(version, _)| alone(version)).into_iter().chain(&line[sent.len()..]).find(|(_, turn)| !turn.told.is_empty());
+        let told = sent.last().filter(|(version, _)| alone(version)).into_iter().chain(&line[sent.len()..]).find(|(_, turn)| turn.asks() && !turn.told.is_empty());
         view.messages.push(summed.summary.opening(told.map_or("", |(_, turn)| &turn.told)));
         view.of.push(String::new());
     }
