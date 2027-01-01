@@ -1905,7 +1905,7 @@ impl<'a> Binder<'a> {
             None => {
                 let idx = state.references.len();
                 state.keys.insert(named.key.clone(), idx);
-                // H3 finds a picture by the name in its words, and a part of a take isn't found by its box's alone.
+                // The words call a part of a take what its picture is called.
                 state.names.insert(named.key.clone(), if mention.part.is_some() { mention.spelled(mention.name) } else { mention.name.to_owned() });
                 let mut reference = json!({
                     "key": named.key,
@@ -2472,9 +2472,13 @@ impl<'a> Binder<'a> {
         };
         let version = number.and_then(|number| lock.asset(&asset.name)?.version(number));
         let made_by = version.and_then(|version| version.tool.clone()).unwrap_or_default();
-        let metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
+        let mut metadata = version.map(|version| version.metadata_of(&file)).unwrap_or_default();
         let asset_type = asset.asset_type.clone();
-        Some(Some(Named { key: mention.spelled(&asset.name), kind, file, files, description: asset.description.clone(), metadata, made_by, own: Some(j) == self.call.own, asset_type, uncut: false }))
+        let meant = mention.part.and_then(|part| version?.meant(part));
+        let key = mention.spelled(&asset.name);
+        metadata.extend(meant.map(|what| (super::kept::IN_SECTIONS.to_owned(), json!(format!("{} Nobody else in the frame is meant.", super::kept::line(what, &key))))));
+        let description = meant.map_or_else(|| asset.description.clone(), super::kept::here_for);
+        Some(Some(Named { key, kind, file, files, description, metadata, made_by, own: Some(j) == self.call.own, asset_type, uncut: false }))
     }
 
     /// The run's own reference `mention` names, whole: no version, part or range of it.

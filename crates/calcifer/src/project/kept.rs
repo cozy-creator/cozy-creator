@@ -23,6 +23,17 @@ use crate::{api::Api, placement, vlm};
 /// The key of its file in a take's metadata of it.
 const PICTURE: &str = "picture";
 
+/// In the metadata of a reference: what whoever writes H3's sections is told of it besides its description.
+pub(crate) const IN_SECTIONS: &str = "in_sections";
+
+/// Said with a whole frame that's there for `what`.
+pub(crate) fn here_for(what: &str) -> String { format!("It shows this, and is here for this alone: {what}.") }
+
+/// The line of H3's sections for `what` in the picture `key`. Without it 12 of 16 texts took the holder along or called the thing by the frame's name, with it none (cr-580).
+pub(crate) fn line(what: &str, key: &str) -> String {
+    format!("In subject_definitions write \"<Subject N> is {what}, shown in <{key}>\", one such line for each thing or person meant, and from there on only <Subject N>, never <{key}>.")
+}
+
 /// What was asked of the film, as `FRAME_FINDER` is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Sought {
@@ -59,6 +70,11 @@ impl Version {
             Value::String(sha256) => Some(sha256),
             _ => None,
         }
+    }
+
+    /// What the picture kept with it as `name` is there for: nobody else knows which part of a whole frame is meant.
+    pub(crate) fn meant(&self, name: &str) -> Option<&str> {
+        self.picture_said(name)?.get("query")?.as_str()
     }
 
     /// The files of all that's kept with it.
@@ -153,6 +169,11 @@ fn take<'a>(doc: &Doc, lock: &'a Lock, stand: &[Standing], j: usize, number: Opt
 /// The picture kept as `name` with that take.
 pub(super) fn picture(doc: &Doc, lock: &Lock, stand: &[Standing], j: usize, number: Option<u32>, name: &str) -> Option<String> {
     take(doc, lock, stand, j, number)?.1.picture(name).cloned()
+}
+
+/// Said of the picture kept as `name` with that take.
+pub(super) fn meant(doc: &Doc, lock: &Lock, stand: &[Standing], j: usize, number: Option<u32>, name: &str) -> Option<String> {
+    take(doc, lock, stand, j, number)?.1.meant(name).map(here_for)
 }
 
 /// A picture that a box mentions of a take which hasn't got it, though an earlier take had.
