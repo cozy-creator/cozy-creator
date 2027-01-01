@@ -1255,7 +1255,16 @@ pub fn prepare_edit_request(
     dim_overrides: (Option<u32>, Option<u32>),
 ) -> ModelResult<MinimaxH3PreparedRequest> {
     let mode = plate_mode_from_edit(input.edit);
-    let mut parsed_refs = parse_typed_prompt_references(&input.prompt.references);
+    // A reference that is the clip itself isn't sent beside it: where the words name it, they mean the clip.
+    let (named, others): (Vec<_>, Vec<_>) =
+        input.prompt.references.iter().cloned().partition(|r| mode.clip_is_a_reference() && r.media.id() == input.plate.id());
+    let mut text = input.prompt.text.clone();
+    for (start, end, inner) in h3_prompt::find_mentions(&input.prompt.text).into_iter().rev() {
+        if named.iter().any(|r| h3_prompt::name_key(&r.name) == h3_prompt::name_key(inner)) {
+            text.replace_range(start..end, "<Video 1>");
+        }
+    }
+    let mut parsed_refs = parse_typed_prompt_references(&others);
     let clip = MediaSource::from_staged_media("plate", &input.plate);
     if mode.clip_is_a_reference() {
         // After the pictures and before other clips, so that it's `<Video 1>`.
@@ -1297,7 +1306,7 @@ pub fn prepare_edit_request(
     }
     let bound_count = parsed_refs.len();
     let req = build_standard_h3_request(StandardH3Plan {
-        prompt: input.prompt.text.clone(),
+        prompt: text,
         parsed_refs,
         bound_count,
         plate: Some(mode),
@@ -2691,6 +2700,12 @@ mod tests {
         assert!(!sound.effective_prompt.contains("fully_preserved"), "{}", sound.effective_prompt);
         // Its words may call the clip the guide video too, as a box that names it twice does.
         assert!(sound.effective_prompt.contains("<Video 1>: partially_preserved - the room."), "{}", sound.effective_prompt);
+        // A request may name the clip among its references too: H3 gets it once, and both names mean it.
+        let twice = json!({"plate": "plate_vid", "edit": "motion_transfer", "prompt": {"text": "<Hero> dances like the woman in <Street>, and the guide video's room stays.", "references": [
+            {"key": "Street", "type": "video", "file": "plate_vid"}, {"key": "Hero", "type": "image", "file": "eve_face"}]}});
+        let MinimaxH3PreparedRequest::Standard(twice) = prepare_edit_request(&EditInput::from_wire_value(twice).unwrap(), (None, None)).unwrap() else { panic!("expected Standard") };
+        assert_eq!(twice.references.iter().map(|r| r.kind).collect::<Vec<_>>(), [RefKind::Image, RefKind::Video]);
+        assert!(twice.effective_prompt.contains("the woman in <Video 1>, and <Video 1>'s room stays") && !twice.effective_prompt.contains("<Video 2>"), "{}", twice.effective_prompt);
 
         let mut edit = edit_q1_silent;
         for (kind, reference) in [(H3EditMode::MotionTransfer, true), (H3EditMode::Previs, false)] {
