@@ -1,0 +1,26 @@
+#!/bin/bash
+# there.sh <seconds at most>: on the rental, as root. The Preview's package from its import to the film, with a transformer of random numbers that's small, the maker's decoders and Qwen3.5-0.8B as the text encoder. The film is noise: this shows that it runs, not how it looks.
+set -uo pipefail; D=$(dirname "$(readlink -f "$0")"); O=/home/guest/out; W=/root/w; mkdir -p $O $W/{transformer,text_encoder,vae,audio_vae} $W/t; cd "$D"; END=$(($(date +%s) + $1)); left() { echo $((END - $(date +%s))); }; say() { echo "$(date -u +%T) $*"; }
+say "$(nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used --format=csv,noheader 2>&1 | head -1), $1 s"; chmod +x new/*; new/cozy --version
+for i in 1 2 3; do command -v curl > /dev/null && command -v git > /dev/null && command -v ffprobe > /dev/null && ldconfig -p | grep -q libgomp.so.1 && break; apt-get update -qq; apt-get -o DPkg::Lock::Timeout=60 install -y -qq curl git ca-certificates libgomp1 ffmpeg; done > /dev/null 2>&1
+get() { curl -fsSL --retry 5 -o "$2" "$1" || say "NEWS not fetched: $2"; }; H=https://huggingface.co
+( get $H/sand-ai/MAGI-2-preview/resolve/main/stable-audio-open-1.0/model.safetensors $W/audio_vae/model.safetensors ) &
+( for f in config.json model.safetensors; do get $H/sand-ai/MAGI-2-TurboVAED/resolve/main/$f $W/vae/$f; done ) &
+( for f in $(curl -s $H/api/models/Qwen/Qwen3.5-0.8B/tree/main | grep -oE '"path":"[^"]+\.(json|safetensors|txt|jinja)"' | cut -d'"' -f4); do get $H/Qwen/Qwen3.5-0.8B/resolve/main/$f $W/text_encoder/$f; done ) &
+( command -v uv > /dev/null || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh > /dev/null 2>&1
+  uv venv -q --python 3.12 v && uv pip install -q --python v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python v/bin/python numpy safetensors pydantic pydantic-settings einops tqdm diffusers transformers scipy pillow unfoldNd ftfy regex
+  git clone -q https://github.com/SandAI-org/MAGI-2-preview up && git -C up checkout -q f68a0f9; export MAGI2_PREVIEW_UPSTREAM=$D/up; cd toy; ../v/bin/python toy.py $W/t --text 1024 --layers 6 --experts 32 --only-weights && mv $W/t/model.safetensors $W/transformer/ ) > venv.log 2>&1 & wait
+tail -2 venv.log | cut -c1-300; echo '{"_class_name": "Magi2PreviewPipeline", "transformer": ["magi_2", "Transformer"], "text_encoder": ["transformers", "Qwen3_5ForConditionalGeneration"], "vae": ["magi_2", "TurboVAED"], "audio_vae": ["magi_2", "AudioAutoencoder"]}' > $W/model_index.json; find $W -type f | xargs ls -la | awk '{print $5, $9}'
+export HOME=/root/own; mkdir -p $HOME/.cozy; STORE=$HOME/store; T="new/tfs --store $STORE"
+$T import $W --name local/small 2>&1 | tail -4 && $T quantize local/small --scheme int8.convrot --component transformer --include 'block.heads.*_proj.weight' --name local/small-int8 2>&1 | tail -3; $T inspect local/small-int8 > $O/inspect.txt 2>&1; head -c 1500 $O/inspect.txt; [ -s $O/inspect.txt ] || say "NEWS no model"; say "imported"
+L=$(dirname "$(find / -xdev -name 'libstrassen_kernels_sm120.so' -not -path "$D/*" 2> /dev/null | head -1)"); for f in "$L"/*; do [ -e "new/$(basename "$f")" ] || cp -rL "$f" new/; done; sha256sum new/libstrassen_kernels_sm120.so | cut -c1-80
+printf '[machine]\nvisible_devices = "0"\nstore = "%s"\nroot = "%s/.cozy/machine"\n' "$STORE" "$HOME" > $HOME/.cozy/config.toml; echo "$D/new/cozy" > $HOME/.cozy/installed; C=$D/new/cozy; cd $HOME; export NO_COLOR=1
+timeout 120 $C new $HOME/film --unencrypted --no-open --json < /dev/null 2>&1 | tail -1 | cut -c1-200; cd film; $C machine use local < /dev/null 2>&1 | tail -1
+( while sleep 1; do nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits; done > $O/card.txt ) & N=$!
+( while sleep 2; do for p in $(pgrep -f __gpu_worker); do grep -oE '/[^ ]*libstrassen_kernels[^ ]*' /proc/$p/maps 2> /dev/null; done | sort -u >> $O/loaded.txt; done ) & N="$N $!"
+film() { local n=$1; shift; [ $(left) -gt 60 ] || { say "NEWS no time for $n"; return; }; say "film $n"; t=$(date +%s); timeout $(($(left) - 20)) $C run _/magi-2-preview --on local --json --full -y --no-enhance --model model=local/small-int8 -o $O/$n "$@" < /dev/null > $O/$n.json 2> $O/$n.err; x=$?; say "NEWS $n ended with $x after $(($(date +%s) - t)) s, card at most $(cut -d, -f1 $O/card.txt | sort -n | tail -1) MiB"; : > $O/card.txt; [ $x = 0 ] || { tail -c 1500 $O/$n.json; tail -c 800 $O/$n.err; }; for f in $O/$n/*.mp4; do ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,nb_frames,duration,channels,sample_rate -of csv $f; done; }
+film five prompt='A potter in a blue apron turns a tall vase on a wheel; rain on the roof, a low hum.' duration_s:=5 seed:=7
+film five-again prompt='A potter in a blue apron turns a tall vase on a wheel; rain on the roof, a low hum.' duration_s:=5 seed:=8
+film ten prompt='A potter in a blue apron turns a tall vase on a wheel; rain on the roof, a low hum.' duration_s:=10 seed:=7
+kill $N 2> /dev/null; sort $O/loaded.txt | uniq -c; cp -r $HOME/.cozy/machine/logs $O/logs 2> /dev/null; for p in $(pgrep -f "$D/new/cozy|__gpu_worker"); do case "$(readlink /proc/$p/exe)" in "$D"/new/*) kill $p;; esac; done
+say "ALL THROUGH"

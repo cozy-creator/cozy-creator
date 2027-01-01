@@ -17,6 +17,8 @@ p.add_argument("--layers", type=int, default=5)
 p.add_argument("--experts", type=int, default=8)
 p.add_argument("--shape", type=int, nargs=3, default=[4, 8, 14])
 p.add_argument("--t", type=int, default=873)
+p.add_argument("--text", type=int, default=5120)
+p.add_argument("--only-weights", action="store_true")
 a = p.parse_args()
 a.out.mkdir(parents=True, exist_ok=True)
 cfg = json.load(open(f"{original.UPSTREAM}/configs/magi2_preview.json"))
@@ -26,6 +28,7 @@ arch["num_layers"] = n
 arch["mm_layers"] = sorted({0, n - 1})
 arch["moe_config"]["moe_layers"] = [i for i in range(1, n - 1)]
 arch["moe_config"]["num_experts"] = a.experts
+arch["text_in_channels"] = a.text
 cfg["engine_config"].update(cp_size=1, ep_size=1)
 json.dump(cfg, open(a.out / "config.json", "w"), indent=1)
 
@@ -58,6 +61,8 @@ with torch.no_grad():
             r = r / v.shape[1] ** 0.5
         sd[k] = r.to(v.dtype).contiguous()
 save_file(sd, str(a.out / "model.safetensors"))
+if a.only_weights:
+    sys.exit()
 run = dict(sd)
 for k in sd:
     if k.endswith("expert_bias_ema"):
