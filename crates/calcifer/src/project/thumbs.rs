@@ -81,7 +81,6 @@ struct Drawing {
     /// The file, under `root`.
     source: PathBuf,
     sha256: String,
-    private: bool,
     field: &'static str,
     /// How long it lasts, when that is measured.
     seconds: f64,
@@ -168,7 +167,7 @@ pub(super) async fn thumb(
     let source = super::vault::logical(&source);
     let width = asked.w.unwrap_or(PICTURE).clamp(16, WIDEST);
     let front = turns && field == "video";
-    let drawing = Drawing { root: project.root.clone(), source, sha256: format!("sha256:{hex}"), private, field, seconds, width, frames, preview, wave, front };
+    let drawing = Drawing { root: project.root.clone(), source, sha256: format!("sha256:{hex}"), field, seconds, width, frames, preview, wave, front };
     let name = drawing.name();
     let Some(at) = kept(&folder.dir.join(STORE), &name) else {
         // Drawn next: `202 thumb_pending` now, which is no picture and no error, and the page hears `thumb` when it's there.
@@ -205,9 +204,8 @@ pub(super) fn landed(source: PathBuf, sha256: &str, field: &str, seconds: f64, f
         "video" => "video",
         _ => return,
     };
-    let private = super::vault::encrypted(&root);
     let sha256 = format!("sha256:{}", folder::hex_of(sha256).to_ascii_lowercase());
-    let picture = Drawing { root, source, sha256, private, field, seconds, width: PICTURE, frames: 0, preview: false, wave: false, front: front && field == "video" };
+    let picture = Drawing { root, source, sha256, field, seconds, width: PICTURE, frames: 0, preview: false, wave: false, front: front && field == "video" };
     // Its frames before its preview: a timeline shows them at once, and a preview waits for a pointer.
     let more = (field == "video").then(|| [Drawing { width: ROW.1, frames: ROW.0, ..picture.clone() }, Drawing { width: 0, preview: true, ..picture.clone() }]);
     ask(picture, field == "image");
@@ -276,7 +274,7 @@ pub(crate) fn previews(api: Arc<Api>) {
                     Err(error) => {
                         // Said, as a page only hears it failed (cl-1054: a Mac stored none, and nothing said why). Not an encrypted
                         // project's: what failed can name its files.
-                        if !drawing.private { warn!("thumbnail {} not made: {}: {}", drawing.name(), error.code, error.message); }
+                        if !super::vault::encrypted(&root) { warn!("thumbnail {} not made: {}: {}", drawing.name(), error.code, error.message); }
                         Err(error)
                     }
                 };
@@ -326,17 +324,29 @@ fn wait_for_project(drawing: Drawing) {
 
 /// A moment's admission to `drawing`'s project, now or not at all: `None` while a lock waits for it or holds it, and the drawing waits
 /// its turn on a task of its own (`wait_for_project`). Waiting here would hold up every other project's thumbnails behind one
-/// project's lock (cl-1025). A plain project has no gate.
-fn admitted(drawing: &Drawing) -> Result<Option<Option<super::vault::Read>>, Error> {
-    if !drawing.private {
-        return Ok(Some(None));
-    }
-    Ok(super::vault::try_admit_root(&drawing.root)?.map(Some))
+/// project's lock (cl-1025). A plain project has that gate too: its storage can change.
+fn admitted(drawing: &Drawing) -> Result<Option<super::vault::Read>, Error> {
+    super::vault::try_admit_root(&drawing.root)
 }
 
 /// The thumbnail called `name` in `dir`, if it is there.
 fn kept(dir: &FsPath, name: &str) -> Option<PathBuf> {
     ["webp", "png", "jpg", "mp4", "flac"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|at| at.is_file())
+}
+
+/// An encrypted project keeps its thumbnails inside its store. What lies in its folder `root` instead goes: they're drawn again there. Only what's
+/// called as they are, and nothing that a link leads to.
+pub(super) fn clear_outside(root: &FsPath) {
+    let dir = root.join(STORE);
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) { return; }
+    let ours = |name: &str| name.starts_with(".making") || name.split_once('-').is_some_and(|(hex, _)| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) && ours(&entry.file_name().to_string_lossy()) && let Err(error) = std::fs::remove_file(entry.path()) {
+            warn!(kind = %error.kind(), "a thumbnail outside its project's store stays");
+        }
+    }
+    // Anything else in it keeps it.
+    let _ = std::fs::remove_dir(&dir);
 }
 
 /// `drawing` drawn into its project's store, unless it's there already. `None`: a lock waits for its project, or holds it.
@@ -358,7 +368,7 @@ async fn make(host: Host, mut drawing: Drawing) -> Result<Option<PathBuf>, Error
         let width = drawing.width;
         let thumb_name = name.clone();
         let fast = tokio::task::spawn_blocking(move || {
-            let _access = access.map(super::vault::Read::here);
+            let _access = access.here();
             draw_image_fast(&source, width, &dir, &thumb_name)
         })
         .await
@@ -376,7 +386,7 @@ async fn make(host: Host, mut drawing: Drawing) -> Result<Option<PathBuf>, Error
     drawing.source = super::vault::resolve_path(&drawing.source)?;
     tokio::task::spawn_blocking(move || {
         // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
-        let _access = access.map(super::vault::Read::here);
+        let _access = access.here();
         let _permit = permit;
         // The source path can disappear while waiting for FFmpeg. Only a successful draw is kept; a failed one is said by its drawer.
         crate::tools::quietly(|| draw(&ffmpeg, &ffprobe, &drawing, &dir, &name))
@@ -749,6 +759,38 @@ mod tests {
         let queue = QUEUE.0.lock().unwrap();
         let names: Vec<String> = queue.jobs.iter().filter(|job| job.sha256.ends_with(&hex)).map(Drawing::name).collect();
         assert_eq!(names, [format!("{hex}-512-poster"), format!("{hex}-256-16"), format!("{hex}-preview")]);
+    }
+
+    /// Of a folder whose project is encrypted only thumbnails go, and with the last of them their own folder.
+    #[test]
+    fn only_thumbnails_outside_their_store_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, hex) = (dir.path(), "ab".repeat(32));
+        clear_outside(root);
+        let store = root.join(STORE);
+        std::fs::create_dir(&store).unwrap();
+        let ours = [format!("{hex}-512-0.webp"), format!("{hex}-512-poster.jpg"), format!("{hex}-preview.mp4"), ".makingX1y2z3.png".to_owned()];
+        let others = ["notes.txt", "holiday-1.png", "abab-512-0.webp"];
+        for name in ours.iter().map(String::as_str).chain(others) { std::fs::write(store.join(name), b"x").unwrap(); }
+        std::fs::write(root.join(format!("{hex}-512-0.webp")), b"x").unwrap();
+        std::fs::create_dir(store.join(format!("{hex}-kept"))).unwrap();
+        clear_outside(root);
+        let left = |at: &FsPath| std::fs::read_dir(at).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(left(&store), others.iter().map(|name| (*name).to_owned()).chain([format!("{hex}-kept")]).collect());
+        assert!(left(root).contains(&format!("{hex}-512-0.webp")));
+        others.iter().for_each(|name| std::fs::remove_file(store.join(name)).unwrap());
+        std::fs::remove_dir(store.join(format!("{hex}-kept"))).unwrap();
+        clear_outside(root);
+        assert!(!store.exists());
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::fs::write(elsewhere.join(&ours[0]), b"x").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &store).unwrap();
+            clear_outside(root);
+            assert!(elsewhere.join(&ours[0]).exists());
+        }
     }
 
     /// Drawn as it's looked at, a still is the frame `poster` draws of the moment chosen; a faint one in the middle is drawn again.
