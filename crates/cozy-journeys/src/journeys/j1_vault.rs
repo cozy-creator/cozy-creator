@@ -263,7 +263,7 @@ fn files_below(root: &std::path::Path, but: &[&std::path::Path]) -> Vec<std::pat
 /// A plain project runs packages, cuts a clip and a frame out of a film and renders a cut. Then it's encrypted: no file of this computer's
 /// Cozy, and none in its folder outside its store, has its words or a piece of its pictures and films.
 fn encrypted_with_its_pieces(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
-    use super::j8_rental_disk::{NO_HUB, User, card, failed, tool};
+    use super::j8_rental_disk::{NO_HUB, User, card, failed, tool, until};
     let home = IsolatedHome::start_prepared(&config.cozy_bin, Some(NO_HUB), |root| card(&root.join("driver")))?;
     let runner = runner.at(home.env());
     let mut scratch = ScratchProject::allocate("j1_pieces", home.env(), config.keep_on_failure)?;
@@ -278,7 +278,8 @@ fn encrypted_with_its_pieces(config: &HarnessConfig, runner: &CozyRunner) -> Res
     runner.run_ok_stdin("a film, and what's made of it", &["apply", "-f", "-", "--json"], &scratch.path, &format!(
         "film_{word}:\n  kind: video\n  takes:\n    - file: {film}\ncut_{word}:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: \"<film_{word}>\"\n              in: 12\n              out: 60\n"
     ))?;
-    if !user.run(&format!("./paint-{}/paint", user.package), &format!("input={word} prompt"), &[&format!("file=<film_{word}:30>")])? { return Err(failed("no run took a frame of the film")); }
+    // Once the film is measured.
+    until("a run that takes a frame of the film", || user.run(&format!("./paint-{}/paint", user.package), &format!("input={word} prompt"), &[&format!("file=<film_{word}:30>")]))?;
     runner.run_ok("render the cut", &["render", &format!("cut_{word}")], &scratch.path)?;
 
     let store = scratch.path.join("project.vault.data");
