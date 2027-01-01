@@ -911,3 +911,69 @@ async fn a_box_that_never_had_a_file_lost_none() {
     assert!(undone.lost.is_empty(), "{:?}", undone.lost);
     assert_eq!(project.folder.lock().unwrap().asset("Boat").map(crate::project::folder::Asset::last_number), Some(1));
 }
+
+/// Two boxes of words, each written in once.
+async fn two_notes(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, Page) {
+    let (api, project, _) = plain_tests::stage(root).await;
+    let page = Page::of(&api, &project.id).await;
+    for name in ["One", "Two"] {
+        page.post_json::<Value>("assets", json!({"name": name, "exact": true, "kind": "text", "fields": {"text": "First"}})).await;
+    }
+    (api, project, page)
+}
+
+fn says(project: &Project, name: &str) -> String {
+    project.folder.reading_boxes(|written| written.get(name).map_or("its box is gone", |held| held.get("text").unwrap().as_str().unwrap()).to_owned()).unwrap()
+}
+
+/// What can be seen can be undone: whoever asks at once for the last step back gets the one that's just there, and not the one before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_is_undone_as_soon_as_its_seen() {
+    undone_as_soon_as_seen(false).await;
+}
+
+/// The same of one box alone, where no step is before it: there's something to undo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_boxs_first_edit_is_undone_as_soon_as_its_seen() {
+    undone_as_soon_as_seen(true).await;
+}
+
+async fn undone_as_soon_as_seen(in_its_box: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, page) = two_notes(root.path()).await;
+    let page = Arc::new(page);
+    let scope = in_its_box.then(|| format!("node:{}", project.folder.written().unwrap().get("One").unwrap().id));
+    let last = HistoryStep { scope, ..HistoryStep::default() };
+    for round in 0..200 {
+        let words = format!("Round {round}");
+        let (writing, writes) = (page.clone(), words.clone());
+        let write = tokio::spawn(async move { writing.patch_json("assets/One", json!({"fields": {"text": writes}})).await });
+        while says(&project, "One") != words { std::hint::spin_loop(); }
+        let back = stepping(&api, &project, &last, By { via: "page".into(), client: None }, Way::Back, &|_| Ok(())).await;
+        let back = back.unwrap_or_else(|Refusal(why)| panic!("round {round}: {} {}", why.code, why.message));
+        assert_eq!((back.entries.len(), says(&project, "One").as_str(), says(&project, "Two").as_str()), (1, "First", "First"), "round {round}");
+        write.await.unwrap();
+    }
+    api.down().await.unwrap();
+}
+
+/// A step back and an edit of another box at the same moment: the history says of each what became of it, and the step can be done again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_beside_a_step_back_leaves_it_marked() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, page) = two_notes(root.path()).await;
+    for round in 0..200 {
+        let words = format!("Round {round}");
+        page.patch_json("assets/One", json!({"fields": {"text": words}})).await;
+        let edit = page.history(None).await.undo.unwrap();
+        let (step, other) = (json!({"entry": edit}), json!({"fields": {"text": format!("Beside {round}")}}));
+        tokio::join!(page.post_json::<Value>("history/undo", step.clone()), page.patch_json("assets/Two", other));
+        assert_eq!(says(&project, "One"), "First");
+        let listed = page.history(None).await.entries.into_iter().find(|entry| entry.id == edit).unwrap();
+        assert!(listed.undone.is_some(), "round {round}: taken back, and the history says it stands");
+        let again = page.post_json::<HistoryStepped>("history/redo", step.clone()).await;
+        assert_eq!((again.entries.len(), says(&project, "One")), (1, words), "round {round}");
+        page.post_json::<Value>("history/undo", step).await;
+    }
+    api.down().await.unwrap();
+}

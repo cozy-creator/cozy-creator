@@ -271,7 +271,8 @@ fn undo_brings_back_what_a_chat_wrote_over() {
             assert!(!did[0].failed, "{did:?}");
             let after = chat.boxes();
             for (way, is) in [("undo", &before), ("redo", &after), ("undo", &before)] {
-                assert_eq!(chat.asks(reqwest::Method::POST, &format!("history/{way}"), json!({})).await.0, 200);
+                let (status, said) = chat.asks(reqwest::Method::POST, &format!("history/{way}"), json!({})).await;
+                assert_eq!(status, 200, "{way}: {said}");
                 assert_eq!(&chat.boxes(), is, "{way}");
             }
         }
