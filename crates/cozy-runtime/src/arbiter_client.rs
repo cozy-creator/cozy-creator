@@ -38,6 +38,10 @@ const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default cooperative drain budget (ms) when `ParkNow` arrives with an active lease.
 #[cfg(unix)]
 const DEFAULT_PARK_DRAIN_MS: u64 = 5_000;
+/// Bounded recheck interval while a withheld lease release awaits exit of stuck GPU worker(s)
+/// (in case OS exit notification is unavailable or a test probe clears externally).
+#[cfg(unix)]
+const PENDING_RELEASE_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Lease scheduling priority matching `cozy-arbiter/1` (`Flex < Regular < High`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -478,6 +482,18 @@ pub struct IdleReleaseOutcome {
     pub all_workers_exited: bool,
 }
 
+/// Outcome of attempting to complete a withheld lease release (`PendingLeaseRelease`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingReleaseCompletion {
+    /// One or more retired GPU worker processes remain stuck/unproven; keep waiting.
+    StillBlocked,
+    /// The lease was already released or superseded by another lease; drop the pending entry
+    /// without sending a stale wire frame.
+    Superseded,
+    /// All retired GPU workers proved OS exit and the scheduler committed the release.
+    Ready { vram_bytes_remaining: u64 },
+}
+
 /// Outcome of handling a per-GPU partial `ServerMsg::Yield` (`Resize(W -> W - K)`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartialYieldOutcome {
@@ -571,22 +587,26 @@ pub trait ArbiterHooks: Send + Sync + 'static {
     }
 
     /// Re-check a withheld full lease release (`lease_id`) whose workers had not yet exited.
-    /// Returns `Some(vram_bytes_remaining)` once every stuck worker process is confirmed gone
-    /// and the scheduler has marked `lease_id` released; `None` while any process remains stuck.
-    fn try_complete_pending_release(&self, _lease_id: &str) -> Option<u64> {
-        None
+    /// Returns [`PendingReleaseCompletion::Ready`] once every stuck worker process is confirmed
+    /// gone and the scheduler has marked `lease_id` released, [`PendingReleaseCompletion::Superseded`]
+    /// if `lease_id` is no longer the active lease, or [`PendingReleaseCompletion::StillBlocked`]
+    /// while any process remains stuck.
+    fn try_complete_pending_release(&self, _lease_id: &str) -> PendingReleaseCompletion {
+        PendingReleaseCompletion::StillBlocked
     }
 
     /// Re-check a withheld partial lease release (`lease_id`, `released_gpu_indices`) whose
-    /// retired GPU worker process(es) had not yet exited. Returns `Some(vram_bytes_remaining)`
+    /// retired GPU worker process(es) had not yet exited. Returns [`PendingReleaseCompletion::Ready`]
     /// once every stuck retired worker is confirmed gone and the scheduler has committed
-    /// `ExternalLeasePartialReleased`; `None` while any retired worker process remains stuck.
+    /// `ExternalLeasePartialReleased`, [`PendingReleaseCompletion::Superseded`] if `lease_id` is
+    /// no longer the active lease, or [`PendingReleaseCompletion::StillBlocked`] while any
+    /// retired worker process remains stuck.
     fn try_complete_pending_partial_release(
         &self,
         _lease_id: &str,
         _released_gpu_indices: &[u32],
-    ) -> Option<u64> {
-        None
+    ) -> PendingReleaseCompletion {
+        PendingReleaseCompletion::StillBlocked
     }
 
     /// How long nothing has used the machine, with or without a GPU; none while something does. `--idle-exit-secs` ends it once
@@ -845,18 +865,33 @@ mod imp {
         state_cv: Arc<Condvar>,
     }
 
-    impl ClientShared {
-        fn send_msg(&self, msg: &ClientMsg) -> io::Result<()> {
-            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((_, stream)) = guard.as_mut() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "external GPU arbiter socket disconnected (reconnecting)",
-                ));
-            };
-            write_frame(stream, msg)
+    fn merge_partial_released_gpus(
+        a_indices: Vec<u32>,
+        a_uuids: Vec<String>,
+        b_indices: Vec<u32>,
+        b_uuids: Vec<String>,
+    ) -> (Vec<u32>, Vec<String>) {
+        let keep_uuids = !a_uuids.is_empty()
+            && !b_uuids.is_empty()
+            && a_uuids.len() == a_indices.len()
+            && b_uuids.len() == b_indices.len();
+        if keep_uuids {
+            let mut by_idx: BTreeMap<u32, String> = BTreeMap::new();
+            for (ord, uuid) in a_indices.into_iter().zip(a_uuids) {
+                by_idx.insert(ord, uuid);
+            }
+            for (ord, uuid) in b_indices.into_iter().zip(b_uuids) {
+                by_idx.insert(ord, uuid);
+            }
+            (by_idx.keys().copied().collect(), by_idx.into_values().collect())
+        } else {
+            let mut set: std::collections::BTreeSet<u32> = a_indices.into_iter().collect();
+            set.extend(b_indices);
+            (set.into_iter().collect(), Vec::new())
         }
+    }
 
+    impl ClientShared {
         /// Write `msg` ONLY if the live socket still belongs to `conn_gen`. Returns `Ok(true)` if
         /// written, `Ok(false)` if `conn_gen` is already disconnected/superseded, or `Err(io)` on
         /// socket write failure.
@@ -1078,11 +1113,75 @@ mod imp {
                     && st.disconnected.is_none()
                     && st.connection_gen == pending.conn_gen
                 {
-                    st.pending_release = Some(pending);
+                    let next = match (st.pending_release.take(), pending) {
+                        (
+                            Some(PendingLeaseRelease {
+                                conn_gen: prev_gen,
+                                lease_id: prev_id,
+                                kind:
+                                    PendingReleaseKind::PartialReleased {
+                                        released_gpu_indices: prev_idx,
+                                        released_gpu_uuids: prev_uuids,
+                                    },
+                            }),
+                            PendingLeaseRelease {
+                                conn_gen,
+                                lease_id,
+                                kind:
+                                    PendingReleaseKind::PartialReleased {
+                                        released_gpu_indices: new_idx,
+                                        released_gpu_uuids: new_uuids,
+                                    },
+                            },
+                        ) if prev_gen == conn_gen && prev_id == lease_id => {
+                            let (released_gpu_indices, released_gpu_uuids) =
+                                merge_partial_released_gpus(prev_idx, prev_uuids, new_idx, new_uuids);
+                            PendingLeaseRelease {
+                                conn_gen,
+                                lease_id,
+                                kind: PendingReleaseKind::PartialReleased {
+                                    released_gpu_indices,
+                                    released_gpu_uuids,
+                                },
+                            }
+                        }
+                        (_, new_pending) => new_pending,
+                    };
+                    st.pending_release = Some(next);
                     st.idle_wake_seq = st.idle_wake_seq.saturating_add(1);
                 }
             }
             self.state_cv.notify_all();
+        }
+
+        fn take_pending_partial_release_for(
+            &self,
+            conn_gen: u64,
+            lease_id: &str,
+        ) -> Option<(Vec<u32>, Vec<String>)> {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = matches!(
+                st.pending_release.as_ref(),
+                Some(PendingLeaseRelease {
+                    conn_gen: g,
+                    lease_id: id,
+                    kind: PendingReleaseKind::PartialReleased { .. },
+                }) if *g == conn_gen && id == lease_id
+            );
+            if !matches {
+                return None;
+            }
+            match st.pending_release.take() {
+                Some(PendingLeaseRelease {
+                    kind:
+                        PendingReleaseKind::PartialReleased {
+                            released_gpu_indices,
+                            released_gpu_uuids,
+                        },
+                    ..
+                }) => Some((released_gpu_indices, released_gpu_uuids)),
+                _ => None,
+            }
         }
 
         fn clear_pending_release_for(&self, conn_gen: u64, lease_id: &str) {
@@ -1097,23 +1196,58 @@ mod imp {
         }
 
         fn perform_park_drain_and_notify(self: &Arc<Self>, reason: &str) {
+            let conn_gen = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .connection_gen;
             let status = self.hooks.runtime_status();
             if let Some(lease_id) = status.active_lease_id {
                 let outcome = self.hooks.on_yield(&lease_id, DEFAULT_PARK_DRAIN_MS, reason);
                 if outcome.active_matched && outcome.all_workers_exited {
-                    let _ = self.send_msg(&ClientMsg::Release {
+                    self.clear_pending_release_for(conn_gen, &lease_id);
+                    if matches!(
+                        self.send_msg_for_gen(
+                            conn_gen,
+                            &ClientMsg::Release {
+                                lease_id,
+                                vram_bytes_remaining: outcome.vram_bytes_remaining,
+                            },
+                        ),
+                        Ok(true)
+                    ) {
+                        self.hooks.after_lease_released();
+                    }
+                } else if outcome.active_matched {
+                    self.set_pending_release(PendingLeaseRelease {
+                        conn_gen,
                         lease_id,
-                        vram_bytes_remaining: outcome.vram_bytes_remaining,
+                        kind: PendingReleaseKind::Release,
                     });
-                    self.hooks.after_lease_released();
                 }
             } else if let Some(outcome) = self.hooks.on_idle_vram_release_outcome() {
-                if let (Some(lease_id), true) = (outcome.lease_id, outcome.all_workers_exited) {
-                    let _ = self.send_msg(&ClientMsg::Release {
-                        lease_id,
-                        vram_bytes_remaining: outcome.vram_bytes_remaining,
-                    });
-                    self.hooks.after_lease_released();
+                if let Some(lease_id) = outcome.lease_id {
+                    if outcome.all_workers_exited {
+                        self.clear_pending_release_for(conn_gen, &lease_id);
+                        if matches!(
+                            self.send_msg_for_gen(
+                                conn_gen,
+                                &ClientMsg::Release {
+                                    lease_id,
+                                    vram_bytes_remaining: outcome.vram_bytes_remaining,
+                                },
+                            ),
+                            Ok(true)
+                        ) {
+                            self.hooks.after_lease_released();
+                        }
+                    } else {
+                        self.set_pending_release(PendingLeaseRelease {
+                            conn_gen,
+                            lease_id,
+                            kind: PendingReleaseKind::Release,
+                        });
+                    }
                 }
             }
             self.notify_park_once(reason);
@@ -1936,31 +2070,86 @@ mod imp {
                                 || !outcome.released_gpu_uuids.is_empty()
                             {
                                 if outcome.all_workers_exited {
-                                    match shared.send_msg_for_gen(
-                                        conn_gen,
-                                        &ClientMsg::PartialReleased {
-                                            lease_id: lease_id.clone(),
-                                            released_gpu_uuids: outcome.released_gpu_uuids,
-                                            released_gpu_indices: outcome.released_gpu_indices,
-                                            vram_bytes_remaining: outcome.vram_bytes_remaining,
-                                        },
-                                    ) {
-                                        Ok(true) => shared.hooks.after_partial_yield_released(),
-                                        Ok(false) => {}
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                target: crate::config::MACHINE,
-                                                lease_id = %lease_id,
-                                                error = %err,
-                                                "failed to send PartialReleased to external GPU arbiter"
-                                            );
-                                            shared.trigger_disconnect(
-                                                conn_gen,
-                                                format!(
-                                                    "external GPU arbiter PartialReleased send failed: {err}"
-                                                ),
-                                                &ops_tx,
-                                            );
+                                    let to_send = if let Some((prev_indices, prev_uuids)) =
+                                        shared.take_pending_partial_release_for(conn_gen, &lease_id)
+                                    {
+                                        match shared.hooks.try_complete_pending_partial_release(
+                                            &lease_id,
+                                            &prev_indices,
+                                        ) {
+                                            PendingReleaseCompletion::Ready {
+                                                vram_bytes_remaining: prev_vram,
+                                            } => {
+                                                let (merged_idx, merged_uuids) =
+                                                    merge_partial_released_gpus(
+                                                        prev_indices,
+                                                        prev_uuids,
+                                                        outcome.released_gpu_indices,
+                                                        outcome.released_gpu_uuids,
+                                                    );
+                                                Some((
+                                                    merged_idx,
+                                                    merged_uuids,
+                                                    outcome
+                                                        .vram_bytes_remaining
+                                                        .saturating_add(prev_vram),
+                                                ))
+                                            }
+                                            PendingReleaseCompletion::StillBlocked => {
+                                                let (merged_idx, merged_uuids) =
+                                                    merge_partial_released_gpus(
+                                                        prev_indices,
+                                                        prev_uuids,
+                                                        outcome.released_gpu_indices,
+                                                        outcome.released_gpu_uuids,
+                                                    );
+                                                shared.set_pending_release(PendingLeaseRelease {
+                                                    conn_gen,
+                                                    lease_id: lease_id.clone(),
+                                                    kind: PendingReleaseKind::PartialReleased {
+                                                        released_gpu_indices: merged_idx,
+                                                        released_gpu_uuids: merged_uuids,
+                                                    },
+                                                });
+                                                None
+                                            }
+                                            PendingReleaseCompletion::Superseded => None,
+                                        }
+                                    } else {
+                                        Some((
+                                            outcome.released_gpu_indices,
+                                            outcome.released_gpu_uuids,
+                                            outcome.vram_bytes_remaining,
+                                        ))
+                                    };
+                                    if let Some((final_indices, final_uuids, final_vram)) = to_send
+                                    {
+                                        match shared.send_msg_for_gen(
+                                            conn_gen,
+                                            &ClientMsg::PartialReleased {
+                                                lease_id: lease_id.clone(),
+                                                released_gpu_uuids: final_uuids,
+                                                released_gpu_indices: final_indices,
+                                                vram_bytes_remaining: final_vram,
+                                            },
+                                        ) {
+                                            Ok(true) => shared.hooks.after_partial_yield_released(),
+                                            Ok(false) => {}
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    target: crate::config::MACHINE,
+                                                    lease_id = %lease_id,
+                                                    error = %err,
+                                                    "failed to send PartialReleased to external GPU arbiter"
+                                                );
+                                                shared.trigger_disconnect(
+                                                    conn_gen,
+                                                    format!(
+                                                        "external GPU arbiter PartialReleased send failed: {err}"
+                                                    ),
+                                                    &ops_tx,
+                                                );
+                                            }
                                         }
                                     }
                                 } else {
@@ -2068,67 +2257,68 @@ mod imp {
                             released_gpu_indices,
                         ),
                     };
-                    if let Some(vram_bytes_remaining) = completed {
-                        {
-                            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if st.pending_release.as_ref().is_some_and(|p| {
-                                p.conn_gen == pending.conn_gen && p.lease_id == pending.lease_id
-                            }) {
-                                st.pending_release = None;
-                            }
+                    match completed {
+                        PendingReleaseCompletion::StillBlocked => {}
+                        PendingReleaseCompletion::Superseded => {
+                            shared.clear_pending_release_for(pending.conn_gen, &pending.lease_id);
                         }
-                        let (wire, is_partial) = match pending.kind {
-                            PendingReleaseKind::Released { resumable } => (
-                                ClientMsg::Released {
-                                    lease_id: pending.lease_id.clone(),
-                                    resumable,
-                                    vram_bytes_remaining,
-                                },
-                                false,
-                            ),
-                            PendingReleaseKind::Release => (
-                                ClientMsg::Release {
-                                    lease_id: pending.lease_id.clone(),
-                                    vram_bytes_remaining,
-                                },
-                                false,
-                            ),
-                            PendingReleaseKind::PartialReleased {
-                                released_gpu_indices,
-                                released_gpu_uuids,
-                            } => (
-                                ClientMsg::PartialReleased {
-                                    lease_id: pending.lease_id.clone(),
-                                    released_gpu_uuids,
+                        PendingReleaseCompletion::Ready {
+                            vram_bytes_remaining,
+                        } => {
+                            shared.clear_pending_release_for(pending.conn_gen, &pending.lease_id);
+                            let (wire, is_partial) = match pending.kind {
+                                PendingReleaseKind::Released { resumable } => (
+                                    ClientMsg::Released {
+                                        lease_id: pending.lease_id.clone(),
+                                        resumable,
+                                        vram_bytes_remaining,
+                                    },
+                                    false,
+                                ),
+                                PendingReleaseKind::Release => (
+                                    ClientMsg::Release {
+                                        lease_id: pending.lease_id.clone(),
+                                        vram_bytes_remaining,
+                                    },
+                                    false,
+                                ),
+                                PendingReleaseKind::PartialReleased {
                                     released_gpu_indices,
-                                    vram_bytes_remaining,
-                                },
-                                true,
-                            ),
-                        };
-                        match shared.send_msg_for_gen(pending.conn_gen, &wire) {
-                            Ok(true) => {
-                                if is_partial {
-                                    shared.hooks.after_partial_yield_released();
-                                } else {
-                                    shared.hooks.after_lease_released();
+                                    released_gpu_uuids,
+                                } => (
+                                    ClientMsg::PartialReleased {
+                                        lease_id: pending.lease_id.clone(),
+                                        released_gpu_uuids,
+                                        released_gpu_indices,
+                                        vram_bytes_remaining,
+                                    },
+                                    true,
+                                ),
+                            };
+                            match shared.send_msg_for_gen(pending.conn_gen, &wire) {
+                                Ok(true) => {
+                                    if is_partial {
+                                        shared.hooks.after_partial_yield_released();
+                                    } else {
+                                        shared.hooks.after_lease_released();
+                                    }
                                 }
-                            }
-                            Ok(false) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: crate::config::MACHINE,
-                                    lease_id = %pending.lease_id,
-                                    error = %err,
-                                    "failed to send deferred lease release to external GPU arbiter"
-                                );
-                                shared.trigger_disconnect(
-                                    pending.conn_gen,
-                                    format!(
-                                        "external GPU arbiter deferred release send failed: {err}"
-                                    ),
-                                    &ops_tx,
-                                );
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: crate::config::MACHINE,
+                                        lease_id = %pending.lease_id,
+                                        error = %err,
+                                        "failed to send deferred lease release to external GPU arbiter"
+                                    );
+                                    shared.trigger_disconnect(
+                                        pending.conn_gen,
+                                        format!(
+                                            "external GPU arbiter deferred release send failed: {err}"
+                                        ),
+                                        &ops_tx,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2260,6 +2450,7 @@ mod imp {
                             if let Some(lease_id) = outcome.lease_id {
                                 if outcome.all_workers_exited {
                                     if shared.is_gen_connected(conn_gen) {
+                                        shared.clear_pending_release_for(conn_gen, &lease_id);
                                         match shared.send_msg_for_gen(
                                             conn_gen,
                                             &ClientMsg::Release {
@@ -2349,6 +2540,9 @@ mod imp {
             }
 
             let mut wait = next_hb.saturating_duration_since(Instant::now());
+            if has_pending_release && !disconnected {
+                wait = wait.min(PENDING_RELEASE_RECHECK_INTERVAL);
+            }
             if !status.has_active_or_waiting_work {
                 if let Some(release_after) = shared.config.idle_vram_release {
                     if last_released_episode != Some(status.idle_episode) {
@@ -4193,6 +4387,425 @@ mod tests {
             );
             let _ = done_tx.send(());
 
+            client.stop();
+            srv.join().unwrap();
+        }
+
+        /// When `idle_exit_timeout` triggers `perform_park_drain_and_notify`, sends full
+        /// `ClientMsg::Release`, and then defers (`on_park_now` returns `false`), any previously
+        /// withheld `PendingReleaseKind::PartialReleased` MUST be cleared and ZERO stale
+        /// `ClientMsg::PartialReleased` frame may ever be emitted afterward.
+        #[test]
+        fn idle_exit_timeout_deferral_clears_stale_pending_partial_release_and_never_emits_stale_frame() {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("arbiter-idle-defer-stale-partial.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let (heard_tx, heard_rx) = mpsc::channel::<ClientMsg>();
+            let (yield_tx, yield_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Welcome {
+                        protocol_version: 1,
+                        server_version: "mock/idle-defer".into(),
+                        heartbeat_interval_ms: 80,
+                        vram_share_bytes: None,
+                        gpus: vec![],
+                    },
+                )
+                .unwrap();
+                let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::AcquireLease { request_id, .. } => request_id,
+                    other => panic!("expected AcquireLease, got {other:?}"),
+                };
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Grant {
+                        request_id: req_id,
+                        lease_id: "lease-idle-defer".into(),
+                        gpu_indices: vec![0, 1],
+                        vram_cap_bytes: 24 << 30,
+                        time_slice_ms: 15_000,
+                    },
+                )
+                .unwrap();
+                yield_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Yield {
+                        lease_id: "lease-idle-defer".into(),
+                        deadline_ms: 5_000,
+                        reason: "partial_before_idle_exit".into(),
+                        gpu_indices: vec![1],
+                        gpu_uuids: vec!["GPU-1".into()],
+                    },
+                )
+                .unwrap();
+
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(40)))
+                    .unwrap();
+                loop {
+                    if done_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    match read_frame::<_, ClientMsg>(&mut stream) {
+                        Ok(Some(msg)) => {
+                            let _ = heard_tx.send(msg);
+                        }
+                        Ok(None) => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            struct IdleDeferHooks {
+                active_lease: Mutex<Option<String>>,
+                idle_ready: std::sync::atomic::AtomicBool,
+                partial_entered: mpsc::Sender<()>,
+                deferred: std::sync::atomic::AtomicBool,
+            }
+            impl ArbiterHooks for IdleDeferHooks {
+                fn runtime_status(&self) -> ArbiterRuntimeStatus {
+                    let ready = self.idle_ready.load(Ordering::Acquire);
+                    ArbiterRuntimeStatus {
+                        active_lease_id: self.active_lease.lock().unwrap().clone(),
+                        idle_duration: if ready {
+                            Duration::from_secs(5)
+                        } else {
+                            Duration::ZERO
+                        },
+                        idle_episode: 1,
+                        vram_bytes_used: 0,
+                        has_active_or_waiting_work: !ready,
+                    }
+                }
+                fn on_lease_granted(&self, grant: &LeaseGrant) {
+                    *self.active_lease.lock().unwrap() = Some(grant.lease_id.clone());
+                }
+                fn on_partial_yield(
+                    &self,
+                    _lease_id: &str,
+                    _deadline_ms: u64,
+                    _reason: &str,
+                    gpu_indices: &[u32],
+                    gpu_uuids: &[String],
+                ) -> PartialYieldOutcome {
+                    let _ = self.partial_entered.send(());
+                    PartialYieldOutcome {
+                        active_matched: true,
+                        full_release: false,
+                        resumable: false,
+                        released_gpu_indices: gpu_indices.to_vec(),
+                        released_gpu_uuids: gpu_uuids.to_vec(),
+                        vram_bytes_remaining: 0,
+                        all_workers_exited: false,
+                    }
+                }
+                fn on_yield(
+                    &self,
+                    lease_id: &str,
+                    _deadline_ms: u64,
+                    _reason: &str,
+                ) -> YieldReleaseOutcome {
+                    let mut guard = self.active_lease.lock().unwrap();
+                    let matched = guard.as_deref() == Some(lease_id);
+                    if matched {
+                        *guard = None;
+                    }
+                    YieldReleaseOutcome {
+                        active_matched: matched,
+                        resumable: false,
+                        vram_bytes_remaining: 0,
+                        all_workers_exited: true,
+                    }
+                }
+                fn try_complete_pending_partial_release(
+                    &self,
+                    lease_id: &str,
+                    _released_gpu_indices: &[u32],
+                ) -> PendingReleaseCompletion {
+                    if self.active_lease.lock().unwrap().as_deref() == Some(lease_id) {
+                        PendingReleaseCompletion::StillBlocked
+                    } else {
+                        PendingReleaseCompletion::Superseded
+                    }
+                }
+                fn on_idle_vram_release(&self) -> Option<(Option<String>, u64)> {
+                    None
+                }
+                fn on_park_now(&self, reason: &str) -> bool {
+                    if reason == "idle_exit_timeout" {
+                        self.deferred.store(true, Ordering::Release);
+                        return false;
+                    }
+                    true
+                }
+            }
+
+            let (partial_tx, partial_rx) = mpsc::channel();
+            let hooks = Arc::new(IdleDeferHooks {
+                active_lease: Mutex::new(None),
+                idle_ready: std::sync::atomic::AtomicBool::new(false),
+                partial_entered: partial_tx,
+                deferred: std::sync::atomic::AtomicBool::new(false),
+            });
+            let mut cfg = ArbiterClientConfig::new(&sock);
+            cfg.idle_exit = Some(Duration::from_millis(60));
+            let client = ArbiterClient::connect(cfg, hooks.clone()).unwrap();
+            let grant = client
+                .acquire_lease(
+                    LeaseRequest {
+                        min_vram_bytes: 4 << 30,
+                        ideal_vram_bytes: 8 << 30,
+                        gpu_count: 2,
+                        min_gpus: Some(1),
+                        ideal_gpus: Some(2),
+                        priority: LeasePriority::Regular,
+                    },
+                    &CancelHandle::new(),
+                )
+                .unwrap();
+            assert_eq!(grant.lease_id, "lease-idle-defer");
+
+            // Trigger partial yield -> installs PendingReleaseKind::PartialReleased([1]).
+            yield_tx.send(()).unwrap();
+            partial_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+
+            // Allow idle_exit_timeout to fire -> sends full ClientMsg::Release, then defers!
+            hooks.idle_ready.store(true, Ordering::Release);
+            client.notify_idle_changed();
+
+            let mut saw_release = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Ok(msg) = heard_rx.recv_timeout(Duration::from_millis(40)) {
+                    match msg {
+                        ClientMsg::Release { lease_id, .. } => {
+                            assert_eq!(lease_id, "lease-idle-defer");
+                            saw_release = true;
+                            break;
+                        }
+                        ClientMsg::PartialReleased { .. } => {
+                            panic!("unexpected PartialReleased before Release: {msg:?}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(saw_release, "expected full ClientMsg::Release on idle_exit_timeout");
+
+            // Wait for deferral and several heartbeat/recheck cycles: ZERO stale PartialReleased!
+            let post_deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < post_deadline {
+                if let Ok(msg) = heard_rx.recv_timeout(Duration::from_millis(30)) {
+                    assert!(
+                        !matches!(msg, ClientMsg::PartialReleased { .. }),
+                        "stale ClientMsg::PartialReleased MUST NEVER follow full Release: {msg:?}"
+                    );
+                }
+            }
+            assert!(hooks.deferred.load(Ordering::Acquire));
+
+            let _ = done_tx.send(());
+            client.stop();
+            srv.join().unwrap();
+        }
+
+        /// If a second partial `ServerMsg::Yield` completes immediately (`all_workers_exited = true`)
+        /// while an earlier `PendingReleaseKind::PartialReleased` for the same `(conn_gen, lease_id)`
+        /// is still pending (because the stuck worker exited just before the second yield finished),
+        /// `ArbiterClient` MUST commit and merge BOTH ordinal sets into one `ClientMsg::PartialReleased`
+        /// and clear `pending_release`.
+        #[test]
+        fn overlapping_partial_yield_merges_prior_pending_partial_release_on_immediate_completion() {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("arbiter-overlap-partial-race.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let (heard_tx, heard_rx) = mpsc::channel::<ClientMsg>();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Welcome {
+                        protocol_version: 1,
+                        server_version: "mock/overlap".into(),
+                        heartbeat_interval_ms: 60_000,
+                        vram_share_bytes: None,
+                        gpus: vec![],
+                    },
+                )
+                .unwrap();
+                let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::AcquireLease { request_id, .. } => request_id,
+                    other => panic!("expected AcquireLease, got {other:?}"),
+                };
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Grant {
+                        request_id: req_id,
+                        lease_id: "lease-race".into(),
+                        gpu_indices: vec![0, 1, 2, 3],
+                        vram_cap_bytes: 24 << 30,
+                        time_slice_ms: 15_000,
+                    },
+                )
+                .unwrap();
+                // Send two back-to-back partial yields: first withholds [2, 3], second succeeds
+                // immediately on [1] -> must emit ONE merged PartialReleased([1, 2, 3]).
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Yield {
+                        lease_id: "lease-race".into(),
+                        deadline_ms: 5_000,
+                        reason: "y1".into(),
+                        gpu_indices: vec![2, 3],
+                        gpu_uuids: vec!["GPU-2".into(), "GPU-3".into()],
+                    },
+                )
+                .unwrap();
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Yield {
+                        lease_id: "lease-race".into(),
+                        deadline_ms: 5_000,
+                        reason: "y2".into(),
+                        gpu_indices: vec![1],
+                        gpu_uuids: vec!["GPU-1".into()],
+                    },
+                )
+                .unwrap();
+
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                loop {
+                    if done_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    match read_frame::<_, ClientMsg>(&mut stream) {
+                        Ok(Some(ClientMsg::Heartbeat { .. })) => continue,
+                        Ok(Some(msg)) => {
+                            let _ = heard_tx.send(msg);
+                        }
+                        Ok(None) => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            struct OverlapRaceHooks {
+                call_seq: AtomicU64,
+                committed_prior: Mutex<Vec<Vec<u32>>>,
+            }
+            impl ArbiterHooks for OverlapRaceHooks {
+                fn runtime_status(&self) -> ArbiterRuntimeStatus {
+                    ArbiterRuntimeStatus::default()
+                }
+                fn on_yield(&self, _: &str, _: u64, _: &str) -> YieldReleaseOutcome {
+                    YieldReleaseOutcome::default()
+                }
+                fn on_partial_yield(
+                    &self,
+                    _lease_id: &str,
+                    _deadline_ms: u64,
+                    _reason: &str,
+                    gpu_indices: &[u32],
+                    gpu_uuids: &[String],
+                ) -> PartialYieldOutcome {
+                    let seq = self.call_seq.fetch_add(1, Ordering::AcqRel);
+                    PartialYieldOutcome {
+                        active_matched: true,
+                        full_release: false,
+                        resumable: false,
+                        released_gpu_indices: gpu_indices.to_vec(),
+                        released_gpu_uuids: gpu_uuids.to_vec(),
+                        vram_bytes_remaining: 0,
+                        all_workers_exited: seq >= 1,
+                    }
+                }
+                fn try_complete_pending_partial_release(
+                    &self,
+                    _lease_id: &str,
+                    released_gpu_indices: &[u32],
+                ) -> PendingReleaseCompletion {
+                    self.committed_prior
+                        .lock()
+                        .unwrap()
+                        .push(released_gpu_indices.to_vec());
+                    PendingReleaseCompletion::Ready {
+                        vram_bytes_remaining: 0,
+                    }
+                }
+                fn on_idle_vram_release(&self) -> Option<(Option<String>, u64)> {
+                    None
+                }
+                fn on_park_now(&self, _: &str) -> bool {
+                    true
+                }
+            }
+
+            let hooks = Arc::new(OverlapRaceHooks {
+                call_seq: AtomicU64::new(0),
+                committed_prior: Mutex::new(Vec::new()),
+            });
+            let client =
+                ArbiterClient::connect(ArbiterClientConfig::new(&sock), hooks.clone()).unwrap();
+            let _ = client
+                .acquire_lease(
+                    LeaseRequest {
+                        min_vram_bytes: 4 << 30,
+                        ideal_vram_bytes: 8 << 30,
+                        gpu_count: 4,
+                        min_gpus: Some(1),
+                        ideal_gpus: Some(4),
+                        priority: LeasePriority::Regular,
+                    },
+                    &CancelHandle::new(),
+                )
+                .unwrap();
+
+            let msg = heard_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("expected merged PartialReleased");
+            assert_eq!(
+                msg,
+                ClientMsg::PartialReleased {
+                    lease_id: "lease-race".into(),
+                    released_gpu_uuids: vec!["GPU-1".into(), "GPU-2".into(), "GPU-3".into()],
+                    released_gpu_indices: vec![1, 2, 3],
+                    vram_bytes_remaining: 0,
+                }
+            );
+            assert_eq!(*hooks.committed_prior.lock().unwrap(), vec![vec![2, 3]]);
+
+            let _ = done_tx.send(());
             client.stop();
             srv.join().unwrap();
         }

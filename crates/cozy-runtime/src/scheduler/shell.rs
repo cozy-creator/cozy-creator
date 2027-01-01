@@ -35,7 +35,7 @@ use super::types::{
 use crate::arbiter_client::{
     ArbiterClient, ArbiterClientConfig, ArbiterError, ArbiterHooks, ArbiterRuntimeStatus,
     CancelHandle, IdleReleaseOutcome, LeaseGrant, LeaseRequest, PartialYieldOutcome,
-    YieldReleaseOutcome,
+    PendingReleaseCompletion, YieldReleaseOutcome,
 };
 use crate::device_executor::{self, DeviceExecutor};
 use crate::sealed_vault::{RootKey, RunKey};
@@ -1069,8 +1069,10 @@ impl ArbiterHooks for SchedulerArbiterHooks {
         sched.release_external_lease_if_idle_outcome()
     }
 
-    fn try_complete_pending_release(&self, lease_id: &str) -> Option<u64> {
-        let sched = self.scheduler.upgrade()?;
+    fn try_complete_pending_release(&self, lease_id: &str) -> PendingReleaseCompletion {
+        let Some(sched) = self.scheduler.upgrade() else {
+            return PendingReleaseCompletion::Superseded;
+        };
         sched.try_complete_pending_release(lease_id)
     }
 
@@ -1078,8 +1080,10 @@ impl ArbiterHooks for SchedulerArbiterHooks {
         &self,
         lease_id: &str,
         released_gpu_indices: &[u32],
-    ) -> Option<u64> {
-        let sched = self.scheduler.upgrade()?;
+    ) -> PendingReleaseCompletion {
+        let Some(sched) = self.scheduler.upgrade() else {
+            return PendingReleaseCompletion::Superseded;
+        };
         sched.try_complete_pending_partial_release(lease_id, released_gpu_indices)
     }
 
@@ -1917,14 +1921,20 @@ impl NodeScheduler {
         reapers_ok.load(Ordering::Acquire) && !self.has_stuck_or_unproven_workers()
     }
 
-    fn try_complete_pending_release(&self, lease_id: &str) -> Option<u64> {
+    fn try_complete_pending_release(&self, lease_id: &str) -> PendingReleaseCompletion {
+        if !self
+            .active_external_lease()
+            .is_some_and(|l| l.lease_id == lease_id)
+        {
+            return PendingReleaseCompletion::Superseded;
+        }
         let (drain_reply, drain_rx) = mpsc::channel();
         if self
             .inbox
             .send(InboxMsg::DrainReapsForLeaseRelease { reply: drain_reply })
             .is_err()
         {
-            return None;
+            return PendingReleaseCompletion::StillBlocked;
         }
         if let Ok(reaps) = drain_rx.recv() {
             for h in reaps {
@@ -1933,8 +1943,14 @@ impl NodeScheduler {
                 }
             }
         }
+        if !self
+            .active_external_lease()
+            .is_some_and(|l| l.lease_id == lease_id)
+        {
+            return PendingReleaseCompletion::Superseded;
+        }
         if self.has_stuck_or_unproven_workers() {
-            return None;
+            return PendingReleaseCompletion::StillBlocked;
         }
         self.pending_worker_teardown.store(false, Ordering::Release);
         let vram_bytes_remaining = self.reported_vram_used_bytes();
@@ -1946,21 +1962,29 @@ impl NodeScheduler {
             lease_id,
             "all previously stuck GPU worker processes exited; completing deferred lease release"
         );
-        Some(vram_bytes_remaining)
+        PendingReleaseCompletion::Ready {
+            vram_bytes_remaining,
+        }
     }
 
     fn try_complete_pending_partial_release(
         &self,
         lease_id: &str,
         released_gpu_indices: &[u32],
-    ) -> Option<u64> {
+    ) -> PendingReleaseCompletion {
+        if !self
+            .active_external_lease()
+            .is_some_and(|l| l.lease_id == lease_id)
+        {
+            return PendingReleaseCompletion::Superseded;
+        }
         let (drain_reply, drain_rx) = mpsc::channel();
         if self
             .inbox
             .send(InboxMsg::DrainReapsForLeaseRelease { reply: drain_reply })
             .is_err()
         {
-            return None;
+            return PendingReleaseCompletion::StillBlocked;
         }
         if let Ok(reaps) = drain_rx.recv() {
             for h in reaps {
@@ -1969,8 +1993,14 @@ impl NodeScheduler {
                 }
             }
         }
+        if !self
+            .active_external_lease()
+            .is_some_and(|l| l.lease_id == lease_id)
+        {
+            return PendingReleaseCompletion::Superseded;
+        }
         if self.has_stuck_or_unproven_workers() {
-            return None;
+            return PendingReleaseCompletion::StillBlocked;
         }
         self.pending_worker_teardown.store(false, Ordering::Release);
         let vram_bytes_remaining = self.reported_vram_used_bytes_on_ordinals(released_gpu_indices);
@@ -1984,7 +2014,9 @@ impl NodeScheduler {
             released_gpu_indices = ?released_gpu_indices,
             "all previously stuck GPU worker processes exited; completing deferred partial lease release"
         );
-        Some(vram_bytes_remaining)
+        PendingReleaseCompletion::Ready {
+            vram_bytes_remaining,
+        }
     }
 
     fn handle_external_yield(
@@ -3451,6 +3483,8 @@ impl Reactor {
                         }
                         CoreEvent::GpuRecovered { gpu } => {
                             self.hardware_faulted.remove(gpu);
+                            self.spawn_failures.remove(gpu);
+                            self.pending_spawn_retries.remove(gpu);
                             Some(gpu.clone())
                         }
                         _ => None,
@@ -3988,7 +4022,9 @@ impl Reactor {
                     reply,
                 } => {
                     self.record_arbiter_gpu_uuids(&gpu_indices, &gpu_uuids);
-                    if self.external_yield_reply_pending || self.external_partial_yield_reply_pending {
+                    if self.external_yield_reply_pending
+                        || self.pending_external_partial_yield.is_some()
+                    {
                         let _ = reply.send(ExternalPartialYieldDrainStatus::default());
                         continue;
                     }
@@ -5082,18 +5118,48 @@ impl Reactor {
                 incarnation,
             });
             // A strictly stale `incarnation < r.incarnation` arriving on an actively leased GPU
-            // must ONLY reap the stale process and NEVER disturb the newer live/booting spawn!
-            if !self.stopped.load(Ordering::Acquire) && (!actively_leased || !stale_incarnation) {
-                self.spawning_gpus.remove(&gpu);
-                self.pending_spawn_retries.remove(&gpu);
-                if let Some((false, core_inc)) = core_rec {
-                    if !self.workers.contains_key(&gpu) {
-                        self.apply_event(CoreEvent::WorkerExited {
-                            gpu,
-                            worker_incarnation: core_inc,
-                            reason: "rejected unleased worker spawn".into(),
-                        });
-                        return;
+            // must ONLY reap the stale process and NEVER disturb a newer live/booting spawn.
+            // If no newer spawn thread is running yet (e.g. `GpuFault -> GpuRecovered` bumped
+            // `r.incarnation` while this older spawn thread held `spawning_gpus`), launch the
+            // deferred spawn for `core_inc` now.
+            if !self.stopped.load(Ordering::Acquire) {
+                if !actively_leased || !stale_incarnation {
+                    self.spawning_gpus.remove(&gpu);
+                    self.pending_spawn_retries.remove(&gpu);
+                    if let Some((false, core_inc)) = core_rec {
+                        if !self.workers.contains_key(&gpu) {
+                            self.apply_event(CoreEvent::WorkerExited {
+                                gpu,
+                                worker_incarnation: core_inc,
+                                reason: "rejected unleased worker spawn".into(),
+                            });
+                            return;
+                        }
+                    }
+                } else {
+                    let min_live_inc = core_rec.map_or(u64::MAX, |(_, c)| c);
+                    let has_current_spawn = self
+                        .worker_spawn_threads
+                        .iter()
+                        .any(|(g, i, _)| *g == gpu && *i >= min_live_inc);
+                    if !has_current_spawn {
+                        self.spawning_gpus.remove(&gpu);
+                        let mut launched = false;
+                        if let Some((false, core_inc)) = core_rec {
+                            if !self.workers.contains_key(&gpu)
+                                && self
+                                    .core
+                                    .gpus
+                                    .get(&gpu)
+                                    .is_some_and(|r| r.spawning && !r.gpu_faulted && !r.registered)
+                            {
+                                self.spawn_worker_async(gpu, core_inc);
+                                launched = true;
+                            }
+                        }
+                        if !launched && self.core.has_waiting_work() {
+                            self.maybe_request_external_lease();
+                        }
                     }
                 }
             }
@@ -6765,6 +6831,7 @@ mod tests {
             seam::write_body(&mut stream.lock().unwrap(), &bytes).unwrap();
         }
 
+        #[cfg(unix)]
         fn drop_worker_stream(&self, gpu: &PhysicalGpuId, inc: u64) {
             let guard = self.peer_streams.lock().unwrap();
             if let Some(stream) = guard.get(&(gpu.clone(), inc)) {
@@ -14849,6 +14916,614 @@ mod tests {
 
         done_tx.send(()).unwrap();
         stopping.store(true, Ordering::Release);
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// Overlapping partial `ServerMsg::Yield` while an earlier `PendingReleaseKind::PartialReleased`
+    /// is withheld on a stuck retired worker:
+    /// 1. Further partial shrink (`[2, 3]` withheld -> follow-up partial `Yield([1])`) retires GPU 1,
+    ///    keeps GPU 0 alive and usable, merges `[1, 2, 3]`, and emits ONE merged
+    ///    `ClientMsg::PartialReleased([1, 2, 3])` once the stuck worker exits.
+    /// 2. Lease-emptying partial shrink (`[1]` withheld -> follow-up partial `Yield([0])`)
+    ///    escalates cleanly to full `PendingReleaseKind::Released`, retires GPU 0, and emits
+    ///    `ClientMsg::Released` (zero stale `PartialReleased`) once the stuck worker exits.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_overlapping_partial_yield_while_withheld_merges_and_escalates_cleanly() {
+        use std::os::unix::net::UnixListener;
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+
+        // Case 1: Further partial shrink 4 -> 2 (stuck on GPU 3) -> 1 (GPU 1) merges [1, 2, 3].
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("arbiter-overlap-merge.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let spawner = MockSpawner::new();
+            let stopping = Arc::new(AtomicBool::new(false));
+            let gpu0_reaped_early = Arc::new(AtomicBool::new(false));
+            let stopping_0 = Arc::clone(&stopping);
+            let early_0 = Arc::clone(&gpu0_reaped_early);
+            spawner.reap_hooks.lock().unwrap().insert(
+                (gpu_id(0), 1),
+                Box::new(move || {
+                    if !stopping_0.load(Ordering::Acquire) {
+                        early_0.store(true, Ordering::Release);
+                    }
+                    true
+                }),
+            );
+            let reap1_called = Arc::new(AtomicBool::new(false));
+            let reap1_flag = Arc::clone(&reap1_called);
+            spawner.reap_hooks.lock().unwrap().insert(
+                (gpu_id(1), 1),
+                Box::new(move || {
+                    reap1_flag.store(true, Ordering::Release);
+                    true
+                }),
+            );
+            let reap3_called = Arc::new(AtomicBool::new(false));
+            let reap3_flag = Arc::clone(&reap3_called);
+            let stuck_list: Arc<Mutex<Vec<platform::contain::Stuck>>> = Arc::new(Mutex::new(Vec::new()));
+            let stuck_for_reap = Arc::clone(&stuck_list);
+            spawner.reap_hooks.lock().unwrap().insert(
+                (gpu_id(3), 1),
+                Box::new(move || {
+                    stuck_for_reap.lock().unwrap().push(platform::contain::Stuck {
+                        pid: 42_021,
+                        command: "gpu-worker".into(),
+                        wchan: "nvidia_ioctl".into(),
+                        since_unix_ms: 1,
+                        resident_bytes: 0,
+                    });
+                    reap3_flag.store(true, Ordering::Release);
+                    false
+                }),
+            );
+            let (unblock_exit_tx, unblock_exit_rx) = mpsc::channel::<()>();
+            spawner.exit_threads.lock().unwrap().insert(
+                (gpu_id(3), 1),
+                std::thread::spawn(move || {
+                    let _ = unblock_exit_rx.recv();
+                }),
+            );
+
+            let (y1_tx, y1_rx) = mpsc::channel::<()>();
+            let (y2_tx, y2_rx) = mpsc::channel::<()>();
+            let (heard_tx, heard_rx) = mpsc::channel::<ClientMsg>();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+                write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+                let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::AcquireLease { request_id, .. } => request_id,
+                    other => panic!("expected AcquireLease, got {other:?}"),
+                };
+                write_frame(
+                    &mut stream,
+                    &mock_grant(req_id, "lease-overlap-4", vec![0, 1, 2, 3]),
+                )
+                .unwrap();
+
+                y1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Yield {
+                        lease_id: "lease-overlap-4".into(),
+                        deadline_ms: 5_000,
+                        reason: "shrink_23".into(),
+                        gpu_indices: vec![2, 3],
+                        gpu_uuids: vec![
+                            gpu_id(2).as_str().to_owned(),
+                            gpu_id(3).as_str().to_owned(),
+                        ],
+                    },
+                )
+                .unwrap();
+
+                y2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Yield {
+                        lease_id: "lease-overlap-4".into(),
+                        deadline_ms: 5_000,
+                        reason: "shrink_1".into(),
+                        gpu_indices: vec![1],
+                        gpu_uuids: vec![gpu_id(1).as_str().to_owned()],
+                    },
+                )
+                .unwrap();
+
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                loop {
+                    if done_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    match read_frame::<_, ClientMsg>(&mut stream) {
+                        Ok(Some(ClientMsg::Heartbeat { .. })) => continue,
+                        Ok(Some(msg)) => {
+                            let _ = heard_tx.send(msg);
+                        }
+                        Ok(None) => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let sched = boot_arbiter_sched(4, spawner.clone());
+            let stuck_for_probe = Arc::clone(&stuck_list);
+            sched.set_stuck_probe_for_test(Some(Arc::new(move || {
+                stuck_for_probe.lock().unwrap().clone()
+            })));
+            let _arb = sched
+                .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+                .expect("attach");
+
+            let f1 = submit_arbiter_gang(&sched, 991, 4, "run-warm-4", "m-4", false)
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(f1.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+            sched.caught_up();
+
+            // 1. First partial Yield([2, 3]) -> GPU 3 stuck -> withheld.
+            sched.record_stuck_gpu_pid(42_021);
+            y1_tx.send(()).unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                reap3_called.load(Ordering::Acquire)
+            }));
+
+            // 2. Second overlapping partial Yield([1]) while [2, 3] is withheld -> retires GPU 1
+            //    and merges [1, 2, 3], while GPU 0 stays alive and usable!
+            y2_tx.send(()).unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                reap1_called.load(Ordering::Acquire)
+            }));
+            assert!(!gpu0_reaped_early.load(Ordering::Acquire));
+
+            let f2 = submit_arbiter_gang(&sched, 992, 1, "run-gpu0-during-overlap", "m-1", false)
+                .recv_timeout(Duration::from_secs(5))
+                .expect("surviving GPU 0 must stay usable during overlapping withheld partial yield")
+                .unwrap();
+            assert_eq!(f2.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+
+            // Nothing sent while GPU 3 remains stuck.
+            let check_end = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < check_end {
+                if let Ok(msg) = heard_rx.recv_timeout(Duration::from_millis(25)) {
+                    panic!("unexpected release message while GPU 3 still stuck: {msg:?}");
+                }
+            }
+
+            // 3. Unstick GPU 3 -> ONE merged ClientMsg::PartialReleased([1, 2, 3]) sent!
+            stuck_list.lock().unwrap().clear();
+            let _ = unblock_exit_tx.send(());
+            sched.notify_stuck_worker_exited();
+            let msg = heard_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected merged PartialReleased([1, 2, 3])");
+            assert_eq!(
+                msg,
+                ClientMsg::PartialReleased {
+                    lease_id: "lease-overlap-4".into(),
+                    released_gpu_uuids: vec![
+                        gpu_id(1).as_str().to_owned(),
+                        gpu_id(2).as_str().to_owned(),
+                        gpu_id(3).as_str().to_owned(),
+                    ],
+                    released_gpu_indices: vec![1, 2, 3],
+                    vram_bytes_remaining: 0,
+                }
+            );
+            assert!(wait_until(Duration::from_secs(3), || {
+                sched
+                    .active_external_lease()
+                    .is_some_and(|l| l.gpu_indices == vec![0])
+            }));
+            let occ = sched.gpu_occupancy();
+            assert_eq!(occ[0].worker_incarnation, 1);
+            for ord in [1usize, 2, 3] {
+                assert!(
+                    !occ[ord].out_of_service && occ[ord].worker_incarnation == 0 && occ[ord].worker_pid.is_none(),
+                    "GPU {ord} must be unleased: {:?}",
+                    occ[ord]
+                );
+            }
+
+            done_tx.send(()).unwrap();
+            stopping.store(true, Ordering::Release);
+            sched.stop();
+            srv.join().unwrap();
+        }
+
+        // Case 2: Lease-emptying second partial Yield([0]) while [1] is withheld escalates to full Released.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("arbiter-overlap-escalate.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+
+            let spawner = MockSpawner::new();
+            let reap0_called = Arc::new(AtomicBool::new(false));
+            let reap0_flag = Arc::clone(&reap0_called);
+            spawner.reap_hooks.lock().unwrap().insert(
+                (gpu_id(0), 1),
+                Box::new(move || {
+                    reap0_flag.store(true, Ordering::Release);
+                    true
+                }),
+            );
+            let reap1_called = Arc::new(AtomicBool::new(false));
+            let reap1_flag = Arc::clone(&reap1_called);
+            let stuck_list: Arc<Mutex<Vec<platform::contain::Stuck>>> = Arc::new(Mutex::new(Vec::new()));
+            let stuck_for_reap = Arc::clone(&stuck_list);
+            spawner.reap_hooks.lock().unwrap().insert(
+                (gpu_id(1), 1),
+                Box::new(move || {
+                    stuck_for_reap.lock().unwrap().push(platform::contain::Stuck {
+                        pid: 42_022,
+                        command: "gpu-worker".into(),
+                        wchan: "nvidia_ioctl".into(),
+                        since_unix_ms: 1,
+                        resident_bytes: 0,
+                    });
+                    reap1_flag.store(true, Ordering::Release);
+                    false
+                }),
+            );
+            let (unblock_exit_tx, unblock_exit_rx) = mpsc::channel::<()>();
+            spawner.exit_threads.lock().unwrap().insert(
+                (gpu_id(1), 1),
+                std::thread::spawn(move || {
+                    let _ = unblock_exit_rx.recv();
+                }),
+            );
+
+            let (y1_tx, y1_rx) = mpsc::channel::<()>();
+            let (y2_tx, y2_rx) = mpsc::channel::<()>();
+            let (heard_tx, heard_rx) = mpsc::channel::<ClientMsg>();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+                write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+                let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::AcquireLease { request_id, .. } => request_id,
+                    other => panic!("expected AcquireLease, got {other:?}"),
+                };
+                write_frame(
+                    &mut stream,
+                    &mock_grant(req_id, "lease-overlap-esc", vec![0, 1]),
+                )
+                .unwrap();
+
+                y1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Yield {
+                        lease_id: "lease-overlap-esc".into(),
+                        deadline_ms: 5_000,
+                        reason: "shrink_1".into(),
+                        gpu_indices: vec![1],
+                        gpu_uuids: vec![gpu_id(1).as_str().to_owned()],
+                    },
+                )
+                .unwrap();
+
+                y2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                write_frame(
+                    &mut stream,
+                    &ServerMsg::Yield {
+                        lease_id: "lease-overlap-esc".into(),
+                        deadline_ms: 5_000,
+                        reason: "shrink_0_empties_lease".into(),
+                        gpu_indices: vec![0],
+                        gpu_uuids: vec![gpu_id(0).as_str().to_owned()],
+                    },
+                )
+                .unwrap();
+
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                loop {
+                    if done_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    match read_frame::<_, ClientMsg>(&mut stream) {
+                        Ok(Some(ClientMsg::Heartbeat { .. })) => continue,
+                        Ok(Some(msg)) => {
+                            let _ = heard_tx.send(msg);
+                        }
+                        Ok(None) => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let sched = boot_arbiter_sched(2, spawner);
+            let stuck_for_probe = Arc::clone(&stuck_list);
+            sched.set_stuck_probe_for_test(Some(Arc::new(move || {
+                stuck_for_probe.lock().unwrap().clone()
+            })));
+            let _arb = sched
+                .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+                .expect("attach");
+
+            let f1 = submit_arbiter_gang(&sched, 993, 2, "run-warm-2-esc", "m-2", false)
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(f1.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+            sched.caught_up();
+
+            sched.record_stuck_gpu_pid(42_022);
+            y1_tx.send(()).unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                reap1_called.load(Ordering::Acquire)
+            }));
+
+            // Second partial yield empties remaining GPU 0 -> escalates to full yield & retires GPU 0.
+            y2_tx.send(()).unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                reap0_called.load(Ordering::Acquire)
+            }));
+
+            // Unstick GPU 1 -> MUST emit full ClientMsg::Released (never a stale PartialReleased).
+            stuck_list.lock().unwrap().clear();
+            let _ = unblock_exit_tx.send(());
+            sched.notify_stuck_worker_exited();
+            let msg = heard_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected escalated ClientMsg::Released");
+            assert!(
+                matches!(
+                    msg,
+                    ClientMsg::Released { ref lease_id, vram_bytes_remaining: 0, .. }
+                        if lease_id == "lease-overlap-esc"
+                ),
+                "expected full ClientMsg::Released, got {msg:?}"
+            );
+            assert!(wait_until(Duration::from_secs(3), || {
+                sched.active_external_lease().is_none() && all_unleased(&sched)
+            }));
+
+            done_tx.send(()).unwrap();
+            sched.stop();
+            srv.join().unwrap();
+        }
+    }
+
+    /// On a 2-GPU arbiter-managed host where GPU 1 suffers a non-retryable spawn failure and
+    /// later receives `GpuRecovered`:
+    /// - Initial elastic job `[1, 2]` dispatches cleanly on healthy GPU 0 once GPU 1 faults
+    ///   (no stall in `external_lease_awaiting_spawning_gpus`).
+    /// - Subsequent `GpuRecovered(gpu 1)` clears stale `spawn_failures` and spawns a fresh worker
+    ///   on GPU 1 so a follow-up width-2 job runs across `[0, 1]` without deadlock.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_nonretryable_spawn_failure_then_gpu_recovered_does_not_stall() {
+        use std::os::unix::net::UnixListener;
+        use crate::arbiter_client::{ClientMsg, read_frame, write_frame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-fault-recover-no-stall.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+            let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                ClientMsg::AcquireLease { request_id, .. } => request_id,
+                other => panic!("expected AcquireLease, got {other:?}"),
+            };
+            write_frame(
+                &mut stream,
+                &mock_grant(req_id, "lease-fault-rec-2", vec![0, 1]),
+            )
+            .unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let spawner = MockSpawner::new();
+        spawner.fail_spawns_nonretryable.lock().unwrap().insert(
+            gpu_id(1),
+            VecDeque::from(["CUDA error: transient init failure".to_owned()]),
+        );
+
+        let sched = boot_arbiter_sched(2, spawner.clone());
+        let _arb = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+
+        // Job 1 (elastic [1, 2]) must dispatch on GPU 0 once GPU 1 fails startup non-retryably.
+        let (r1_tx, r1_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(995),
+                priority: Priority::Normal,
+                model_key: "m-elastic".into(),
+                allowed_widths: vec![1, 2],
+                is_gang_capable: true,
+                per_rank_vram_bytes: 4 * GIB,
+                per_rank_host_ram_bytes: GIB,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-after-fault1", "m-elastic"),
+                reply: r1_tx,
+            },
+        );
+        let f1 = r1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("job 1 must not deadlock when GPU 1 faults non-retryably")
+            .unwrap();
+        assert_eq!(f1.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+
+        // Now GPU 1 recovers: MUST spawn incarnation 2 on GPU 1 cleanly (no ghost `spawning = true`).
+        sched.gpu_recovered(gpu_id(1));
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.gpu_occupancy().iter().any(|o| {
+                o.gpu == gpu_id(1) && !o.out_of_service && o.worker_incarnation >= 2
+            })
+        }));
+
+        // Follow-up width-2 gang runs across both GPUs [0, 1]!
+        let f2 = submit_arbiter_gang(&sched, 996, 2, "run-after-rec1", "m-2", false)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("width-2 job must run after GPU 1 recovers")
+            .unwrap();
+        assert_eq!(f2.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+
+        let _ = done_tx.send(());
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// Regression: flapping `GpuFault -> GpuRecovered -> GpuFault` while a stale worker spawn
+    /// (`inc = 1`) is still in flight MUST clear `self.spawning_gpus` unconditionally once the
+    /// stale spawn finishes (even though the GPU is faulted again), so a subsequent `GpuRecovered`
+    /// cleanly spawns a fresh worker instead of deadlocking with a leaked `spawning_gpus` entry.
+    #[cfg(unix)]
+    #[test]
+    fn arbiter_flapping_gpu_fault_during_stale_spawn_clears_spawning_gpus_and_recovers() {
+        use std::os::unix::net::UnixListener;
+        use crate::arbiter_client::{ClientMsg, read_frame, write_frame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-flap-stale-spawn.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &mock_welcome(60_000)).unwrap();
+            let req_id = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                ClientMsg::AcquireLease { request_id, .. } => request_id,
+                other => panic!("expected AcquireLease, got {other:?}"),
+            };
+            write_frame(
+                &mut stream,
+                &mock_grant(req_id, "lease-flap-2", vec![0, 1]),
+            )
+            .unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let spawner = MockSpawner::new();
+        let ((spawn1_started_tx, spawn1_started_rx), (unblock_spawn1_tx, unblock_spawn1_rx)) =
+            (mpsc::channel(), mpsc::channel());
+        spawner.spawn_hooks.lock().unwrap().insert(
+            (gpu_id(1), 1),
+            Box::new(move || {
+                let _ = spawn1_started_tx.send(());
+                let _ = unblock_spawn1_rx.recv_timeout(Duration::from_secs(5));
+            }),
+        );
+        let stale_reaped = Arc::new(AtomicBool::new(false));
+        let stale_reaped_flag = Arc::clone(&stale_reaped);
+        spawner.reap_hooks.lock().unwrap().insert(
+            (gpu_id(1), 1),
+            Box::new(move || {
+                stale_reaped_flag.store(true, Ordering::Release);
+                true
+            }),
+        );
+
+        let sched = boot_arbiter_sched(2, spawner.clone());
+        let _arb = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach");
+
+        // Submit elastic [1, 2] job so [0, 1] lease is granted and GPU 1 enters inc=1 spawn.
+        let (r1_tx, r1_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(997),
+                priority: Priority::Normal,
+                model_key: "m-flap".into(),
+                allowed_widths: vec![1, 2],
+                is_gang_capable: true,
+                per_rank_vram_bytes: 4 * GIB,
+                per_rank_host_ram_bytes: GIB,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-flap-1", "m-flap"),
+                reply: r1_tx,
+            },
+        );
+        spawn1_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("GPU 1 inc=1 spawn must start");
+
+        // Flap GpuFault -> GpuRecovered -> GpuFault while inc=1 spawn is still in flight:
+        // Core bumps GPU 1 incarnation 1 -> 2, deferred spawn is suppressed by `spawning_gpus`,
+        // then second GpuFault leaves GPU 1 faulted with `r.spawning == false`.
+        sched.gpu_fault(gpu_id(1), "flap 1");
+        sched.gpu_recovered(gpu_id(1));
+        sched.gpu_fault(gpu_id(1), "flap 2");
+        sched.caught_up();
+
+        // Job 1 runs on healthy GPU 0 once GPU 1 is faulted.
+        let f1 = r1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("job 1 must run on GPU 0 while GPU 1 is faulted")
+            .unwrap();
+        assert_eq!(f1.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+
+        // Unblock the stale inc=1 spawn: it MUST be reaped AND clear `spawning_gpus` even though
+        // GPU 1 is currently faulted.
+        unblock_spawn1_tx.send(()).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            stale_reaped.load(Ordering::Acquire)
+        }));
+        sched.caught_up();
+
+        // Subsequent GpuRecovered MUST cleanly spawn incarnation 3 on GPU 1 (proving `spawning_gpus`
+        // was NOT leaked!) so a width-2 gang runs across [0, 1].
+        sched.gpu_recovered(gpu_id(1));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                sched.gpu_occupancy().iter().any(|o| {
+                    o.gpu == gpu_id(1) && !o.out_of_service && o.worker_incarnation >= 3
+                })
+            }),
+            "GPU 1 must spawn fresh worker after stale spawn cleared spawning_gpus: {:?}",
+            sched.gpu_occupancy()
+        );
+
+        let f2 = submit_arbiter_gang(&sched, 998, 2, "run-flap-2", "m-2", false)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("width-2 gang must succeed once GPU 1 recovers")
+            .unwrap();
+        assert_eq!(f2.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+
+        let _ = done_tx.send(());
         sched.stop();
         srv.join().unwrap();
     }
