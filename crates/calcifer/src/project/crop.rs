@@ -737,7 +737,9 @@ mod tests {
             );
 
             // Verify VP8L header alpha_is_used flag reflects source transparency accurately.
-            let (_, _, header_alpha) = tools::image_header_info(cropped.temp.path()).unwrap();
+            let written = dir.path().join("cropped.webp");
+            std::fs::write(&written, &cropped.bytes).unwrap();
+            let (_, _, header_alpha) = tools::image_header_info(&written).unwrap();
             assert_eq!(header_alpha, with_alpha);
         }
     }
