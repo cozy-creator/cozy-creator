@@ -181,7 +181,10 @@ pub fn transformer<'g>(
         o.reshape(o.concat(&rows.collect::<Result<Vec<_>>>()?, 1)?, [branch.rows.total(), STREAMS, c.width])
     })?;
 
-    for layer in 0..c.layers {
+    // On the check branch only. FEW=n: the first n - 2 layers and the last two. NO_EXPERTS: their rows go on as they are.
+    let few = std::env::var("FEW").ok().and_then(|n| n.parse().ok()).unwrap_or(c.layers);
+    let bare = std::env::var_os("NO_EXPERTS").is_some();
+    for layer in (0..few - c.outer).chain(c.layers - c.outer..c.layers) {
         let outer = !c.has_experts(layer);
         let mut waiting = Vec::with_capacity(branches.len());
         streams = ops.block(layer, "block.layers", |b| {
@@ -206,6 +209,12 @@ pub fn transformer<'g>(
         let slice = c.width / c.experts.heads;
         let mut heads = vec![Vec::with_capacity(c.experts.heads); branches.len()];
         for head in 0..c.experts.heads {
+            if bare {
+                for (i, heads) in heads.iter_mut().enumerate() {
+                    heads.push(ops.slice(waiting[i].1[1], 2, head * slice, slice)?);
+                }
+                continue;
+            }
             let made = ops.block(layer * c.experts.heads + head, "block.heads", |b| each(branches, |i, _| experts(b, c, b.slice(waiting[i].1[1], 2, head * slice, slice)?)))?;
             heads.iter_mut().zip(made).for_each(|(heads, made)| heads.push(made));
         }
