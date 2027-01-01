@@ -12,12 +12,15 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: |
-          set -o pipefail
-          cargo check -p magi-2 -p tensorfs-tools -p gpu-worker -p api --keep-going 2>&1 | grep -vE 'Compiling|Checking|Downloaded' | tail -150
+      - shell: bash {0}
+        run: |
+          cargo check -p magi-2 -p tensorfs-tools -p gpu-worker -p api --keep-going > /tmp/log 2>&1; x=$?; grep -A16 -E '^error' /tmp/log | head -150; exit $x
       - run: cargo test -p magi-2 -p tensorfs-tools -p cozy-model-catalog --lib 2>&1 | grep -vE '^test .* ok$|Compiling' | tail -80
       - if: always()
-        run: git diff Cargo.lock | head -60
+        run: git diff Cargo.lock | head -60; cargo run -q -p cozy-codegen 2>&1 | tail -5; git diff --stat | cat; git diff > /tmp/generated.patch
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: generated, path: /tmp/generated.patch }
   toy:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
