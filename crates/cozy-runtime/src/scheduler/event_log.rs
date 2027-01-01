@@ -115,7 +115,8 @@ fn redact_event_for_wal(ev: &Event) -> Event {
         Event::NcclCommInvalidated { reason, .. } => {
             *reason = redact_reason_code(reason, "nccl_comm_invalidated");
         }
-        Event::ExternalLeaseYieldRequested { reason, .. } => {
+        Event::ExternalLeaseYieldRequested { reason, .. }
+        | Event::ExternalLeasePartialYieldRequested { reason, .. } => {
             *reason = redact_reason_code(reason, "external_arbiter_yield");
         }
         _ => {}
@@ -777,6 +778,7 @@ mod tests {
                 gpu_indices: vec![2],
                 vram_cap_bytes: 16 << 30,
                 time_slice_ms: 10_000,
+                ..Default::default()
             }),
         );
         assert_eq!(g1, vec![Command::SpawnWorker { gpu: gpu(2), next_incarnation: 1 }]);
@@ -815,6 +817,7 @@ mod tests {
                 gpu_indices: vec![3],
                 vram_cap_bytes: 16 << 30,
                 time_slice_ms: 10_000,
+                ..Default::default()
             }),
         );
         assert_eq!(g2, vec![Command::SpawnWorker { gpu: gpu(3), next_incarnation: 1 }]);

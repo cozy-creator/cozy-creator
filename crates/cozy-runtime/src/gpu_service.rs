@@ -2436,7 +2436,11 @@ impl Pool {
             .or_else(|| self.devices.get(ordinal).and_then(|d| d.memory.as_ref()).and_then(|m| m.free()))?;
         let active_cap = external_vram_cap
             .filter(|&c| c > 0)
-            .or_else(|| self.scheduler.active_external_lease().map(|l| l.vram_cap_bytes));
+            .or_else(|| {
+                self.scheduler
+                    .active_external_lease()
+                    .map(|l| l.vram_cap_for_gpu(ordinal as u32))
+            });
         let (eff_free, eff_need) = match effective_gpu_limit(self.config.gpu_memory_limit, active_cap) {
             Some(cap) => {
                 let tracked = self.tracked_resident_bytes_on(ordinal, pid);
@@ -2632,7 +2636,7 @@ impl Pool {
                 EvictTarget::All => EvictTarget::All,
                 EvictTarget::Shortfall(0) => continue,
                 EvictTarget::Shortfall(s) => EvictTarget::Shortfall(s),
-                EvictTarget::FitIncoming(need) => match self.vram_shortfall_on_gpu(&gpu, ord, pid, need, grant.external_vram_cap_bytes, &overlays) {
+                EvictTarget::FitIncoming(need) => match self.vram_shortfall_on_gpu(&gpu, ord, pid, need, grant.external_vram_cap_for_gpu(&gpu), &overlays) {
                     Some(0) => continue, Some(s) => EvictTarget::Shortfall(s), None => EvictTarget::All,
                 },
             };
@@ -5725,10 +5729,11 @@ impl Pool {
             .native_executor
             .as_ref()
             .and_then(|n| n.wasm_module());
-        let effective_gpu_limit = effective_gpu_limit(
-            self.config.gpu_memory_limit,
-            grant.external_vram_cap_bytes,
-        );
+        // Pass only the node-wide configured `--gpu-memory-limit` on `start_template` /
+        // `invoke_template`: `run_single_rank` merges each rank's own per-GPU external lease cap
+        // (`DispatchedRank::external_vram_cap_bytes`), so a heterogeneous multi-GPU lease (e.g.
+        // after `ExpandAvailable`) never smears the tightest GPU's cap onto wider sibling GPUs.
+        let node_gpu_limit = self.config.gpu_memory_limit.filter(|&l| l > 0);
         let start_template = Start {
             devices: "0".into(),
             application: held.record.application.clone(),
@@ -5739,7 +5744,7 @@ impl Pool {
                 process_bytes: -1,
                 entry_bytes: crate::memo::ENTRY_BYTES,
             }),
-            gpu_memory_limit: effective_gpu_limit,
+            gpu_memory_limit: node_gpu_limit,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
@@ -5859,7 +5864,7 @@ impl Pool {
             worker_incarnation: hello.worker_incarnation,
             gpus: ordinals.clone(),
             group_generation: 0,
-            vram_budget: effective_gpu_limit,
+            vram_budget: node_gpu_limit,
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
             store_leases: Vec::new(),
@@ -7171,14 +7176,9 @@ impl Pool {
                     b
                 })
                 .collect();
-            let effective_gpu_limit = effective_gpu_limit(
-                self.config.gpu_memory_limit,
-                grant.external_vram_cap_bytes,
-            );
-            let prewarm_vram_budget = grant
-                .external_vram_cap_bytes
-                .filter(|&c| c > 0)
-                .and(effective_gpu_limit);
+            // Pass only the node-wide configured limit on templates; `run_single_rank` applies
+            // each rank's own per-GPU external lease cap.
+            let node_gpu_limit = self.config.gpu_memory_limit.filter(|&l| l > 0);
             let payload = GangInvokePayload {
                 construction: plan.construction.clone(),
                 start_template: Start {
@@ -7191,7 +7191,7 @@ impl Pool {
                         process_bytes: -1,
                         entry_bytes: crate::memo::ENTRY_BYTES,
                     }),
-                    gpu_memory_limit: effective_gpu_limit,
+                    gpu_memory_limit: node_gpu_limit,
                     shared: self.config.host.mode == HostMode::Shared,
                     ..Start::default()
                 },
@@ -7247,7 +7247,7 @@ impl Pool {
                     worker_incarnation: 0,
                     gpus: Vec::new(),
                     group_generation: 0,
-                    vram_budget: prewarm_vram_budget,
+                    vram_budget: node_gpu_limit,
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
@@ -14390,6 +14390,7 @@ mod option_b_pool_tests {
                 gpu_indices: vec![0],
                 vram_cap_bytes: 6 * GIB,
                 time_slice_ms: 10_000,
+                ..Default::default()
             },
         ));
         assert_eq!(
@@ -14450,6 +14451,7 @@ mod option_b_pool_tests {
                 gpu_indices: vec![0],
                 vram_cap_bytes: 16 * GIB,
                 time_slice_ms: 10_000,
+                ..Default::default()
             },
         ));
 
@@ -14648,6 +14650,261 @@ mod option_b_pool_tests {
         assert_eq!((spec.per_rank_vram_bytes, spec.concurrent_vram_bytes), (4 * GIB, 9 * GIB));
         // Bound slots (eager 8 GiB + bound on_demand 8 GiB = 16 GiB + 2 GiB activation = 18 GiB).
         assert_eq!(spec.bound_slots_vram_bytes, 18 * GIB);
+        pool.stop().expect("stop pool");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heterogeneous_4gpu_grant_evict_shortfall_uses_per_gpu_caps() {
+        use crate::scheduler::shell::{SpawnedWorker, WorkerSpawner};
+        use std::sync::atomic::AtomicU64;
+
+        const GIB: u64 = 1 << 30;
+        struct HetEvictSpawner {
+            inc: AtomicU64,
+            released: Arc<Mutex<Vec<(PhysicalGpuId, Vec<String>)>>>,
+            root: PathBuf,
+        }
+        impl WorkerSpawner for HetEvictSpawner {
+            fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> {
+                Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min))
+            }
+            fn spawn_worker(
+                &self,
+                gpu: &PhysicalGpuId,
+                ordinal: u32,
+                inc: u64,
+                _: bool,
+            ) -> io::Result<Option<SpawnedWorker>> {
+                let worker_pid = 42_000u32 + ordinal * 10 + inc as u32;
+                let (engine_stream, mut peer_read) = platform::ipc::pair()?;
+                let writer = Arc::new(Mutex::new(engine_stream.try_clone()?));
+                let mut peer_write = peer_read.try_clone()?;
+                let worker_root = self.root.join(format!("w-{ordinal}-{inc}"));
+                fs::create_dir_all(&worker_root)?;
+                let released = Arc::clone(&self.released);
+                let gpu_clone = gpu.clone();
+                std::thread::spawn(move || {
+                    let mut reader = crate::seam::FrameReader::default();
+                    let mut send = |f: &executor_api::Frame| {
+                        serde_json::to_vec(f)
+                            .ok()
+                            .is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok())
+                    };
+                    // Report 78 GiB free + 18 GiB reclaimable warm residency on boot.
+                    let _ = send(&executor_api::Frame {
+                        event: Some(executor_api::Event::ResidencyReport),
+                        gpu_residency: vec![executor_api::GpuResidency {
+                            gpu: gpu_clone.clone(),
+                            worker_incarnation: inc,
+                            nvml_free_bytes: 78 * GIB,
+                            varena_reclaimable_bytes: 18 * GIB,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                    while let Ok(Some(raw)) = reader.read_body(&mut peer_read) {
+                        let Ok(cmd) = executor_api::Command::decode(&raw) else { continue };
+                        match cmd {
+                            executor_api::Command::Hello => {
+                                let _ = send(&executor_api::Frame {
+                                    reply: "hello".into(),
+                                    ok: true,
+                                    quiescent: true,
+                                    hello: executor_api::Hello {
+                                        option_b_worker: 1,
+                                        gpu_uuid: gpu_clone.0.clone(),
+                                        worker_incarnation: inc,
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                });
+                            }
+                            executor_api::Command::MintNcclUniqueId(m) => {
+                                let _ = send(&executor_api::Frame {
+                                    event: Some(executor_api::Event::NcclUniqueIdMinted),
+                                    reply: "mint_nccl_unique_id".into(),
+                                    ok: true,
+                                    quiescent: true,
+                                    comm_id: m.comm_id,
+                                    comm_generation: m.comm_generation,
+                                    gang_gpus: m.gang_gpus,
+                                    nccl_unique_id_b64: format!("UID-{}", m.comm_id),
+                                    hello: executor_api::Hello {
+                                        gpu_uuid: gpu_clone.0.clone(),
+                                        worker_incarnation: inc,
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                });
+                            }
+                            executor_api::Command::InitNcclComm(i) => {
+                                let _ = send(&executor_api::Frame {
+                                    event: Some(executor_api::Event::NcclCommReady),
+                                    reply: "init_nccl_comm".into(),
+                                    ok: true,
+                                    quiescent: true,
+                                    comm_id: i.comm_id,
+                                    comm_generation: i.comm_generation,
+                                    gang_gpus: i.gang_gpus,
+                                    nccl_comm_bytes: 0,
+                                    hello: executor_api::Hello {
+                                        gpu_uuid: gpu_clone.0.clone(),
+                                        worker_incarnation: inc,
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                });
+                            }
+                            executor_api::Command::Release(rel) => {
+                                released.lock().unwrap().push((gpu_clone.clone(), rel.constructions));
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                Ok(Some(SpawnedWorker::new(
+                    executor_api::Hello {
+                        option_b_worker: 1,
+                        gpu_uuid: gpu.0.clone(),
+                        worker_incarnation: inc,
+                        nccl_version: 23203,
+                        ..Default::default()
+                    },
+                    engine_stream,
+                    writer,
+                    Some(worker_pid),
+                    None,
+                    worker_root,
+                    None,
+                    None,
+                )))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let gpus: Vec<PhysicalGpuId> = (0..4)
+            .map(|i| PhysicalGpuId::new(format!("GPU-het-evict-{i}")))
+            .collect();
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0,1,2,3",
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        cfg.inventory = (0..4)
+            .map(|i| crate::machine::receipt::Gpu {
+                device_index: i,
+                device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+                device_uuid: gpus[i as usize].as_str().into(),
+                driver_version: "615.71.10".into(),
+                memory_bytes: 96 * GIB,
+                pci_bus_id: format!("0000:0{}:00.0", i + 1),
+                compute_cap: "12.0".into(),
+                memory_class: "discrete".into(),
+            })
+            .collect();
+        let released = Arc::new(Mutex::new(Vec::<(PhysicalGpuId, Vec<String>)>::new()));
+        let spawner = Arc::new(HetEvictSpawner {
+            inc: AtomicU64::new(0),
+            released: Arc::clone(&released),
+            root: dir.path().join("workers"),
+        });
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store, Some(spawner))
+            .expect("pool");
+
+        // Heterogeneous 4-GPU lease: [63, 63, 63, 24] GiB (`vram_cap_bytes` summary = min = 24 GiB).
+        // Under `arbiter_managed = true`, workers spawn lazily once the lease is granted.
+        let mut gpu_vram_caps = BTreeMap::new();
+        gpu_vram_caps.insert(0, 63 * GIB);
+        gpu_vram_caps.insert(1, 63 * GIB);
+        gpu_vram_caps.insert(2, 63 * GIB);
+        gpu_vram_caps.insert(3, 24 * GIB);
+        pool.scheduler().set_external_lease_for_test(Some(
+            crate::scheduler::types::ExternalGpuLease {
+                lease_id: "lease-het-4gpu".into(),
+                gpu_indices: vec![0, 1, 2, 3],
+                vram_cap_bytes: 24 * GIB,
+                gpu_vram_caps,
+                time_slice_ms: 15_000,
+                requested_ideal_gpus: 4,
+            },
+        ));
+        pool.scheduler().caught_up();
+
+        // Wait for all 4 leased workers to spawn, register, and deliver their ResidencyReport.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let occ = pool.scheduler().gpu_occupancy();
+            let ov = pool.scheduler().gpu_status_overlays();
+            if occ.iter().filter(|o| !o.out_of_service && o.worker_incarnation > 0).count() == 4
+                && gpus.iter().all(|g| ov.get(g).is_some_and(|o| o.telemetry_reported))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Record an 18 GiB warm model on all 4 GPUs.
+        for occ in pool.scheduler().gpu_occupancy() {
+            pool.scheduler()
+                .update_warm_models(occ.gpu.clone(), occ.worker_incarnation, vec!["c-warm".into()]);
+            pool.resident_accounting.lock().unwrap().insert(
+                ConstructionLaneKey::new("c-warm", occ.ordinal as usize),
+                ResidentAccounting {
+                    pid: occ.worker_pid,
+                    last_used_seq: 1,
+                    vram_bytes: 18 * GIB,
+                    session: 0,
+                },
+            );
+        }
+        pool.scheduler().caught_up();
+
+        // Acquire a real 4-GPU GangGrant whose gang-wide summary `external_vram_cap_bytes` is 24 GiB.
+        let (grant_tx, grant_rx) = std::sync::mpsc::channel();
+        pool.scheduler().submit_job(
+            crate::scheduler::types::JobSpec {
+                id: executor_api::JobId(4201),
+                priority: crate::scheduler::types::Priority::Normal,
+                model_key: "minimax-h3".into(),
+                allowed_widths: vec![4],
+                is_gang_capable: true,
+                explicit_width: true,
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..Default::default()
+            },
+            JobMeta::default(),
+            JobAction::OnDispatch(Box::new(move |res| {
+                let _ = grant_tx.send(res);
+            })),
+        );
+        let grant = grant_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("4-GPU grant")
+            .expect("grant ok");
+        assert_eq!(grant.external_vram_cap_bytes, Some(24 * GIB));
+        for ord in 0..3usize {
+            assert_eq!(grant.external_vram_cap_for_gpu(&gpus[ord]), Some(63 * GIB));
+        }
+        assert_eq!(grant.external_vram_cap_for_gpu(&gpus[3]), Some(24 * GIB));
+
+        // Even if the active external lease disconnects after GangGrant, `evict_idle_for_grant`
+        // must enforce each rank's own granted cap ([63, 63, 63, 24] GiB):
+        // - GPUs 0, 1, 2 (63 GiB cap, 18 GiB warm): 45 GiB free >= 20 GiB -> zero eviction!
+        // - GPU 3 (24 GiB cap, 18 GiB warm): 6 GiB free < 20 GiB -> evicts ONLY GPU 3!
+        pool.scheduler().set_external_lease_for_test(None);
+        pool.scheduler().caught_up();
+
+        let evicted = pool.evict_idle_for_grant(&grant, None, EvictTarget::FitIncoming(20 * GIB));
+        assert_eq!(evicted, 1, "only GPU 3 (24 GiB cap) should evict its 18 GiB warm model");
+        assert_eq!(
+            *released.lock().unwrap(),
+            vec![(gpus[3].clone(), vec!["c-warm".to_owned()])],
+            "GPUs 0-2 (63 GiB cap) must NOT have their warm model smeared-evicted by GPU 3's 24 GiB cap"
+        );
+        grant.finish(true, "");
         pool.stop().expect("stop pool");
     }
 

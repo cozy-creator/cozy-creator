@@ -1,7 +1,7 @@
 //! Pure deterministic value types for `Engine::NodeScheduler` (`cl-1443`, `cl-1444`, `cr-497`).
 //! ZERO I/O, ZERO `Instant`, ZERO `HashMap` (`BTreeMap`/`BTreeSet`/`VecDeque` only).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use api::machine::InterconnectClass;
 pub use api::machine::Priority;
@@ -315,13 +315,50 @@ pub struct PausedJob {
     pub grows_from: Option<(Tick, Vec<PhysicalGpuId>)>,
 }
 
-/// External GPU lease granted by an external coordinator (`--gpu-arbiter-socket`, `cr-721`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// External GPU lease granted by an external coordinator (`--gpu-arbiter-socket`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExternalGpuLease {
     pub lease_id: String,
     pub gpu_indices: Vec<u32>,
+    /// Minimum / default per-GPU VRAM cap across held GPUs.
     pub vram_cap_bytes: u64,
+    /// Optional per-GPU VRAM cap overrides keyed by container-local GPU ordinal.
+    /// When absent for a held GPU ordinal, `vram_cap_bytes` applies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gpu_vram_caps: BTreeMap<u32, u64>,
     pub time_slice_ms: u64,
+    /// The `ideal_gpus` requested when acquiring this lease (`0` = unspecified/legacy, never
+    /// triggers automatic narrow-lease upgrade; `> 0` enables one-shot upgrade when a waiting
+    /// multi-GPU job desires more GPUs than previously requested while preventing thrash if
+    /// the arbiter only granted a partial width on a busy host).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub requested_ideal_gpus: u32,
+}
+
+impl ExternalGpuLease {
+    /// Effective VRAM cap for container-local GPU `ordinal`.
+    pub fn vram_cap_for_gpu(&self, ordinal: u32) -> u64 {
+        self.gpu_vram_caps
+            .get(&ordinal)
+            .copied()
+            .unwrap_or(self.vram_cap_bytes)
+    }
+
+    /// Recompute `vram_cap_bytes` as the minimum cap across all currently held `gpu_indices`.
+    pub fn sync_summary_cap(&mut self) {
+        if let Some(min_cap) = self
+            .gpu_indices
+            .iter()
+            .map(|&ord| self.vram_cap_for_gpu(ord))
+            .min()
+        {
+            self.vram_cap_bytes = min_cap;
+        }
+    }
 }
 
 /// Pure input events processed by [`super::Core::apply`].
@@ -477,6 +514,25 @@ pub enum Event {
     ExternalLeaseYieldRequested {
         lease_id: String,
         reason: String,
+    },
+    /// Partial-GPU yield: marks `gpu_indices` draining and triggers step-boundary
+    /// `Resize(W -> K')` off them while keeping remaining GPUs active.
+    ExternalLeasePartialYieldRequested {
+        lease_id: String,
+        gpu_indices: Vec<u32>,
+        reason: String,
+    },
+    /// Commits a partial-GPU release, removing `released_gpu_indices` from the active lease and
+    /// aborting any idle NCCL communicators spanning them.
+    ExternalLeasePartialReleased {
+        lease_id: String,
+        released_gpu_indices: Vec<u32>,
+    },
+    /// Opportunistic multi-GPU lease expansion (`ServerMsg::ExpandAvailable`).
+    ExternalLeaseExpanded {
+        lease_id: String,
+        gpu_indices: Vec<u32>,
+        vram_cap_bytes: u64,
     },
     ExternalLeaseReleased {
         lease_id: String,
