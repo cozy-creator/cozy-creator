@@ -112,6 +112,14 @@ fn main() {
                     let begun = Instant::now();
                     out = Some(be.execute_plan_with_graph_capture(&graph, &plan, &fed).unwrap().outputs);
                     println!("FLAGSHIP run {run}: {:.2} s", begun.elapsed().as_secs_f64());
+                    let mut ops: Vec<_> = strassen::exec::cuda_backend::op_clock::take().into_iter().collect();
+                    ops.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+                    if run > 0 && !ops.is_empty() {
+                        println!("OPS: {:.0} ms in all", ops.iter().map(|op| op.1.1).sum::<f64>());
+                        for (what, (times, ms)) in ops.iter().take(150) {
+                            println!("OPS {ms:9.1} ms {times:6} x {:8.3}  {what}", ms / f64::from(*times));
+                        }
+                    }
                 }
                 out.unwrap()
             } else {
