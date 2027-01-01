@@ -14,6 +14,7 @@ mod canvas;
 mod copies;
 mod chat;
 mod chat_fit;
+mod chat_hold;
 mod check_files;
 pub(crate) use assistant::answers_with;
 pub(crate) use check_files::put_right;
@@ -354,6 +355,8 @@ pub(crate) struct Project {
     /// What's done for its chats, by whom it's for: an answer's calls (`chat_work`) or summary (`chat_fit`), a message in line (`chat_line`).
     /// Whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
+    /// The machine that keeps a GPU for each chat's next ask, by the chat's name key (`chat_hold`).
+    holds: Mutex<HashMap<String, (String, crate::Hold)>>,
     /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
     director_active: Mutex<HashMap<String, director_chat::ActiveDirector>>,
     /// Video node `box_id`s with an active Autonomous Director Loop in flight (`cl-1848`).
@@ -812,6 +815,7 @@ impl Projects {
                     making_up: Mutex::default(),
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
+                    holds: Mutex::default(),
                     director_active: Mutex::default(),
                     director_loop_active: Mutex::default(),
                     director_asks: Mutex::default(),
@@ -4168,6 +4172,7 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         let has_lock_row = back.assets.contains_key(&from_key)
             || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
             || !lock.walk.works.is_empty()
+            || !lock.walk.open.is_empty()
             || !lock.walk.sums.is_empty()
             || !lock.walk.messages.is_empty();
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
@@ -4309,7 +4314,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
             ask.sent.insert(name_key(to));
         }
     }
-    for work in lock.walk.works.values_mut() {
+    for work in lock.walk.works.values_mut().chain(lock.walk.open.iter_mut().map(|open| &mut open.work)) {
         work.renamed(from, to);
     }
     lock.walk.sums.values_mut().filter(|sum| name_key(&sum.name) == key).for_each(|sum| to.clone_into(&mut sum.name));
@@ -4900,7 +4905,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         how.with.map(|with| with(&ask)).transpose()?;
         // A chat asked on from an answer does no more of what that one called for.
         for next in ask.takes.iter().filter_map(|take| take.chat.as_ref()) {
-            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, "the person wrote instead", "")).transpose()?;
+            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, chat_work::WROTE.0, chat_work::WROTE.1)).transpose()?;
         }
         project.folder.keep_snapshot(&digest, &snapshot)?;
         let canceled: Vec<&Take> = {
@@ -8210,6 +8215,11 @@ impl Walk {
                     };
                 }
             }
+            let held = acts.iter().filter_map(|act| match act {
+                Act::Held { id } => Some(&*walker.graph.jobs[*id].asset),
+                _ => None,
+            });
+            chat_hold::let_go(&self.project, waits.iter().map(|(_, asset)| &**asset).chain(held));
             // What none of its machines can run was said before this one was asked for (cl-1676).
             waits.iter().flat_map(|(key, asset)| walker.held_back(key).into_iter().filter(move |(job, _)| job.key != *key).map(move |(job, line)| Told::Warning {
                 message: format!("{asset} waits for {}: {line} {}", job.asset, elsewhere(&job.asset)),
@@ -10545,11 +10555,18 @@ impl Walk {
         let landed = async {
             // Noted as sent, and no run of it was recorded: it never was.
             let Some(run) = self.host.sent(&key)? else { return { unsent = true; Ok(None) } };
-            let interval = self.folder().walk_now()?.pending.get(&key)
-                .is_some_and(|pending| pending.interval().is_some());
+            let walk = self.folder().walk_now()?;
+            let pending = walk.pending.get(&key);
+            let interval = pending.is_some_and(|pending| pending.interval().is_some());
+            // It may call functions, and be asked on with what they said.
+            let chat = pending.filter(|pending| pending.version.turn.as_ref().is_some_and(|turn| !turn.functions.is_empty())).map(|pending| name_key(&pending.asset));
             // A generated interval is intermediate footage. Only the locally assembled
             // movie may become a take or be used by a downstream request.
-            let ended = if interval { self.host.wait(&run.id).await? } else { self.host.ended(&run.id).await? };
+            let ended = match chat {
+                _ if interval => self.host.wait(&run.id).await?,
+                Some(chat) => chat_hold::ended(&self.host, &self.project, &chat, &run.id).await?,
+                None => self.host.ended(&run.id).await?,
+            };
             // Stopped by a person, it's as long as they wanted.
             if let Some(why) = ended.warnings.iter().find(|warning| warning.code == api::calcifer::goes::SHORT).filter(|_| !ended.cancel_requested) {
                 short = Some((why.message.clone(), ended.name.clone()));

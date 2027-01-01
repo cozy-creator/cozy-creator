@@ -1683,9 +1683,7 @@ fn build_hardware_budget(ctx: &RunCtx<'_>, steps: usize) -> HardwareBudget {
     HardwareBudget {
         usable_vram_bytes,
         vram_cap_bytes,
-        pcie_h2d_gbps: 25.0,
         steps: steps.max(1),
-        block_compute_ms_hint: 5.0,
     }
 }
 

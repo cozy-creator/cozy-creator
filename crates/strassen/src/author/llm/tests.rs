@@ -197,9 +197,7 @@ mod video_encoding_tests {
                 crate::exec::HardwareBudget {
                     usable_vram_bytes: 1 << 30,
                     vram_cap_bytes: None,
-                    pcie_h2d_gbps: 25.0,
                     steps: 1,
-                    block_compute_ms_hint: 1.0,
                 },
             );
             let mut session = AuthorSession::new(engine, spec_req);
@@ -398,9 +396,7 @@ mod mtp_auto_tests {
         let budget = HardwareBudget {
             usable_vram_bytes,
             vram_cap_bytes,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let spec = RequestSpec::new(1, OperationId::new("test", "mtp_auto"), budget);
         let mut s = AuthorSession::new(engine, spec);
@@ -1881,9 +1877,7 @@ mod encode_text_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 28,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let empty = MemoryWeightResolver::new();
         let (s, d, l_cnt) = (2usize, 3usize, 4usize);

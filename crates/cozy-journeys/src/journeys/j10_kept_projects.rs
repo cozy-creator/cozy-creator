@@ -20,8 +20,10 @@ use sha2::{Digest as _, Sha256};
 use tokio::{io::{AsyncReadExt as _, AsyncWriteExt as _}, net::{TcpListener, TcpSocket}, sync::watch};
 
 use super::j1_vault::calcifer;
-use super::j8_rental_disk::{RENTAL, card, Rental, User, failed, spelled, until};
+use super::j8_rental_disk::{RENTAL, card, Rental, User, failed, spelled};
 use crate::harness::{CozyRunner, HarnessConfig, IsolatedHome, JourneyError, ScratchProject, free_loopback_port, http_client, random_hex, scan_dir_for_plaintext};
+
+mod gaps;
 
 const MODELS: &str = "https://tensorhub.com";
 
@@ -68,10 +70,10 @@ enum Is {
 /// The first computer's address to the rental.
 const COMPUTER: &str = "127.0.0.2";
 
-/// The first computer vanishes, or is there again: not a packet of its connections to the rental arrives any more, nor an answer to it. False:
-/// this isn't a computer whose packets may be dropped.
+/// The first computer vanishes, or is there again: not a packet of its connections to the rental arrives any more, nor an answer to it. They
+/// are sent: one dropped before that isn't sent for Linux, which then counts otherwise. False: this isn't a computer whose packets may be dropped.
 fn vanishes(gone: bool) -> bool {
-    let rule = |does: &str, way: &str| Command::new("sudo").args(["-n", "iptables", does, "OUTPUT", "-o", "lo", "-p", "tcp", way, COMPUTER, "-j", "DROP"])
+    let rule = |does: &str, way: &str| Command::new("sudo").args(["-n", "iptables", does, "INPUT", "-i", "lo", "-p", "tcp", way, COMPUTER, "-j", "DROP"])
         .output().is_ok_and(|ran| ran.status.success());
     let both = |does: &str| ["-s", "-d"].map(|way| rule(does, way)) == [true; 2];
     if std::env::var_os("COZY_JOURNEY_PACKETS").is_none() { return false; }
@@ -220,11 +222,11 @@ fn owner(home: &IsolatedHome) -> Result<api::machine::capability::MlDsa65Keypair
     api::machine::capability::MlDsa65Keypair::from_pkcs8_pem(&pem).map_err(|e| failed(e.to_string()))
 }
 
-fn knows(home: &IsolatedHome, address: &str, pin: &[u8]) -> Result<(), JourneyError> {
+fn knows(home: &IsolatedHome, name: &str, address: &str, pin: &[u8]) -> Result<(), JourneyError> {
     records(home)?.execute(
         "INSERT INTO machines (name, kind, hub, rental_id, worker_id, address, pin, key, state, served, created_at, addresses)
-         VALUES (?1, 'rental', 'https://hub.invalid', 'r-journey', 'w-journey', ?2, ?3, ?4, 'ready', 1, 0, ?5)",
-        (RENTAL, address, pin, home.path().join(".cozy/keys/owner.pem").to_string_lossy(), json!([address]).to_string()),
+         VALUES (?1, 'rental', 'https://hub.invalid', 'r-' || ?1, 'w-journey', ?2, ?3, ?4, 'ready', 1, 0, ?5)",
+        (name, address, pin, home.path().join(".cozy/keys/owner.pem").to_string_lossy(), json!([address]).to_string()),
     ).map_err(|e| failed(format!("adding the rental: {e}")))?;
     Ok(())
 }
@@ -350,8 +352,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     rental.start()?;
     let (certificate, direct) = (rental.certificate()?, format!("127.0.0.1:{}", rental.port));
     let way = Way::to(direct.parse().map_err(|_| failed("the rental's address"))?).await?;
-    knows(&home, &way.address, &pin(&certificate)?)?;
-    knows(&second, &direct, &pin(&certificate)?)?;
+    knows(&home, RENTAL, &way.address, &pin(&certificate)?)?;
+    knows(&second, RENTAL, &direct, &pin(&certificate)?)?;
     let status = |of: &CozyRunner, home: &IsolatedHome| of.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path()).map(|shown| shown["status"].clone());
     within(Duration::from_secs(180), "the rental, ready with its card", || Ok(status(&runner, &home)?["gpus"].as_array().is_some_and(|cards| !cards.is_empty()) && status(&looks, &second)?.is_object()))?;
     let its_card = status(&runner, &home)?["gpus"][0].clone();
@@ -504,15 +506,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let started: Vec<i64> = rows.iter().filter_map(|run| run["started_at_ms"].as_i64()).collect();
     let (meanwhile, afterwards) = (started.iter().filter(|at| (cut_at + 1000..back_at).contains(*at)).count(), started.iter().filter(|at| **at >= back_at).count());
 
-    // The computer vanishes without a word.
+    // The computer vanishes without a word, for a while and for longer.
     uses.push(opens()?);
-    let closes_after_silence = match vanishes(true) {
-        true => {
-            let took = within(Duration::from_secs(300), "the projects closed after a silence", || Ok(closed()? == all));
-            vanishes(false);
-            Some(took?)
-        }
-        false => None,
+    let gaps = match std::env::var_os("COZY_JOURNEY_PACKETS") {
+        Some(_) => Some(gaps::run(config, &home, &hub, &rental.driver, &users, &closed).await?),
+        None => None,
     };
 
     // The rental starts on the same volume as a container does, with a `/run` of its own, and so with another certificate of the same key. It's
@@ -597,7 +595,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     plain.mark_succeeded();
     Ok(json!({
         "card": its_card, "volume_runs_programs": runs_programs, "searched": searched, "first": began, "after_a_new_start": again, "projects": all, "line": line.len(), "uses_until_open": uses, "unfinished_at_the_cut": before,
-        "began_while_cut_off": meanwhile, "began_afterwards": afterwards, "closed_after_a_cut_s": closes_after_a_cut, "closed_after_silence_s": closes_after_silence, "left_unused_after_s": leaves_after,
+        "began_while_cut_off": meanwhile, "began_afterwards": afterwards, "closed_after_a_cut_s": closes_after_a_cut, "gaps": gaps, "left_unused_after_s": leaves_after,
         "sent_to_another_machine": way.sent() - sent,
     }))
 }

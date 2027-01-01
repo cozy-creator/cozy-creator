@@ -222,6 +222,8 @@ pub mod path {
     pub const RUNS_BATCH: &str = "/v1/runs/batch";
     /// `GET`: SSE of the run's [`super::RunEvent`]s after `Last-Event-ID`.
     pub const EVENTS: &str = "/v1/runs/{id}/events";
+    /// Held open by who asks more after run `id`: between those asks of one project their GPU stays free of less urgent work (cl-1950).
+    pub const HOLD: &str = "/v1/runs/{id}/hold";
     /// `POST`: cancels the run; answers its [`super::RunState`].
     pub const CANCEL: &str = "/v1/runs/{id}/cancel";
     /// `DELETE`: immediately purges all artifacts, blobs, staging/scratch, and journal rows for terminal run `{id}`.

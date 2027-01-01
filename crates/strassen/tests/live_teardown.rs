@@ -22,9 +22,7 @@ fn dropping_the_last_backend_leaves_the_next_engine_usable() {
         let budget = HardwareBudget {
             usable_vram_bytes: 256 << 20,
             vram_cap_bytes: Some(256 << 20),
-            pcie_h2d_gbps: 12.0,
             steps: 1,
-            block_compute_ms_hint: 0.1,
         };
         let spec = RequestSpec::new(id, OperationId::new("test", "add"), budget);
         let mut host = LocalComputeHost::new(spec, backend);

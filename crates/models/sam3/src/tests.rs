@@ -39,7 +39,7 @@ fn every_part_has_its_weights_and_fits_a_6_gb_card() {
     let mut check = |part: &str, graph: AuthorResult<OpGraph>| {
         let graph = graph.unwrap_or_else(|e| panic!("{part}: {e}"));
         used.extend(derive_manifest_from_graph(&graph, |_| false).unwrap().weights.iter().map(|weight| weight.key.clone()));
-        let budget = HardwareBudget { usable_vram_bytes: 5 << 30, vram_cap_bytes: Some(5 << 30), pcie_h2d_gbps: 12.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let budget = HardwareBudget { usable_vram_bytes: 5 << 30, vram_cap_bytes: Some(5 << 30), steps: 1 };
         for card in [ExecTarget::Sm89, ExecTarget::Sm120] {
             let ladder = compile_plan_ladder_prepared(&graph, card, &budget, |_, _| Ok(64 << 20)).unwrap_or_else(|e| panic!("{part} on {card}: {e}"));
             for plan in ladder.plans().unwrap() {

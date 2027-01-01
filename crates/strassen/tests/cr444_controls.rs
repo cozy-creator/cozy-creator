@@ -1,11 +1,10 @@
 //! Executable `cr-444` conformance & runtime-safety controls transferred directly from
 //! `tracker:evidence/cr-444-e502b594/` into permanent Strassen integration tests.
 //!
-//! Covers all 10 `cr-444` controls on the real unified API & runtime:
+//! Covers these `cr-444` controls on the real unified API & runtime:
 //! 1. `control_tensor_store_foreign_handle_and_stale_commit` (`tensor-repro.rs`)
 //! 2. `control_checkpoint_store_shared_lora_cache_isolation` (`checkpoint-cache.rs` + `overlay-repro.rs`)
 //! 3. `control_state_rejected_borrowed_and_constant_space_30_advances` (`advance.rs`)
-//! 4. `control_plan_cache_bounded_under_bandwidth_drift` (`cache.rs`)
 //! 5. `control_sampler_guided_steps_and_one_slope_refusal` (`sampler.rs`)
 //! 6. `control_metric_rejects_nan_and_inf` (`metric.rs`)
 //! 7. `control_dma_ring_fences_prior_upload_after_second_launch_failure` (`dma-repro.sh`)
@@ -60,13 +59,11 @@ fn block_on<F: IntoFuture>(fut: F) -> F::Output {
     }
 }
 
-fn make_spec(request_id: u64, bandwidth: f64, steps: usize) -> RequestSpec {
+fn make_spec(request_id: u64, steps: usize) -> RequestSpec {
     let budget = HardwareBudget {
         usable_vram_bytes: 64 * 1024 * 1024,
         vram_cap_bytes: None,
-        pcie_h2d_gbps: bandwidth,
         steps,
-        block_compute_ms_hint: 1.0,
     };
     RequestSpec::new(
         request_id,
@@ -76,7 +73,7 @@ fn make_spec(request_id: u64, bandwidth: f64, steps: usize) -> RequestSpec {
 }
 
 fn cpu_session(store: Arc<CheckpointWeightStore>) -> AuthorSession {
-    let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
+    let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 2));
     session.rebind_weights(store);
     session
 }
@@ -400,36 +397,6 @@ fn control_state_rejected_borrowed_and_constant_space_30_advances() {
         assert_eq!((a_before, b_before), (10.0, 20.0));
         assert_eq!((a_after, b_after), (20.0, 60.0));
     }
-}
-
-// ============================================================================
-// Control 4: `cache.rs` — plan cache bounded under tiny PCIe bandwidth drift
-// ============================================================================
-
-#[test]
-fn control_plan_cache_bounded_under_bandwidth_drift() {
-    let run = |drift: f64| -> usize {
-        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
-        s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
-        for i in 1..=64u64 {
-            s.set_request_spec(make_spec(i, 25.0 + (i as f64) * drift, 2));
-            let mut h = SessionRequestHost::new(&mut s);
-            with_request(&mut h, |r| {
-                let x = block_on(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
-                let mut slot = block_on(r.state(x)).unwrap();
-                block_on(r.advance(&mut slot, &(), |ops, t, ()| ops.scale(t, 1.0))).unwrap();
-            });
-        }
-        s.cached_plan_count()
-    };
-
-    let fixed = run(0.0);
-    let drift = run(0.000_001);
-    assert_eq!(fixed, 1);
-    assert_eq!(
-        drift, fixed,
-        "0.000001 GB/s pcie_h2d_gbps drift must reuse 1 cached plan, not retain 64"
-    );
 }
 
 // ============================================================================
@@ -841,7 +808,7 @@ fn control_session_scratch_settled_on_error_and_cancel_keeping_pinned_weights() 
     assert_eq!(session.backend().resident_pinned_weight_count(), 1);
 
     // 3. Cancellation -> returns Cancelled, scratch settled, follow-up request succeeds cleanly!
-    let cancel_spec = make_spec(2, 25.0, 1);
+    let cancel_spec = make_spec(2, 1);
     cancel_spec.cancel();
     session.set_request_spec(cancel_spec);
     {
@@ -861,7 +828,7 @@ fn control_session_scratch_settled_on_error_and_cancel_keeping_pinned_weights() 
     assert_eq!(session.backend().resident_pinned_weight_count(), 1);
 
     // Follow-up healthy request on the same session succeeds cleanly.
-    session.set_request_spec(make_spec(3, 25.0, 1));
+    session.set_request_spec(make_spec(3, 1));
     {
         let mut host = SessionRequestHost::new(&mut session);
         let recovered = with_request(&mut host, |req| {

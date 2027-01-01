@@ -61,9 +61,7 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
         let budget = HardwareBudget {
             usable_vram_bytes: 128 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 10.0,
             steps: 1,
-            block_compute_ms_hint: 0.1,
         };
         let plan = compile_plan_for(&graph, &backend, &budget).unwrap();
         let inputs = std::collections::BTreeMap::from([(graph.inputs[0], 3f32.to_le_bytes().to_vec())]);

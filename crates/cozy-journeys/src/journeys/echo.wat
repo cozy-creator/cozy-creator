@@ -1,4 +1,4 @@
-;; `echo` answers its request and logs it; `spin` logs it and works on until it is stopped.
+;; `echo` answers its request and logs it; `long` works for half a minute or so before, and `spin` on until it is stopped.
 (component
   (import "cozy:package/host@0.3.0" (instance $host
     (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
@@ -25,14 +25,18 @@
     (import "host" "log" (func $log (param i32 i32 i32)))
     (func (export "invoke") (param $name i32) (param $name_len i32) (param $request i32) (param $request_len i32) (result i32)
       (local $x f64)
+      (local $left i64)
       (call $log (i32.const 1) (local.get $request) (local.get $request_len))
-      (if (i32.eq (i32.load8_u (local.get $name)) (i32.const 115)) ;; "s"
+      (if (i32.eq (i32.load8_u (local.get $name)) (i32.const 108)) (then (local.set $left (i64.const 175000000)))) ;; "l"
+      (if (i32.eq (i32.load8_u (local.get $name)) (i32.const 115)) (then (local.set $left (i64.const -1)))) ;; "s"
+      (if (i64.ne (local.get $left) (i64.const 0))
         (then
           (local.set $x (f64.const 2))
           (loop $on
-            (local.set $x (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt
-              (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (local.get $x))))))))))))))))))
-            (br_if $on (f64.gt (local.get $x) (f64.const 0))))))
+            (local.set $x (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (local.get $x))))))))))))))))))))))))))))))))))
+            (br_if $on (i64.ne (local.tee $left (i64.sub (local.get $left) (i64.const 1))) (i64.const 0))))))
+      ;; Used, so that no compiler leaves the work out.
+      (f64.store (i32.const 16) (local.get $x))
       (i32.store (i32.const 0) (i32.const 0))
       (i32.store (i32.const 4) (local.get $request))
       (i32.store (i32.const 8) (local.get $request_len))

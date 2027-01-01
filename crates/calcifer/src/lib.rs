@@ -405,6 +405,22 @@ fn heard_as(
     }
 }
 
+/// See [`Calcifer::hold`].
+pub(crate) struct Hold(tokio::task::JoinHandle<()>);
+
+impl Hold {
+    /// Its machine let go, or is gone.
+    pub(crate) fn over(&self) -> bool {
+        self.0.is_finished()
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Its thinking and its words so far, whole, from where a follower opening now begins (xs-209).
 fn spoken(live: &Live) -> Vec<Event> {
     let mut said: Vec<_> = live
@@ -2040,23 +2056,33 @@ impl Calcifer {
 
     /// Asks run `id`'s machine to cancel it, by the link its driver uses; what it answers is the driver's to record.
     async fn tell_cancel(self: &Arc<Self>, id: &RunId) {
-        let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) else { return };
-        let (Some(machine), true) = (row.machine.clone(), should_stop_at_machine(row.state)) else { return };
-        let machine = self.machine_name_now(&machine);
-        let Ok(Some(link)) = self.link(&machine) else { return };
-        if self.still_there(id.as_str()).is_err() { return; }
-        let project = match self.run_store(id.as_str()) {
-            Ok(store::RunStore::Project(store)) => Some(store.located()),
-            _ => None,
+        let Some((link, sent)) = self.at_its_machine(id).await else { return };
+        let _ = link.cancel(&sent).await;
+    }
+
+    /// Run `id`'s machine, by the link its driver uses, and what it's called there. None: it has none, or is over.
+    async fn at_its_machine(&self, id: &RunId) -> Option<(Link, store::Sent)> {
+        let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str())).ok()??;
+        let machine = self.machine_name_now(row.machine.as_ref().filter(|_| should_stop_at_machine(row.state))?);
+        let link = self.link(&machine).ok()??;
+        self.still_there(id.as_str()).ok()?;
+        let link = match self.run_store(id.as_str()) {
+            Ok(store::RunStore::Project(store)) => private_io::existing_run_link(&store.located(), &machine, &link).await.ok()?,
+            _ => link,
         };
-        let link = match project {
-            Some(project) => match private_io::existing_run_link(&project, &machine, &link).await {
-                Ok(link) => link,
-                Err(_) => return,
-            },
-            None => link,
-        };
-        let _ = link.cancel(&row.sent_id()).await;
+        Some((link, row.sent_id()))
+    }
+
+    /// Run `id`'s machine keeps the GPU of its project free for the next ask, as long as what this gives is there.
+    pub(crate) fn hold(self: &Arc<Self>, id: &RunId) -> Hold {
+        let (calcifer, id) = (self.clone(), id.clone());
+        Hold(tokio::spawn(async move {
+            let Some((link, sent)) = calcifer.at_its_machine(&id).await else { return };
+            drop(calcifer);
+            if let Ok(mut held) = link.hold(&sent).await {
+                while held.next().await.is_some() {}
+            }
+        }))
     }
 
     /// What a failed run of a package that says it needs another cozy than this one says of that (cl-978): where its module can't be used here

@@ -625,15 +625,6 @@ pub trait ExecBackend {
         short
     }
 
-    /// Calibrate `base` with any per-GPU measured cost feedback bound to this backend (`cr-431`).
-    fn calibrate_budget(
-        &self,
-        _fp: Option<GraphFingerprint>,
-        base: HardwareBudget,
-    ) -> HardwareBudget {
-        base
-    }
-
     fn begin_run_telemetry(&mut self) {}
     fn record_host_output_readback(&mut self, _bytes: u64) {}
 
@@ -2744,201 +2735,14 @@ impl ExecBackend for CpuRefBackend {
                 }
                 Ok(())
             }
-            OpKind::Moe {
-                experts,
-                top_k,
-                in_features,
-                hidden,
-                act,
-                router,
-                router_weight,
-                router_bias,
-                pick_bias,
-                expert_weights,
-                packed_experts,
-                shared_weights,
-                ..
-            } => {
-                use crate::exec::cuda_backend::{dequantize_ggml_row_f32_pub, ggml_cpu_row_bytes_pub};
-                use crate::exec::graph::{FfnAct, MoeExpertWeights};
-                let in_desc = input_descs[0];
-                let out_desc = output_descs[0];
-                let in_off = input_slices[0].1.offset as usize;
-                let out_off = output_slices[0].1.offset as usize;
-                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: e.to_string(),
-                })?;
-                let tokens = numel / (*in_features).max(1);
-                let rw_bytes = resolve_weight_slice(
-                    &self.pinned_weights,
-                    &self.staged_slots,
-                    router_weight,
-                    weight_slot,
-                )?;
-                let rw_dt = weight_dtype(router_weight)?;
-                let rb_pair = match router_bias {
-                    Some(b) => Some((
-                        resolve_weight_slice(
-                            &self.pinned_weights,
-                            &self.staged_slots,
-                            b,
-                            weight_slot,
-                        )?,
-                        weight_dtype(b)?,
-                    )),
-                    None => None,
-                };
-                let pick_bias = match pick_bias {
-                    Some(b) => {
-                        let bytes = resolve_weight_slice(&self.pinned_weights, &self.staged_slots, b, weight_slot)?;
-                        let dtype = weight_dtype(b)?;
-                        Some((0..*experts).map(|e| read_elem_f32(bytes, 0, e, dtype)).collect::<Result<Vec<_>, _>>()?)
-                    }
-                    None => None,
-                };
-                let dot_row = |w_ref: &crate::exec::graph::WeightRef,
-                               w_bytes: &[u8],
-                               row_idx: usize,
-                               cols: usize,
-                               x_vec: &[f32]|
-                 -> Result<f32, ExecError> {
-                    if w_ref.encoding.is_ggml() {
-                        let rb = ggml_cpu_row_bytes_pub(w_ref.encoding, cols)?;
-                        let start = row_idx * rb;
-                        let mut row_f32 = vec![0.0_f32; cols];
-                        dequantize_ggml_row_f32_pub(
-                            w_ref.encoding,
-                            &w_bytes[start..start + rb],
-                            cols,
-                            &mut row_f32,
-                        )?;
-                        let mut acc = 0.0_f32;
-                        for (k, &xv) in x_vec.iter().enumerate() {
-                            acc += xv * row_f32[k];
-                        }
-                        Ok(acc)
-                    } else {
-                        let w_dt = weight_dtype(w_ref)?;
-                        let w_row = row_idx * cols;
-                        let mut acc = 0.0_f32;
-                        for (k, &xv) in x_vec.iter().enumerate() {
-                            acc += xv * read_elem_f32(w_bytes, 0, w_row + k, w_dt)?;
-                        }
-                        Ok(acc)
-                    }
-                };
-                let run_ffn = |ew: &MoeExpertWeights,
-                               expert_offset: usize,
-                               x_tok: &[f32]|
-                 -> Result<Vec<f32>, ExecError> {
-                    let up_b = resolve_weight_slice(
-                        &self.pinned_weights,
-                        &self.staged_slots,
-                        &ew.up_proj,
-                        weight_slot,
-                    )?;
-                    let dn_b = resolve_weight_slice(
-                        &self.pinned_weights,
-                        &self.staged_slots,
-                        &ew.down_proj,
-                        weight_slot,
-                    )?;
-                    let gate_b = match &ew.gate_proj {
-                        Some(gw) => Some((
-                            gw,
-                            resolve_weight_slice(
-                                &self.pinned_weights,
-                                &self.staged_slots,
-                                gw,
-                                weight_slot,
-                            )?,
-                        )),
-                        None => None,
-                    };
-                    let mut mid = vec![0.0_f32; *hidden];
-                    let up_row_base = expert_offset * (*hidden);
-                    for h in 0..*hidden {
-                        let up_v = dot_row(&ew.up_proj, up_b, up_row_base + h, *in_features, x_tok)?;
-                        mid[h] = match act {
-                            FfnAct::SwiGlu => {
-                                let (gw, gb) = gate_b.ok_or_else(|| ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: "SwiGlu expert missing gate_proj".to_owned(),
-                                })?;
-                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
-                                (gv / (1.0_f32 + (-gv).exp())) * up_v
-                            }
-                            FfnAct::GeGlu => {
-                                let (gw, gb) = gate_b.ok_or_else(|| ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: "GeGlu expert missing gate_proj".to_owned(),
-                                })?;
-                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
-                                gelu_erf(gv) * up_v
-                            }
-                            FfnAct::Silu => up_v / (1.0_f32 + (-up_v).exp()),
-                            FfnAct::Gelu => {
-                                let k = (2.0_f32 / std::f32::consts::PI).sqrt();
-                                0.5_f32
-                                    * up_v
-                                    * (1.0_f32
-                                        + (k * (up_v + 0.044715_f32 * up_v * up_v * up_v)).tanh())
-                            }
-                            FfnAct::GeluErf => gelu_erf(up_v),
-                            FfnAct::Relu2 => {
-                                let r = up_v.max(0.0_f32);
-                                r * r
-                            }
-                        };
-                    }
-                    let mut out_tok = vec![0.0_f32; *in_features];
-                    let dn_row_base = expert_offset * (*in_features);
-                    for (o, dst) in out_tok.iter_mut().enumerate() {
-                        *dst = dot_row(&ew.down_proj, dn_b, dn_row_base + o, *hidden, &mid)?;
-                    }
-                    Ok(out_tok)
-                };
-
-                let mut x_tok = vec![0.0_f32; *in_features];
-                let mut logits = vec![0.0_f32; *experts];
-                let mut out_all = vec![0.0_f32; tokens * *in_features];
-                for t in 0..tokens {
-                    let base = t * *in_features;
-                    for (k, dst) in x_tok.iter_mut().enumerate() {
-                        *dst = read_elem_f32(&self.arena, in_off, base + k, in_desc.dtype)?;
-                    }
-                    for e in 0..*experts {
-                        let mut acc = match rb_pair {
-                            Some((bb, bdt)) => read_elem_f32(bb, 0, e, bdt)?,
-                            None => 0.0_f32,
-                        };
-                        let w_row = e * *in_features;
-                        for (k, &xv) in x_tok.iter().enumerate() {
-                            acc += xv * read_elem_f32(rw_bytes, 0, w_row + k, rw_dt)?;
-                        }
-                        logits[e] = acc;
-                    }
-                    let chosen = router.picks(&logits, pick_bias.as_deref(), *top_k);
-                    let acc_slice = &mut out_all[base..base + *in_features];
-                    for &(e, w) in &chosen {
-                        let e_out = match packed_experts {
-                            Some(pe) => run_ffn(pe, e, &x_tok)?,
-                            None => run_ffn(&expert_weights[e], 0, &x_tok)?,
-                        };
-                        for (dst, &v) in acc_slice.iter_mut().zip(e_out.iter()) {
-                            *dst += w * v;
-                        }
-                    }
-                    for sw in shared_weights {
-                        let s_out = run_ffn(sw, 0, &x_tok)?;
-                        for (dst, &v) in acc_slice.iter_mut().zip(s_out.iter()) {
-                            *dst += v;
-                        }
-                    }
-                }
-                for (i, &val) in out_all.iter().enumerate() {
-                    write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, val)?;
+            OpKind::Moe { .. } => {
+                let (x, out) = (input_descs[0], output_descs[0]);
+                let (from, to) = (input_slices[0].1.offset as usize, output_slices[0].1.offset as usize);
+                let numel = x.numel().map_err(|e| ExecError::Backend { context: node.name.clone(), detail: e.to_string() })?;
+                let x = (0..numel).map(|i| read_elem_f32(&self.arena, from, i, x.dtype)).collect::<Result<Vec<_>, _>>()?;
+                let sums = crate::exec::moe_ref::moe(&node.op, &node.name, &x, |w| resolve_weight_slice(&self.pinned_weights, &self.staged_slots, w, weight_slot))?;
+                for (i, sum) in sums.into_iter().enumerate() {
+                    write_elem_f32(&mut self.arena, to, i, out.dtype, sum)?;
                 }
                 Ok(())
             }
@@ -3351,9 +3155,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1024 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).expect("plan 1P");
         let plan = ladder.primary().expect("tier 0");
@@ -3420,9 +3222,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
         let plan = ladder.primary().unwrap();
@@ -3461,9 +3261,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
         let base_plan = ladder.primary().unwrap().clone();
@@ -3653,9 +3451,7 @@ mod tests {
         let budget_32g = HardwareBudget {
             usable_vram_bytes: 32 * GIB,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 20,
-            block_compute_ms_hint: 15.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_32g).expect("plan 50-block");
         let primary = ladder.primary().expect("primary tier");
@@ -3711,16 +3507,13 @@ mod tests {
         let budget_80g = HardwareBudget {
             usable_vram_bytes: 80 * GIB,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 20,
-            block_compute_ms_hint: 15.0,
         };
         let ladder_80g = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_80g).unwrap();
         let full = ladder_80g.primary().unwrap();
         assert_eq!(full.residency_mode, ResidencyMode::FullResident);
         assert_eq!(full.bytes_moved_per_step, 0);
         assert_eq!(full.warm_request_bytes_moved, 0);
-        assert_eq!(full.estimated_transfer_stall_ms, 0.0);
         verify_schedule(&graph, full).expect("FullResident schedule must verify");
     }
 
@@ -3778,9 +3571,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 256 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 4,
-            block_compute_ms_hint: 5.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
         assert_eq!(ladder.primary().unwrap().residency_mode, ResidencyMode::FullResident);
@@ -3884,9 +3675,7 @@ mod tests {
         let cap_6g = HardwareBudget {
             usable_vram_bytes: 24 * GIB,
             vram_cap_bytes: Some(6 * GIB),
-            pcie_h2d_gbps: 25.0,
             steps: 10,
-            block_compute_ms_hint: 10.0,
         };
         let err = compile_plan_ladder(&graph, ExecTarget::CpuRef, &cap_6g)
             .expect_err("7 GiB single block under 6 GiB cap must be refused upfront");
@@ -4099,9 +3888,7 @@ mod tests {
         let direct_budget = HardwareBudget {
             usable_vram_bytes: 1024 * 1024 * 1024,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         let direct_ladder = plan_residency_ladder(&graph, &arena, &direct_budget).unwrap();
         assert_eq!(direct_ladder.primary().unwrap().graph_fingerprint, graph.fingerprint);
@@ -4130,9 +3917,7 @@ mod tests {
             let budget = HardwareBudget {
                 usable_vram_bytes: arena.vmm_window_bytes + weights_mib * MIB,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 4,
-                block_compute_ms_hint: 5.0,
             };
             let ladder = plan_residency_ladder(&graph, &arena, &budget).unwrap();
             let plan = ladder.primary().unwrap();
@@ -4237,9 +4022,7 @@ mod tests {
         let budget_22m_weights = HardwareBudget {
             usable_vram_bytes: arena_vmm + 22 * MIB,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 4,
-            block_compute_ms_hint: 5.0,
         };
         let ladder_22 = plan_residency_ladder(&graph, &arena, &budget_22m_weights)
             .expect("22 MiB weight window must admit PartialResidentPin(k=2)");
@@ -4269,9 +4052,7 @@ mod tests {
         let budget_32m_weights = HardwareBudget {
             usable_vram_bytes: arena_vmm + 32 * MIB,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 4,
-            block_compute_ms_hint: 5.0,
         };
         let ladder_32 = plan_residency_ladder(&graph, &arena, &budget_32m_weights)
             .expect("32 MiB weight window must plan FullResident");
@@ -4333,9 +4114,7 @@ mod tests {
         let budget_4m = HardwareBudget {
             usable_vram_bytes: 4 * MIB,
             vram_cap_bytes: Some(4 * MIB),
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_4m)
             .expect("4 MiB grant must compile a physically-tiled 4-stripe plan");
@@ -4390,9 +4169,7 @@ mod tests {
         let budget_2m = HardwareBudget {
             usable_vram_bytes: 2 * MIB,
             vram_cap_bytes: Some(2 * MIB),
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         let err_2m = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget_2m)
             .expect_err("2 MiB cap below 4-stripe 4 MiB floor must refuse upfront");
@@ -4450,9 +4227,7 @@ mod tests {
             &HardwareBudget {
                 usable_vram_bytes: 64 * MIB,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 1,
-                block_compute_ms_hint: 5.0,
             },
         )
         .unwrap();
@@ -4519,9 +4294,7 @@ mod tests {
             &HardwareBudget {
                 usable_vram_bytes: 64 * MIB,
                 vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
                 steps: 1,
-                block_compute_ms_hint: 5.0,
             },
         )
         .unwrap();
@@ -4603,9 +4376,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 * MIB,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 5.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
         let base_plan = ladder.primary().unwrap().clone();
@@ -4862,9 +4633,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
         let xs: Vec<f32> = cases.iter().map(|c| c.0).collect();
@@ -5040,9 +4809,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
         let mut probe = CaptureProbeBackend { lacks: true, ..Default::default() };
@@ -5064,9 +4831,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 64 << 20,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
         let host_in = f32_to_bytes(&[1.0, 2.0, 3.0, 4.0]);
@@ -5152,9 +4917,7 @@ mod tests {
         let budget_80g = HardwareBudget {
             usable_vram_bytes: 80 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 8,
-            block_compute_ms_hint: 1.0,
         };
         let budget_24g = HardwareBudget {
             usable_vram_bytes: 24 << 30,

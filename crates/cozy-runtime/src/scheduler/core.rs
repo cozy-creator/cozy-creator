@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 use api::estimate::{Scaling, sanitize_ulysses_degrees};
-use executor_api::{AttemptId, JobId, PhysicalGpuId, ResidencyTier, StagePhase};
+use executor_api::{AttemptId, JobId, PhysicalGpuId, ResidencyTier, ScopeId, StagePhase};
 use serde::{Deserialize, Serialize};
 
 use super::allocate::{
@@ -297,6 +297,9 @@ pub struct Core {
     /// Active lease ID currently draining via cooperative `Resize(W -> 0)` yield.
     #[serde(default)]
     pub(super) external_lease_yielding: Option<String>,
+    /// The open holds (`Event::HoldOpened`), each with the GPU that the last job of its scope ended on.
+    #[serde(default)]
+    holds: BTreeMap<u64, (ScopeId, Option<PhysicalGpuId>)>,
 }
 
 struct Fnv64(u64);
@@ -819,7 +822,7 @@ impl Core {
             .map(|(gpu, r)| {
                 let tier2_yield_eta_ms = match &r.state {
                     GpuState::Busy { job_id, phase, yielding: false, .. }
-                        if phase.is_yieldable() =>
+                        if !phase.is_peak() =>
                     {
                         self.running.get(job_id).and_then(|run| {
                             if run.spec.priority == Priority::Interactive
@@ -1265,8 +1268,22 @@ impl Core {
                     cmds.push(Command::FailJob { job_id, reason: "its GPU worker ended as it paused".into() });
                 }
             }
+            Event::HoldOpened { hold, scope } => {
+                self.holds.insert(hold, (scope, None));
+            }
+            Event::HoldClosed { hold } => {
+                if self.holds.remove(&hold).is_some_and(|(_, kept)| kept.is_some()) {
+                    self.pump_all(at, &mut cmds);
+                }
+            }
             Event::JobFinished { job_id, ok, detail } => {
                 if let Some(run) = self.running.remove(&job_id) {
+                    // Anyone less urgent would be barred from the GPU they keep.
+                    if ok && run.spec.priority == Priority::Interactive {
+                        for (_, kept) in self.holds.values_mut().filter(|(scope, _)| *scope == run.spec.scope_id) {
+                            *kept = run.gang_gpus.first().cloned();
+                        }
+                    }
                     if let Some(sp) = self.parent_suspended.remove(&job_id) {
                         if sp.waiting_reacquire {
                             cmds.push(Command::ParentGpuReacquireFailed {
@@ -1588,6 +1605,7 @@ impl Core {
                     .is_some_and(|l| l.lease_id == lease_id)
                 {
                     self.external_lease_yielding = Some(lease_id);
+                    self.holds.values_mut().for_each(|(_, kept)| *kept = None);
                     // Drain/abort any pending or in-flight NCCL comm bootstraps so a late
                     // `NcclUniqueIdMinted` / `NcclCommReady` cannot dispatch onto a yielding lease (`P0-2`).
                     // Not those of a job that a running one waits for.
@@ -1703,6 +1721,7 @@ impl Core {
                     .is_some_and(|l| l.lease_id == lease_id)
                 {
                     self.external_lease = None;
+                    self.holds.values_mut().for_each(|(_, kept)| *kept = None);
                 }
                 if self.external_lease_yielding.as_deref() == Some(lease_id.as_str()) {
                     self.external_lease_yielding = None;
@@ -3134,13 +3153,11 @@ impl Core {
             state: JobRunState::Running {
                 current_gpus: run.gang_gpus.clone(),
                 phase,
-                started_at: run.started_at,
                 yielding,
                 yielding_expand_target: run.yielding_expand_target.clone(),
                 step_ms: r0.and_then(|r| r.last_step_ms),
                 remaining_ms: r0.and_then(|r| r.remaining_ms),
                 completed_steps: run.completed_steps,
-                steps_in_current_attempt: run.steps_in_current_attempt,
                 yieldable,
             },
         }
@@ -3357,6 +3374,7 @@ impl Core {
             max_coalesce_batch: MAX_COALESCE_BATCH,
             max_starve_skips: MAX_STARVE_SKIPS,
             max_starve_age_ms: MAX_STARVE_AGE_MS,
+            kept: self.holds.values().filter_map(|(_, kept)| kept.clone()).collect(),
         };
         (gpu_slots, jobs, alloc_ctx)
     }
@@ -3641,7 +3659,7 @@ mod tests {
             (c.pauses().contains(&(JobId(2), JobId(1))), c.is_job_yielding(JobId(1)))
         };
         use {Priority::{Interactive, Normal}, StagePhase::{Denoise, Encode, PeakDecode}};
-        assert_eq!(pauses(true, Encode, 30_000, Interactive), (true, false), "at a step to come");
+        assert_eq!(pauses(true, Encode, 30_000, Interactive), (true, true), "at a step to come");
         assert_eq!(pauses(true, Denoise, 27_000, Interactive), (true, true));
         assert_eq!(pauses(true, Denoise, 27_000, Normal), (false, false));
         assert_eq!(pauses(true, Denoise, 3_000, Interactive), (false, false));
@@ -3937,6 +3955,145 @@ mod tests {
     }
     fn paused(id: u64) -> Event {
         Event::JobPaused { job_id: JobId(id), state_bytes: 20 << 20, next_step: 2, total_steps: 20 }
+    }
+
+    /// A render that has told of no step yet, and one that just goes on again, are asked at once: each does a step before it looks, and the ask
+    /// waits for that one alone (cl-1950).
+    #[test]
+    fn a_render_is_asked_to_pause_before_it_tells_of_a_step() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 128);
+        let asked = |cmds: &[Command]| cmds.iter().any(|cmd| matches!(cmd, Command::YieldWorkerJob { job_id: JobId(1), .. }));
+        let ended = |id: u64| Event::JobFinished { job_id: JobId(id), ok: true, detail: String::new() };
+        let _ = c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(8), ..job(1, Priority::Normal, "minimax-h3", vec![1]) }));
+        assert!(asked(&c.apply(Tick(20), Event::SubmitJob(job(2, Priority::Interactive, "qwen4", vec![1])))));
+        assert_eq!(dispatched(&c.apply(Tick(49_000), paused(1))), vec![JobId(2)]);
+        assert_eq!(dispatched(&c.apply(Tick(50_000), ended(2))), vec![JobId(1)]);
+        assert!(asked(&c.apply(Tick(50_200), Event::SubmitJob(job(3, Priority::Interactive, "qwen4", vec![1])))));
+        // Its film is being made of the last step: that isn't stopped.
+        let _ = c.apply(Tick(99_000), paused(1));
+        let _ = c.apply(Tick(100_000), ended(3));
+        let _ = c.apply(Tick(100_100), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::PeakDecode, step_ms: None, remaining_ms: None });
+        assert!(!asked(&c.apply(Tick(100_200), Event::SubmitJob(job(4, Priority::Interactive, "qwen4", vec![1])))));
+    }
+
+    /// A picture of 12 s in all has maybe 7 s of steps: it's asked only once those are known to be more (cl-1950).
+    #[test]
+    fn a_short_render_is_asked_to_pause_only_once_its_steps_are_known() {
+        let asked = |cmds: &[Command]| cmds.iter().any(|cmd| matches!(cmd, Command::YieldWorkerJob { job_id: JobId(1), .. }));
+        for (whole_ms, steps_ms, at_once, later) in [(Some(12_000), 7_000, false, false), (Some(15_000), 11_000, false, true), (Some(16_000), 11_000, true, false), (None, 11_000, true, false)] {
+            let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 128);
+            let _ = c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(40), estimated_one_gpu_ms: whole_ms, ..job(1, Priority::Normal, "qwen-image-2", vec![1]) }));
+            assert_eq!(asked(&c.apply(Tick(20), Event::SubmitJob(job(2, Priority::Interactive, "qwen4", vec![1])))), at_once, "{whole_ms:?} in all");
+            let step = Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(steps_ms / 40), remaining_ms: Some(steps_ms) };
+            assert_eq!(asked(&c.apply(Tick(3_000), step)), later, "{whole_ms:?} in all, {steps_ms} ms of steps");
+        }
+    }
+
+    /// An ask of somebody whose project is scope 7.
+    fn ask(id: u64) -> JobSpec {
+        JobSpec { scope_id: ScopeId(7), ..job(id, Priority::Interactive, "qwen4", vec![1]) }
+    }
+    fn hold(open: bool) -> Event {
+        if open { Event::HoldOpened { hold: 1, scope: ScopeId(7) } } else { Event::HoldClosed { hold: 1 } }
+    }
+    fn ended(id: u64, ok: bool) -> Event {
+        Event::JobFinished { job_id: JobId(id), ok, detail: String::new() }
+    }
+    /// Render 1 is paused for ask 2 of an open hold.
+    fn paused_for_a_message(render: JobSpec) -> Core {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 128);
+        let _ = c.apply(Tick(2), Event::FilesRoom { bytes: 24 * GIB });
+        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(20), ..render }))), [JobId(1)]);
+        let step = Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(5_000), remaining_ms: Some(90_000) };
+        let _ = c.apply(Tick(5_010), step);
+        assert!(c.apply(Tick(5_020), hold(true)).is_empty());
+        assert!(c.apply(Tick(5_030), Event::SubmitJob(ask(2))).iter().any(|cmd| matches!(cmd, Command::YieldWorkerJob { job_id: JobId(1), .. })));
+        assert_eq!(dispatched(&c.apply(Tick(10_010), paused(1))), [JobId(2)]);
+        c
+    }
+
+    #[test]
+    fn a_render_is_paused_once_for_all_the_asks_of_a_message() {
+        let mut c = paused_for_a_message(job(1, Priority::Normal, "minimax-h3", vec![1]));
+        for next in 3..8 {
+            let at = 10_000 * next;
+            assert_eq!(dispatched(&c.apply(Tick(at), ended(next - 1, true))), [], "before ask {next}");
+            assert_eq!(dispatched(&c.apply(Tick(at + 200), Event::SubmitJob(ask(next)))), [JobId(next)]);
+        }
+        assert_eq!(dispatched(&c.apply(Tick(90_000), ended(7, true))), []);
+        assert_eq!(dispatched(&c.apply(Tick(90_100), hold(false))), [JobId(1)]);
+    }
+
+    /// Whatever ends a message, or keeps its next ask from starting, the render goes on.
+    #[test]
+    fn a_render_never_stays_paused_for_an_ask_that_does_not_come() {
+        let render = || job(1, Priority::Normal, "minimax-h3", vec![1]);
+        let mut c = paused_for_a_message(render());
+        assert_eq!(dispatched(&c.apply(Tick(20_000), ended(2, false))), [JobId(1)], "the ask failed");
+
+        let mut c = paused_for_a_message(render());
+        assert_eq!(dispatched(&c.apply(Tick(11_000), hold(false))), [], "the ask itself goes on");
+        assert_eq!(dispatched(&c.apply(Tick(20_000), ended(2, true))), [JobId(1)], "the caller has gone");
+
+        let mut c = paused_for_a_message(render());
+        let _ = c.apply(Tick(20_000), ended(2, true));
+        assert_eq!(dispatched(&c.apply(Tick(20_100), hold(false))), [JobId(1)]);
+        assert_eq!(dispatched(&c.apply(Tick(20_200), Event::SubmitJob(ask(3)))), [], "an ask on its way as the hold ended waits as any does");
+
+        let mut c = paused_for_a_message(JobSpec { files_bytes: 20 * GIB, ..render() });
+        let _ = c.apply(Tick(20_000), ended(2, true));
+        let next = c.apply(Tick(20_200), Event::SubmitJob(JobSpec { files_bytes: 10 * GIB, ..ask(3) }));
+        assert_eq!(dispatched(&next), [JobId(1)], "the ask needs what the render holds");
+    }
+
+    #[test]
+    fn a_card_is_kept_for_its_own_project_and_taken_by_any_other_ask_meanwhile() {
+        let render = || job(1, Priority::Normal, "minimax-h3", vec![1]);
+        let of_another = |id| JobSpec { scope_id: ScopeId(8), ..ask(id) };
+        let mut c = paused_for_a_message(render());
+        let _ = c.apply(Tick(20_000), ended(2, true));
+        assert_eq!(dispatched(&c.apply(Tick(20_100), Event::SubmitJob(of_another(3)))), [JobId(3)]);
+        assert_eq!(dispatched(&c.apply(Tick(21_000), ended(3, true))), [], "it's still kept");
+        // Somebody else's computer asks as `Normal` (`Keys::trusts`), a chat's question too.
+        let guest = JobSpec { priority: Priority::Normal, ..of_another(4) };
+        assert_eq!(dispatched(&c.apply(Tick(21_050), Event::SubmitJob(guest))), [], "it waits like a render, until the message is through");
+        assert_eq!(dispatched(&c.apply(Tick(21_100), hold(false))), [JobId(1)]);
+        assert_eq!(dispatched(&c.apply(Tick(90_000), ended(1, true))), [JobId(4)]);
+    }
+
+    #[test]
+    fn only_an_interactive_ask_keeps_a_card() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 128);
+        let _ = c.apply(Tick(5), hold(true));
+        let _ = c.apply(Tick(10), Event::SubmitJob(JobSpec { priority: Priority::Normal, ..ask(2) }));
+        assert_eq!(dispatched(&c.apply(Tick(20), Event::SubmitJob(job(1, Priority::Normal, "minimax-h3", vec![1])))), []);
+        assert_eq!(dispatched(&c.apply(Tick(10_000), ended(2, true))), [JobId(1)]);
+    }
+
+    /// Of two cards the render has one meanwhile, and takes the other back when the message is through.
+    #[test]
+    fn a_render_over_two_cards_goes_on_with_one_for_a_message() {
+        let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
+        let two = c.apply(Tick(10), Event::SubmitJob(JobSpec { total_steps: Some(20), ..job(1, Priority::Normal, "minimax-h3", vec![1, 2]) }));
+        let _ = finish_comm(&mut c, 11, &two);
+        let step = |at: u64| (Tick(at), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(5_000), remaining_ms: Some(90_000) });
+        let spreads = |cmds: &[Command]| cmds.iter().any(|cmd| matches!(cmd, Command::YieldWorkerJob { job_id: JobId(1), .. }));
+        let (at, event) = step(5_010);
+        let _ = c.apply(at, event);
+        let _ = c.apply(Tick(5_020), hold(true));
+        assert!(spreads(&c.apply(Tick(5_030), Event::SubmitJob(ask(2)))));
+        let mut started = dispatched(&c.apply(Tick(10_010), paused(1)));
+        started.sort();
+        assert_eq!(started, [JobId(1), JobId(2)]);
+        for next in 3..6 {
+            let at = 10_000 * next;
+            assert!(!spreads(&c.apply(Tick(at), ended(next - 1, true))), "before ask {next}");
+            let (when, event) = step(at + 100);
+            assert!(!spreads(&c.apply(when, event)));
+            assert_eq!(dispatched(&c.apply(Tick(at + 200), Event::SubmitJob(ask(next)))), [JobId(next)]);
+        }
+        assert!(!spreads(&c.apply(Tick(60_000), ended(5, true))));
+        assert!(spreads(&c.apply(Tick(60_100), hold(false))));
     }
 
     /// A job that needs both cards is sent before the render has spread, and after it a picture whose model no card holds: the render
@@ -4627,7 +4784,7 @@ mod tests {
             let prio = if i < 5 { Priority::Batch } else { Priority::Normal };
             assert!(c.apply(Tick(20 + i), Event::SubmitJob(job(10 + i, prio, "bg-img", vec![1]))).is_empty());
         }
-        assert!(c.apply(Tick(70), Event::SubmitJob(job(100, Priority::Interactive, "int", vec![1]))).is_empty());
+        assert_eq!(dispatched(&c.apply(Tick(70), Event::SubmitJob(job(100, Priority::Interactive, "int", vec![1])))), vec![]);
         assert_eq!(dispatched(&c.apply(Tick(80), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() })), vec![JobId(100)]);
 
         // Hang 1: oversized grandchild of parked parent fails cleanly.

@@ -252,8 +252,8 @@ include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
-const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 225);
-const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 225);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 224);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 224);
 const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
@@ -1135,10 +1135,11 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
-    pub fn has_moe_grouped_gemm_swiglu(&self) -> bool {
-        self.elementwise
-            .as_ref()
-            .is_some_and(|e| e.moe_grouped_gemm_swiglu_bf16.is_some())
+    pub fn has_moe_gemm_int8(&self) -> bool {
+        self.quant.moe_sort_picks_workspace_bytes.is_some()
+            && self.quant.moe_sort_picks.is_some()
+            && self.quant.moe_gate_up_int8_mma.is_some()
+            && self.quant.moe_down_int8_mma.is_some()
     }
 
     #[inline]
@@ -1341,13 +1342,6 @@ impl KernelSidecarBundle {
         self.cudnn
             .as_ref()
             .is_some_and(|c| c.sdpa_causal_bf16.is_some())
-    }
-
-    #[inline]
-    pub fn has_moe_ops(&self) -> bool {
-        self.elementwise
-            .as_ref()
-            .is_some_and(|e| e.gather_rows_bf16.is_some() && e.moe_combine_bf16.is_some())
     }
 
     #[inline]
@@ -1622,7 +1616,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
     fn generated_kernel_table_and_abi_structs_match_v4_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 4);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 225);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 224);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + size_of::<*const StrassenKernelManifest>()

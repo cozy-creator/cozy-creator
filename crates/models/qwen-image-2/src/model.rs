@@ -570,9 +570,7 @@ mod plan_tests {
         let budget = HardwareBudget {
             usable_vram_bytes: room,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let mut choices = select_kernels_for_graph(graph, ExecTarget::Sm120).unwrap();
         // The rows of a linear layer quantized to INT8.
@@ -846,9 +844,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 2 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
             let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20))

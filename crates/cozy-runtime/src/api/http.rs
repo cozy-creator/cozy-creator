@@ -144,6 +144,7 @@ fn routes() -> Router<Machine> {
         .route(path::RUNS, post(update).layer(DefaultBodyLimit::max(16 << 20)).get(list))
         .route(path::RUNS_BATCH, post(submit).layer(DefaultBodyLimit::max(64 << 20)))
         .route(path::EVENTS, get(events))
+        .route(path::HOLD, get(hold))
         .route(path::CANCEL, post(cancel))
         .route(path::RUN_ARTIFACTS, delete(delete_run_artifacts))
         .route(path::ARTIFACTS_LEASE, post(lease_artifact))
@@ -1069,6 +1070,15 @@ async fn events(
     .await?;
     let events = received(events);
     Ok(sse(m.authority(&caller), followed(&m.identity, events.map(|e| e.and_then(|e| run_event(&e))))))
+}
+
+/// `GET /v1/runs/{id}/hold`: a stream without events that keeps the GPU of the run's project free for its next ask, until it's closed.
+async fn hold(State(m): State<Machine>, Path(id): Path<String>, headers: HeaderMap) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.run(&id, None)?;
+    let vault_scope = m.require_run_scope_unlocked(&caller, &id)?;
+    let held = crate::sealed_vault::in_optional_scope(vault_scope, super::machine_runs::hold(m.runs.clone(), caller.actor, id)).await?;
+    Ok(sse(m.authority(&caller), held))
 }
 
 /// What `receiver` receives, as a stream.

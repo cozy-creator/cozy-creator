@@ -27,6 +27,17 @@ fn visible(grant: &Grant, event: &mut v1::RunEvent) -> bool {
     }
 }
 
+/// Says nothing: the hold on run `id`'s GPU lasts as long as somebody has this open (`path::HOLD`). It ends at once if there's none to hold.
+pub(crate) async fn hold<T>(runs: Arc<Runs>, actor: VerifiedActor, id: String) -> Result<impl futures_util::Stream<Item = T> + Send + 'static, Error> {
+    let hold = blocking(&runs, move |runs| runs.hold(actor, &id)).await?;
+    Ok(futures_util::stream::poll_fn(move |_| {
+        match &hold {
+            Some(_) => std::task::Poll::Pending,
+            None => std::task::Poll::Ready(None),
+        }
+    }))
+}
+
 /// A run's log after `cursor`, its current state first, until its outcome or the caller leaves;
 /// it holds no admission. An output-limited grant (`limit`) sees only what [`visible`] keeps.
 pub(crate) async fn follow(

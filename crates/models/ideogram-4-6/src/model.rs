@@ -866,9 +866,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
             steps: 1,
-            block_compute_ms_hint: 1.0,
         };
         let ladder =
             compile_plan_ladder_prepared(graph, ExecTarget::CpuRef, &budget, |_, _| Ok(1 << 20))
@@ -1165,9 +1163,7 @@ mod tests {
         let budget = HardwareBudget {
             usable_vram_bytes: six_gib,
             vram_cap_bytes: Some(six_gib),
-            pcie_h2d_gbps: 25.0,
             steps: 12,
-            block_compute_ms_hint: 10.0,
         };
         // 4 MP output (2048x2048 -> 16384 tokens) + 512 text + 4 MP 4x4 ref (4096 tokens) = 20992 seq.
         let (cond_len, num_img) = (512 + 4096, 16384);
