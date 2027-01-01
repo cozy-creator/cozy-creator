@@ -30,7 +30,7 @@ fn main() {
         let flat = TensorDesc::contiguous(vec![1, rows, WIDE], DType::Bf16);
         let split = TensorDesc::contiguous(vec![1, rows, HEADS, 128], DType::Bf16);
         let streams = TensorDesc::contiguous(vec![rows, 4, WIDE], DType::Bf16);
-        for what in ["linears", "attention in 8 bits", "attention in 16 bits", "norms", "streams"] {
+        for what in ["linears", "attention in 8 bits", "norms", "streams"] {
             let inputs: Vec<(&str, TensorDesc)> = match what {
                 "linears" | "norms" => vec![("x", flat.clone())],
                 "streams" => vec![("x", streams.clone()), ("gate", TensorDesc::contiguous(vec![rows, 4], DType::F32)), ("mix", TensorDesc::contiguous(vec![rows, 4, 4], DType::F32))],

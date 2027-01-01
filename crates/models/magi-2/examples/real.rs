@@ -86,7 +86,8 @@ fn main() {
             }
             let named: Vec<(&str, TensorDesc)> = inputs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
             for (way, approx) in [("8 bits", Approx::Int8Dense), ("16 bits", Approx::Exact)] {
-                if at > 0 && way == "16 bits" {
+                // The path for 16 bits is the slow one for any mask: minutes a step.
+                if way == "16 bits" && std::env::var_os("HALF").is_none() {
                     continue;
                 }
                 let graph = Ops::record_multi(&named, weights.as_ref(), |ops, v| {
