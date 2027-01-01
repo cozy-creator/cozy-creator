@@ -2595,8 +2595,8 @@ mod tests {
         let inputs = [("q", half(8)), ("k", half(2)), ("v", half(2)), ("sinks", TensorDesc::contiguous(vec![8], DType::F32))];
         let int8 = Attn { approx: Approx::Int8Dense, ..Attn::new(8, 2, 128) };
         let graph = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| ops.attention_with_sinks(x[0], (x[1], x[2]), x[3], &int8)).unwrap();
-        let chosen: Vec<_> = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap().iter().map(|k| k.kernel_id).collect();
-        assert!(chosen.contains(&"cuda_backend::int8_attention_key_bias"), "{chosen:?}");
+        let chosen = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
+        assert!(chosen.iter().any(|k| k.kernel_id == "cuda_backend::int8_attention_key_bias"), "{chosen:?}");
     }
 
     /// Against the formula as MAGI-2's own code has it: the softmax's result, times the part of the weights that the sink leaves.
