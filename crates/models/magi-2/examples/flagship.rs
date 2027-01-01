@@ -88,7 +88,10 @@ fn main() {
             ];
             let named: Vec<(&str, TensorDesc)> = inputs.iter().map(|(n, d, _)| (*n, d.clone())).collect();
             let names = std::cell::RefCell::new(Vec::new());
-            let look = film.join("../inside-truth.safetensors").exists();
+            // DUMP=<file>: what each layer's parts are. BESIDE=<file>: beside those of another run.
+            let (dump, beside) = (std::env::var("DUMP").ok(), std::env::var("BESIDE").ok());
+            let look = film.join("../inside-truth.safetensors").exists() || dump.is_some() || beside.is_some();
+            let truth_there = film.join("../inside-truth.safetensors").exists();
             let graph = Ops::record_multi(&named, weights.as_ref(), |ops, v| {
                 let inside = std::cell::RefCell::new(Vec::new());
                 let asked = std::cell::Cell::new(0);
@@ -162,7 +165,25 @@ fn main() {
                 }
             }
             println!("{line}");
-            if look {
+            let all = |i: usize| floats(&out[&graph.outputs[2 + i]]);
+            if let Some(to) = &dump {
+                let mut file = std::io::BufWriter::new(std::fs::File::create(to).unwrap());
+                (0..names.borrow().len()).for_each(|i| std::io::Write::write_all(&mut file, &bytes(&all(i))).unwrap());
+            }
+            if let Some(from) = &beside {
+                let other = floats(&std::fs::read(from).unwrap());
+                let mut start = 0;
+                for (i, name) in names.borrow().iter().enumerate() {
+                    let ours = all(i);
+                    let theirs = &other[start..start + ours.len()];
+                    start += ours.len();
+                    let off = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / b.iter().map(|b| b * b).sum::<f32>().max(1e-30)).sqrt() * 100.0;
+                    let (rows, each) = (rows.by_kind(), ours.len() / rows.total());
+                    let (v, a) = (rows[0] * each, (rows[0] + rows[1]) * each);
+                    println!("BESIDE {name}: {:.2} % (picture {:.2}, sound {:.2}, text {:.2})", off(&ours, theirs), off(&ours[..v], &theirs[..v]), off(&ours[v..a], &theirs[v..a]), off(&ours[a..], &theirs[a..]));
+                }
+            }
+            if truth_there {
                 let (truth, theirs) = (read(&film.join("../inside-truth.safetensors")), read(&film.join("../inside-16.safetensors")));
                 for (i, name) in names.borrow().iter().enumerate() {
                     let ours = floats(&out[&graph.outputs[2 + i]]);

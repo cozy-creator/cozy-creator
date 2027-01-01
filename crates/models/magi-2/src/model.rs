@@ -224,6 +224,11 @@ pub fn transformer<'g>(
         streams = ops.block(layer, "block.merges", |b| {
             each(branches, |i, branch| {
                 let (read, [beside, _]) = &waiting[i];
+                if i == 0 {
+                    note(format!("beside_{layer:02}"), *beside);
+                    note(format!("split_{layer:02}"), waiting[i].1[1]);
+                    note(format!("experts_{layer:02}"), b.concat(&heads[i], 2)?);
+                }
                 let made = b.linear("merge_linear", b.concat(&heads[i], 2)?, c.width)?;
                 let made = b.add(made, *beside)?;
                 note(format!("mlp_{layer:02}"), made);
