@@ -126,7 +126,7 @@ pub fn joins(held: &mut Value, one: &Value) {
 
 /// Each file among `prompt`'s references once, as a picture sent twice only costs its model time (Paul, 2027-01-01). Every name of it means the
 /// one that's left. Words that count the pictures themselves are for the order given, so that request stays as it is.
-fn attach_once(spec: &PromptSpec, prompt: &mut Value, content: &dyn Fn(&str) -> String) {
+pub fn attach_once(spec: &PromptSpec, prompt: &mut Value, content: &dyn Fn(&str) -> String) {
     let all = references(prompt);
     let (mut kept, mut place): (Vec<Value>, Vec<usize>) = (vec![], vec![]);
     for one in all.iter().filter(|_| by_number(spec)) {

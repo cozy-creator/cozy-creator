@@ -1523,6 +1523,7 @@ impl<'a> Binder<'a> {
             (Type::Prompt(spec), Value::Object(_)) => {
                 let mut whole = value.clone();
                 labels::respell(&mut whole);
+                labels::attach_once(spec, &mut whole, &str::to_owned);
                 if !spec.labels.is_empty() {
                     for inner in labels::label(spec, &self.call.callable.request, &self.request(), &mut whole) {
                         graph::mention(&inner).iter().for_each(|mention| self.record_edit_target(mention, &inner));
@@ -3810,6 +3811,18 @@ mod tests {
             }
         }
         assert_eq!(sent("orbit", "orbit", "<hero>, and <hero_copy>").1, [hash('c')]);
+        // A prompt that brings its own files, as from the command line.
+        let klein = api::builtins::find("flux.3-klein").unwrap();
+        let interface = klein.interface();
+        let callable = interface.callables.iter().find(|callable| callable.name == "image").unwrap();
+        let own = |key: &str, c: char| json!({"key": key, "type": "image", "file": hash(c)});
+        let fields = Map::from_iter([("prompt".to_owned(), json!({"text": "<her> in the coat of <look>, by <sea>.", "references": [own("her", 'a'), own("look", 'a'), own("sea", 'b')]}))]);
+        let bound = bind(&Call {
+            name: "flux.3-klein/image", tool: "flux.3-klein/image", package: klein.package, title: klein.spec.title, callable, fields: &fields, reserved: &[], doc: &doc, own: None, lock: &lock,
+            stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
+        }).unwrap();
+        assert_eq!(bound.payload["prompt"]["text"], "image 1 in the coat of image 1, by image 2.");
+        assert_eq!(bound.payload["prompt"]["references"].as_array().unwrap().len(), 2);
         // Who counts the pictures themselves counts each name.
         let (text, files) = sent("flux.3-klein", "image", "<hero>, <hero_copy> and <portrait>. The coat is from image 3.");
         assert_eq!((text.as_str(), files.len()), ("image 1, image 2 and image 3. The coat is from image 3.", 3));
