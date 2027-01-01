@@ -4927,6 +4927,10 @@ total?: boolean,
  */
 options?: Array<JsonValue> | null,
 /**
+ * Further values that are taken where one is set, and offered to nobody.
+ */
+unoffered?: Array<JsonValue>,
+/**
  * A choice's own words for its values, by value.
  */
 words?: { [key in string]: string } | null,
