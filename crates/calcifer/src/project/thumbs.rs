@@ -250,12 +250,11 @@ fn next() -> Option<Drawing> {
 }
 
 /// Draws what's queued, `DRAWERS` at a time, and tells each project's pages of each it drew, or couldn't. What Calcifer kept before
-/// thumbnails were kept in their projects goes.
+/// thumbnails and clips were kept in their projects goes.
 pub(crate) fn previews(api: Arc<Api>) {
-    let old = api.machines.hubs.home().root().join("cache").join("thumbs");
-    tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_dir_all(old);
-    });
+    let home = api.machines.hubs.home();
+    let old = [home.cache_dir(), home.root().join("cache")].into_iter().flat_map(|cache| ["thumbs", "clips"].map(|made| cache.join(made))).collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || old.into_iter().for_each(|made| drop(std::fs::remove_dir_all(made))));
     for _ in 0..DRAWERS {
         let api = api.clone();
         tokio::spawn(async move {

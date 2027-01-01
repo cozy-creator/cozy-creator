@@ -812,21 +812,16 @@ pub(super) fn scratch(folder: &Folder) -> Result<tempfile::TempDir, Error> {
         .map_err(bad)
 }
 
-/// Extract exact frame `frame_idx` from `video_path` into `private_io::cache(..., "clips")`
+/// Extract exact frame `frame_idx` from `video_path` into `private_io::clips`
 /// (J8 encrypted-vault safe, zero stray canvas PNG boxes; `cl-1845` §2.4).
 pub(super) fn extract_frame_ref(
     folder: &Folder,
-    home: &platform::paths::Home,
     video_path: &Path,
     video_sha256: &str,
     frame_idx: usize,
 ) -> Result<(String, PathBuf), Error> {
     let scope = crate::private_io::of_path(&folder.dir)?;
-    let cache_dir = crate::private_io::cache(
-        scope.as_ref(),
-        home.cache_dir().join("clips"),
-        "clips",
-    )?;
+    let cache_dir = crate::private_io::clips(scope.as_ref())?;
     let sha_hex = video_sha256.strip_prefix("sha256:").unwrap_or(video_sha256);
     // Named as every piece cut from a file is: once that goes for good, `purge` finds it.
     let cached = cache_dir.join(format!("{sha_hex}-f{frame_idx}.png"));
@@ -843,7 +838,7 @@ pub(super) fn extract_frame_ref(
     Ok((digest, cached))
 }
 
-/// Slice `[start_s, end_s)` from an `AudioTrackClip` into `private_io::cache(..., "clips")`
+/// Slice `[start_s, end_s)` from an `AudioTrackClip` into `private_io::clips`
 /// for H3 `hear_source_audio` conditioning (`cl-1845` §4.2), padding leading silence when the clip
 /// begins after `shot_start_s` so the WAV always starts at this shot's `t = 0`.
 pub(super) struct SlicedAudio {
@@ -853,7 +848,6 @@ pub(super) struct SlicedAudio {
 
 pub(super) fn materialize_shot_audio_slice(
     folder: &Folder,
-    home: &platform::paths::Home,
     timeline: &Timeline,
     shot: &Shot,
     lock: &Lock,
@@ -900,11 +894,7 @@ pub(super) fn materialize_shot_audio_slice(
     let lead_silence_s = (ov_start - shot_start_s).max(0.0);
 
     let scope = crate::private_io::of_path(&folder.dir)?;
-    let cache_dir = crate::private_io::cache(
-        scope.as_ref(),
-        home.cache_dir().join("clips"),
-        "clips",
-    )?;
+    let cache_dir = crate::private_io::clips(scope.as_ref())?;
     std::fs::create_dir_all(&cache_dir).map_err(bad)?;
     let sha_hex = clip.sha256.strip_prefix("sha256:").unwrap_or(&clip.sha256);
     let start_ms = (src_start_s * 1000.0).round() as u64;
@@ -982,14 +972,13 @@ pub(super) fn prepare_assembly(
 /// it's named.
 pub(super) fn materialize_edit_plate(
     folder: &Folder,
-    home: &platform::paths::Home,
     assembly: &AssemblyPlan,
     prepared: &Prepared,
     shot_id: &str,
 ) -> Result<Plate, Error> {
     let of = assembly.edit_plates.get(shot_id).ok_or_else(|| bad(format!("Shot `{shot_id}` edits no source.")))?;
     let scope = crate::private_io::of_path(&folder.dir)?;
-    let dir = crate::private_io::cache(scope.as_ref(), home.cache_dir().join("clips"), "clips")?;
+    let dir = crate::private_io::clips(scope.as_ref())?;
     std::fs::create_dir_all(&dir).map_err(bad)?;
     let source = of.sha256.strip_prefix("sha256:").unwrap_or(&of.sha256);
     let file = dir.join(format!("{source}-{}-{}-plate-{}.mp4", of.source_start, of.source_end, assembly.fps.as_f64()));
@@ -1106,7 +1095,6 @@ pub(super) struct PreparedShotInputs {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_shot_inputs(
     folder: &Folder,
-    home: &platform::paths::Home,
     timeline: &Timeline,
     assembly: &AssemblyPlan,
     prepared_assembly: &Prepared,
@@ -1176,7 +1164,7 @@ pub(super) fn prepare_shot_inputs(
                 ))
             })?;
         let (png_sha, png_path) =
-            extract_frame_ref(folder, home, &video_path, &take.video_sha256, file_frame)?;
+            extract_frame_ref(folder, &video_path, &take.video_sha256, file_frame)?;
         extra_clips.push((png_sha.clone(), png_path));
         Ok(png_sha)
     };
@@ -1346,7 +1334,7 @@ pub(super) fn prepare_shot_inputs(
     // Never set `began_s` on the pre-sliced WAV: `materialize_shot_audio_slice` already pads any
     // leading silence so the WAV always starts at this shot's `t = 0`, matching `sound_goes_on_at() == None`.
     let (sliced_audio, audio_warnings) =
-        materialize_shot_audio_slice(folder, home, timeline, shot, lock)?;
+        materialize_shot_audio_slice(folder, timeline, shot, lock)?;
     warnings.extend(audio_warnings);
     let has_audio_slice = sliced_audio.is_some();
     if let Some(audio) = sliced_audio {
@@ -1380,7 +1368,6 @@ pub(super) fn prepare_shot_inputs(
                 } else {
                     resolve_canvas_keyframe_image(
                         folder,
-                        home,
                         doc,
                         lock,
                         stand,
@@ -1434,7 +1421,7 @@ pub(super) fn prepare_shot_inputs(
     // 5. Materialize edit plate or resolve pickup handoff.
     let mut pickup_handoff = None;
     let tool = if is_edit {
-        let p = materialize_edit_plate(folder, home, assembly, prepared_assembly, &shot.id)?;
+        let p = materialize_edit_plate(folder, assembly, prepared_assembly, &shot.id)?;
         fields.insert("plate".into(), json!(p.digest));
         warnings.extend(p.warnings.iter().cloned());
         extra_clips.push((p.digest.clone(), p.file.clone()));
@@ -1496,7 +1483,6 @@ pub(super) fn prepare_shot_inputs(
 /// video frames on demand into `private_io::cache` with zero stray canvas PNGs).
 fn resolve_canvas_keyframe_image(
     folder: &Folder,
-    home: &platform::paths::Home,
     doc: &Doc,
     lock: &Lock,
     stand: &[format::Standing],
@@ -1601,7 +1587,7 @@ fn resolve_canvas_keyframe_image(
                     ))
                 })?;
             let (png_sha, png_path) =
-                extract_frame_ref(folder, home, &video_path, &sha, idx as usize)?;
+                extract_frame_ref(folder, &video_path, &sha, idx as usize)?;
             extra_clips.push((png_sha.clone(), png_path));
             Ok(png_sha)
         }

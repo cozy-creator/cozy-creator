@@ -1322,11 +1322,11 @@ impl Holding {
     }
 
     /// The frame of one of this project's films that the director loop had cut out to look at, by its hash, for `field`.
-    pub(crate) async fn watched_frame(&self, field: &str, written: &str, home: &platform::paths::Home, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
+    pub(crate) async fn watched_frame(&self, field: &str, written: &str, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
         let Ok(expected) = written.parse::<api::ids::Digest>() else { return Ok(None) };
         let _access = vault::admit_root(&self.dir).await?;
         let folder = Folder::at(&vault::resolve_path(&self.dir)?);
-        let Some(path) = director_loop::watched_frame(&folder, home, &folder.lock()?, written) else { return Ok(None) };
+        let Some(path) = director_loop::watched_frame(&folder, &folder.lock()?, written) else { return Ok(None) };
         match api::digests::of(memo, &path)? {
             digest if digest == expected => Ok(Some((path, digest))),
             _ => Err(check_files::damaged(field, &path, &expected)),
@@ -9535,7 +9535,7 @@ impl Walk {
         }
         let home = self.host.home();
         let scope = crate::private_io::of_path(&self.project.folder.dir).map_err(|e| e.into_message())?;
-        let dir = crate::private_io::cache(scope.as_ref(), home.cache_dir().join("clips"), "clips").map_err(|e| e.into_message())?;
+        let dir = crate::private_io::clips(scope.as_ref()).map_err(|e| e.into_message())?;
         let clips = crate::runs::clip::Clips { dir, home: home.clone() };
         let mut cut = vec![];
         for range in &bound.cuts {
@@ -9733,7 +9733,6 @@ impl Walk {
 
         let priority = next.take.as_ref().map(|t| t.priority()).unwrap_or_default();
         let mut all_warnings: Vec<String> = prepared_assembly.warnings.clone();
-        let home = self.host.home();
 
         for wave in &schedule.waves {
             if self
@@ -9792,7 +9791,6 @@ impl Walk {
                 let target_clone = target.clone();
                 let name_clone = name.clone();
                 let key_clone = key.clone();
-                let home_clone = home.clone();
                 let base_fields_ref = &base_fields;
                 let assembly_ref = &assembly;
                 let prepared_ref = &prepared_assembly;
@@ -9827,7 +9825,6 @@ impl Walk {
                             let _read = access.here();
                             video_timeline::prepare_shot_inputs(
                                 self.folder(),
-                                &home_clone,
                                 &timeline_snap,
                                 assembly_ref,
                                 prepared_ref,

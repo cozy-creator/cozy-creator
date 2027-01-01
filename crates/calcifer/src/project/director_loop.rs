@@ -1048,25 +1048,22 @@ pub(super) async fn execute_propose_loop(
 /// Shared J8-safe `clips` directory for `watch_shot` extracted frames (same rule as `cutouts.rs`
 /// and `purge::forget_derived`: derived files live in `clips` with filename starting with their
 /// source film's 64-char hex digest followed by `-`):
-/// - Plain projects: `<home>/cache/clips`
-/// - Encrypted projects: `<view_root>/.vault-calcifer/clips` (`0o700`, vanishes on lock/unmount)
+/// `.vault-calcifer/clips` in the project, encrypted or not (`0o700`; an encrypted one's vanishes on lock).
 pub(super) fn watch_cache_dir(
     folder: &Folder,
-    home: &platform::paths::Home,
 ) -> Result<PathBuf, Error> {
     let scope = crate::private_io::of_path(&folder.dir)?;
-    crate::private_io::cache(scope.as_ref(), home.cache_dir().join("clips"), "clips")
+    crate::private_io::clips(scope.as_ref())
 }
 
 /// Write a PNG watch frame atomically inside `watch_cache_dir` as
 /// `<source_64_hex>-watch-<png_64_hex>.png`, returning `(sha256, path)`.
 pub(super) fn persist_watch_frame(
     folder: &Folder,
-    home: &platform::paths::Home,
     source_video_sha256: &str,
     png_bytes: &[u8],
 ) -> Result<(String, PathBuf), Error> {
-    let dir = watch_cache_dir(folder, home)?;
+    let dir = watch_cache_dir(folder)?;
     std::fs::create_dir_all(&dir)
         .map_err(|e| Error::new(Kind::Internal, "watch_cache", e.to_string()))?;
     let source_hex = source_video_sha256
@@ -1086,9 +1083,9 @@ pub(super) fn persist_watch_frame(
 }
 
 /// The frame of a film of this project's that was cut out to be watched and has this hash. Both hashes are in its name, so none is read.
-pub(super) fn watched_frame(folder: &Folder, home: &platform::paths::Home, lock: &Lock, sha256: &str) -> Option<PathBuf> {
+pub(super) fn watched_frame(folder: &Folder, lock: &Lock, sha256: &str) -> Option<PathBuf> {
     let ending = format!("-watch-{}.png", sha256.strip_prefix("sha256:")?);
-    let there = std::fs::read_dir(watch_cache_dir(folder, home).ok()?).ok()?;
+    let there = std::fs::read_dir(watch_cache_dir(folder).ok()?).ok()?;
     there.flatten().map(|entry| entry.path()).find(|path| {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         name.strip_suffix(&ending).is_some_and(|film| lock.files.contains_key(&format!("sha256:{film}"))) && path.is_file()
@@ -1098,11 +1095,10 @@ pub(super) fn watched_frame(folder: &Folder, home: &platform::paths::Home, lock:
 /// Reclaim ephemeral watch PNGs once a shot is accepted or compacted.
 pub(super) fn reclaim_watch_frames(
     folder: &Folder,
-    home: &platform::paths::Home,
     digests: &[String],
     still_needed: &BTreeSet<String>,
 ) {
-    let Ok(dir) = watch_cache_dir(folder, home) else {
+    let Ok(dir) = watch_cache_dir(folder) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1378,8 +1374,7 @@ pub(super) fn execute_watch_shot(
     let duration_s = f64::from(shot.frames) / fps_f;
     let offset_frames = film.of_shot.as_ref().map_or(0, |of| of.offset);
     let offset_s = f64::from(offset_frames) / fps_f;
-    let home = api.machines.hubs.home();
-    let beside = director_compare::beside(project, home, &live_name, &shot.id, &film.id)?;
+    let beside = director_compare::beside(project, &live_name, &shot.id, &film.id)?;
     let room = MAX_LIVE_WATCH_IMAGES.saturating_sub(beside.iter().filter(|one| one.png.is_some()).count()).max(2);
     let mut rel_timestamps: Vec<f64> = match args.timestamps_s {
         Some(ts) if !ts.is_empty() => {
@@ -1419,7 +1414,7 @@ pub(super) fn execute_watch_shot(
     let mut actual_rel_ts = Vec::with_capacity(extracted.len());
     for (idx, (file_t, png_bytes)) in extracted.into_iter().enumerate() {
         let rel_t = ((file_t - offset_s).max(0.0) * 100.0).round() / 100.0;
-        let (sha256, _path) = persist_watch_frame(&project.folder, home, video_sha256, &png_bytes)?;
+        let (sha256, _path) = persist_watch_frame(&project.folder, video_sha256, &png_bytes)?;
         digests.push(sha256);
         markers.push(format!("<frame_{idx}> [t={rel_t:.2}s]"));
         actual_rel_ts.push(rel_t);
@@ -1440,7 +1435,7 @@ pub(super) fn execute_watch_shot(
         match &one.png {
             Some(png) => {
                 compare.push(format!("<frame_{}> {}", digests.len(), one.shows));
-                digests.push(persist_watch_frame(&project.folder, home, &one.film, png)?.0);
+                digests.push(persist_watch_frame(&project.folder, &one.film, png)?.0);
             }
             None => compare.push(one.shows.clone()),
         }
@@ -3708,7 +3703,6 @@ async fn run_approved_loop(
                                     if project.require_view().is_ok() {
                                         reclaim_watch_frames(
                                             &project.folder,
-                                            api.machines.hubs.home(),
                                             &released,
                                             &still_needed,
                                         );
@@ -3762,7 +3756,6 @@ async fn run_approved_loop(
                     if project.require_view().is_ok() {
                         reclaim_watch_frames(
                             &project.folder,
-                            api.machines.hubs.home(),
                             &released,
                             &still_needed,
                         );

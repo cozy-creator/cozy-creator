@@ -43,8 +43,21 @@ pub(crate) const OWN: &str = ".vault-calcifer";
 /// Revalidate the live view before any cache hit; a locked project never falls back.
 pub(crate) fn cache(scope: Option<&Scope>, ordinary: PathBuf, name: &str) -> Result<PathBuf, Error> {
     let Some(scope) = scope else { return Ok(ordinary) };
-    crate::project::vault::require_path(&scope.storage.view_root)?;
-    let dir = scope.storage.view_root.join(OWN).join(name);
+    in_project(scope, name)
+}
+
+/// Where the clips, frames and plates are that were cut from the films of `scope`'s project: in the project itself, encrypted or not, so they
+/// are encrypted, moved and deleted with it. Nobody else has any.
+pub(crate) fn clips(scope: Option<&Scope>) -> Result<PathBuf, Error> {
+    in_project(scope.ok_or_else(|| error("Only a project's own films are cut, and this is in none."))?, "clips")
+}
+
+fn in_project(scope: &Scope, name: &str) -> Result<PathBuf, Error> {
+    let root = &scope.storage.view_root;
+    crate::project::vault::require_path(root)?;
+    // Encrypted since, it's read elsewhere now: nothing of it comes here any more.
+    if crate::project::vault::encrypted(root) { return Err(moved_away("This project's storage has changed. Try again.")); }
+    let dir = root.join(OWN).join(name);
     fs::create_dir_all(&dir).map_err(|_| error("cannot open private code staging"))?;
     platform::durable::set_mode(&dir, 0o700).map_err(|_| error("cannot protect private code staging"))?;
     Ok(dir)

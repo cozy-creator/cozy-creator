@@ -141,7 +141,7 @@ impl Terms {
             if let Some(found) = project.sound_file(field, text, self.digests.as_deref()).await? {
                 return Ok(Some(found));
             }
-            if let Some(found) = project.watched_frame(field, text, &self.clips.home, self.digests.as_deref()).await? {
+            if let Some(found) = project.watched_frame(field, text, self.digests.as_deref()).await? {
                 return Ok(Some(found));
             }
         }

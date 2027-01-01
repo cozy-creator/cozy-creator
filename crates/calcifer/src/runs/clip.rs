@@ -114,6 +114,7 @@ impl Clips {
         fn say(notes: &mut Vec<Note>, message: String) {
             notes.push(Note { level: NoteLevel::Info, message });
         }
+        if self.dir.as_os_str().is_empty() { return Err(invalid("Only a project's own films are cut, and this run is in none.".into())); }
         let key = key(source, range, fps).ok_or_else(|| {
             Error::new(
                 Kind::NotFound,

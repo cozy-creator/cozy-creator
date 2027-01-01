@@ -53,8 +53,8 @@ impl Wanted {
 }
 
 /// Where the pictures cut out of the project's films are kept.
-pub(super) fn cutout_cache_dir(folder: &folder::Folder, home: &platform::paths::Home) -> Result<PathBuf, Error> {
-    crate::private_io::cache(crate::private_io::of_path(&folder.dir)?.as_ref(), home.cache_dir().join("clips"), "clips")
+pub(super) fn cutout_cache_dir(folder: &folder::Folder) -> Result<PathBuf, Error> {
+    crate::private_io::clips(crate::private_io::of_path(&folder.dir)?.as_ref())
 }
 
 /// What the picture that `look` asks of film `film` is kept as.
@@ -100,10 +100,9 @@ pub(super) async fn picture(
 ) -> Result<Response, Refusal> {
     let project = api.projects.get(&api, &id)?;
     let access = vault::admit_work(&project).await.map_err(Refusal)?;
-    let home = api.machines.hubs.home().clone();
     let (opened, len, mime, digest, shows) = tokio::task::spawn_blocking(move || {
         let _read = access.here();
-        let ((digest, path), shows) = resolve_ref_picture(&project.folder, &home, &name, &shot_id, index)?;
+        let ((digest, path), shows) = resolve_ref_picture(&project.folder, &name, &shot_id, index)?;
         let missing = |e: std::io::Error| {
             Refusal(Error::new(Kind::NotFound, "file_missing", format!("{} is missing: {e}.", path.display())))
         };
@@ -123,7 +122,6 @@ pub(super) async fn picture(
 
 fn resolve_ref_picture(
     folder: &folder::Folder,
-    home: &platform::paths::Home,
     name: &str,
     shot_id: &str,
     index: usize,
@@ -147,7 +145,7 @@ fn resolve_ref_picture(
     let (target_id, selector) = match one {
         ShotRef::ShotFrame { shot_id: target_id, selector, .. } => {
             if let Ok(Some(wanted)) = wanted_for(index, one, &plan, &doc.assets[i].name) {
-                let clips_dir = cutout_cache_dir(folder, home).map_err(Refusal)?;
+                let clips_dir = cutout_cache_dir(folder).map_err(Refusal)?;
                 if let Some(kept) = wanted.kept(&clips_dir).map_err(Refusal)? {
                     return Ok((kept, "cutout"));
                 }
@@ -175,7 +173,7 @@ fn resolve_ref_picture(
         return Err(missing());
     };
     let file_frame = (film.content_offset_frames + local_frame) as usize;
-    match video_timeline::extract_frame_ref(folder, home, &video_path, &film.video_sha256, file_frame) {
+    match video_timeline::extract_frame_ref(folder, &video_path, &film.video_sha256, file_frame) {
         Ok(kept) => Ok((kept, shows)),
         Err(err) if err.kind == Kind::Validation => Err(missing()),
         Err(err) => Err(Refusal(err)),
@@ -238,7 +236,7 @@ impl Walk {
         if wanted.is_empty() {
             return Ok((cut, warnings));
         }
-        let kept_in = || cutout_cache_dir(self.folder(), self.host.home());
+        let kept_in = || cutout_cache_dir(self.folder());
         let stopped = || Error::new(Kind::Validation, CANCELED, "The timeline render was canceled.");
         // Another shot made at the same time may want the same people.
         let _one_at_a_time = tokio::select! {
