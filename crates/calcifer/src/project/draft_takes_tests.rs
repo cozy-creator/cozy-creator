@@ -121,6 +121,19 @@ fn picture(words: &str, shape: &str) -> Value {
     json!({ "prompt": words, "aspect_ratio": shape })
 }
 
+/// A Scene is its box's, whichever draft is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scene_stays_as_a_draft_is_opened() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    let scene = crate::project::scene_plan::tests::kiosk();
+    page.post("assets", json!({ "name": "Morning", "exact": true, "kind": "scene", "tool": "", "fields": { "scene": scene } })).await;
+    assert!(page.put("Morning", "a", 1, false, "Red").await.status().is_success());
+    page.patch("assets/Morning/drafts/a", json!({ "active": true })).await;
+    assert_eq!(project.folder.reading_boxes(|written| written.get("Morning").unwrap().get("scene").cloned()).unwrap(), Some(scene));
+}
+
 /// Another draft opened: the box says it whole, what it said stays, and one Undo takes that back. Its other fields stay whichever is open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opening_a_draft_keeps_what_the_box_said() {

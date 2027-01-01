@@ -93,8 +93,8 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
     format::asset_type(asked.fields.get(format::ASSET_TYPE))?;
     format::enhanced_map(asked.fields.get(format::ENHANCED))?;
     format::rewriter_choice(asked.fields.get(format::REWRITER))?;
-    if asked.kind.as_deref().is_some_and(|kind| !format::KINDS.contains(&kind) && kind != format::TEXT) {
-        return Err(Error::new(Kind::Validation, "asset_kind", "A box's kind must be text, image, video or audio."));
+    if asked.kind.as_deref().is_some_and(|kind| format::node_kind(Some(&kind.into())).is_err()) {
+        return Err(Error::new(Kind::Validation, "asset_kind", "A box's kind must be text, image, video, audio or scene."));
     }
     if let Some(name) = asked.name.as_deref().filter(|_| asked.exact) {
         format::new_name(name)?;
@@ -111,11 +111,11 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
     let plain = (!no_tool).then(|| format::plain_tool(&asked.tool, folder));
     let intrinsic_edit = plain.as_deref() == Some(tool::EDIT);
     let intrinsic_auto = plain.as_deref().is_some_and(tool::is_auto);
-    if intrinsic_auto && declared.as_deref() == Some(format::TEXT) {
+    if intrinsic_auto && let Some(kind) = declared.as_deref().filter(|kind| !tool::MEDIA.contains(kind)) {
         return Err(Error::new(
             Kind::Validation,
             "asset_tool_kind",
-            "This text box can't use cozy/auto.",
+            format!("This {kind} box can't use cozy/auto."),
         )
         .remedy("Use cozy/auto on an image, video, or audio box."));
     }
@@ -471,7 +471,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     let function = package.maker()?.map(|maker| maker.function).unwrap_or_default();
                     let callable = package.callable(&function).ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {function}.", package.name)))?;
                     let (mut fields, reserved, stand, title) = (doc.inputs_for(i, &callable), package.reserved(), &model.stand, package.title());
-                    let enhanced = doc.enhanced_in_force(i, stand);
+                    let enhanced = super::vlm_routes::sent(&api, doc, i, stand);
                     if enhanced.is_none() {
                         fields = doc.told_fields(i, fields);
                     }
@@ -783,11 +783,11 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             // a model preserves the current container, including when its output is not cached yet.
             let next = format::node_kind(asked.fields.get(format::NODE_KIND))?.unwrap_or(&current);
             let plain = format::plain_tool(tool, folder);
-            if tool::is_auto(&plain) && next == format::TEXT {
+            if tool::is_auto(&plain) && !tool::MEDIA.contains(&next) {
                 return Err(Error::new(
                     Kind::Validation,
                     "asset_tool_kind",
-                    "This text box can't use cozy/auto.",
+                    format!("This {next} box can't use cozy/auto."),
                 )
                 .remedy("Use cozy/auto on an image, video, or audio box."));
             }

@@ -218,104 +218,43 @@
   }
  },
  "chat": {
-  "why": "The functions a chat has are fewer words, and plan a film (cl-1925, cl-1913)",
+  "why": "A chat looks, reads and edits as a coding agent does, has fewer words to read, and plans a film (cl-1925, cl-1943, cl-1913).",
   "fields": {
-   "/write/0/spec/payload/tools/functions/0/description": "Lists the boxes: name, kind, model, and how their words begin.",
-   "/write/0/spec/payload/tools/functions/0/parameters/properties/find/description": "Only those that hold this",
-   "/write/0/spec/payload/tools/functions/1/description": "Shows a box: its words, settings and takes.",
-   "/write/0/spec/payload/tools/functions/1/parameters/properties/field/description": "Only this one",
-   "/write/0/spec/payload/tools/functions/2/description": "Shows you what a box made.",
-   "/write/0/spec/payload/tools/functions/2/parameters/properties/take/description": "Left out: the approved one, else the newest",
-   "/write/0/spec/payload/tools/functions/3/description": "Lists the models a box can have.",
-   "/write/0/spec/payload/tools/functions/4/description": "Lists the settings of a model.",
-   "/write/0/spec/payload/tools/functions/4/parameters/properties/field/description": "Only this one",
-   "/write/0/spec/payload/tools/functions/4/parameters/properties/tool/description": "Its id",
-   "/write/0/spec/payload/tools/functions/5/description": "Makes a new box, or changes one. For a film use plan_timeline. Only what you give changes. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
-   "/write/0/spec/payload/tools/functions/5/parameters/properties/approved": null,
-   "/write/0/spec/payload/tools/functions/5/parameters/properties/description": null,
-   "/write/0/spec/payload/tools/functions/5/parameters/properties/fields/description": "Other settings by name, such as aspect_ratio",
-   "/write/0/spec/payload/tools/functions/5/parameters/properties/name/description": "The box's name",
-   "/write/0/spec/payload/tools/functions/5/parameters/properties/prompt": {
-    "type": "string",
-    "description": "What it shows, or a text's own words"
+   "/write/0/spec/payload/prompt/text": "What is on <Quay>?",
+   "/write/0/spec/payload/tools/functions/0/description": "Lists the names and kinds of the project's boxes, those used last first.",
+   "/write/0/spec/payload/tools/functions/0/parameters/properties/find": null,
+   "/write/0/spec/payload/tools/functions/1/description": "Searches the names, kinds, models and words of all boxes. Case-insensitive.",
+   "/write/0/spec/payload/tools/functions/1/name": "grep_search",
+   "/write/0/spec/payload/tools/functions/1/parameters/properties/field": null,
+   "/write/0/spec/payload/tools/functions/1/parameters/properties/limit": {
+    "type": "integer",
+    "minimum": 1,
+    "description": "Only the first N matching lines"
    },
-   "/write/0/spec/payload/tools/functions/5/parameters/properties/text": null,
-   "/write/0/spec/payload/tools/functions/5/parameters/properties/tool/description": "The model, only if the person names one",
-   "/write/0/spec/payload/tools/functions/6/description": "Plans a film on a Timeline: makes and changes its shots, and says in which order they play, together with the person's own videos and pictures. Use it for a film, an ad, a trailer, several shots or one long one, and to change a Timeline. It renders nothing.\n\nA shot is a video box of its own: one take of one camera without a cut, mostly 3 to 15 seconds long. Write each in one to four short, plain sentences: what happens, who is in it, where and when, and what is said, in quotes.\n\nEach shot is made from its own words alone. So whoever or whatever a box shows is written as `<Name>` in every shot, and anybody else gets the same few words in each. `<Quay:last>` is the last picture of the shot Quay.\n\nWhat a Timeline has `in_other_rows` lies over or under the film, where the person put it. It stays as it is, and `film` leaves it out.\n\nOnly what you give changes. If they say how long the film is to be, the clips add up to that.\n",
-   "/write/0/spec/payload/tools/functions/6/name": "plan_timeline",
-   "/write/0/spec/payload/tools/functions/6/parameters/properties/aspect_ratio": {
+   "/write/0/spec/payload/tools/functions/1/parameters/properties/name": null,
+   "/write/0/spec/payload/tools/functions/1/parameters/properties/pattern": {
     "type": "string",
-    "description": "Such as 16:9 or 9:16, only if the person said something of it"
+    "description": "The words to search for. a|b finds either"
    },
-   "/write/0/spec/payload/tools/functions/6/parameters/properties/film": {
-    "type": "array",
-    "description": "All clips of the film in their order, without those in_other_rows, which stay as they are. Left out: they stay, and new shots go to the end",
-    "items": {
+   "/write/0/spec/payload/tools/functions/1/parameters/required/0": "pattern",
+   "/write/0/spec/payload/tools/functions/10": {
+    "name": "delete_box",
+    "description": "Deletes a box. Undo brings it back.",
+    "parameters": {
      "type": "object",
-     "required": [
-      "clip"
-     ],
-     "additionalProperties": false,
      "properties": {
-      "clip": {
+      "name": {
        "type": "string",
-       "description": "The name of a shot, or of any video or picture"
-      },
-      "from_s": {
-       "type": "number",
-       "description": "Only a part of it: from here"
-      },
-      "to_s": {
-       "type": "number",
-       "description": "Only a part of it: to here"
-      },
-      "seconds": {
-       "type": "number",
-       "description": "How long it plays"
+       "description": "The box's name"
       }
-     }
+     },
+     "required": [
+      "name"
+     ],
+     "additionalProperties": false
     }
    },
-   "/write/0/spec/payload/tools/functions/6/parameters/properties/length_s": {
-    "type": "number",
-    "description": "How long the film is to be, in seconds, only if the person said so"
-   },
-   "/write/0/spec/payload/tools/functions/6/parameters/properties/name/description": "The Timeline's name, or one for a new film",
-   "/write/0/spec/payload/tools/functions/6/parameters/properties/shots": {
-    "type": "array",
-    "description": "The shots to make or to change",
-    "items": {
-     "type": "object",
-     "required": [
-      "shot"
-     ],
-     "additionalProperties": false,
-     "properties": {
-      "shot": {
-       "type": "string",
-       "description": "Its name, a new one for a new shot"
-      },
-      "prompt": {
-       "type": "string",
-       "description": "All its words"
-      },
-      "seconds": {
-       "type": "number",
-       "description": "How long it is"
-      }
-     }
-    }
-   },
-   "/write/0/spec/payload/tools/functions/7/description": "Deletes a box. Undo brings it back.",
-   "/write/0/spec/payload/tools/functions/7/name": "delete_box",
-   "/write/0/spec/payload/tools/functions/7/parameters/properties/name": {
-    "type": "string",
-    "description": "The box's name"
-   },
-   "/write/0/spec/payload/tools/functions/7/parameters/properties/names": null,
-   "/write/0/spec/payload/tools/functions/7/parameters/properties/takes": null,
-   "/write/0/spec/payload/tools/functions/7/parameters/required/0": "name",
-   "/write/0/spec/payload/tools/functions/8": {
+   "/write/0/spec/payload/tools/functions/11": {
     "name": "undo",
     "description": "Takes back what you did for an earlier message of the person, the newest that still stands.",
     "parameters": {
@@ -325,9 +264,9 @@
      "additionalProperties": false
     }
    },
-   "/write/0/spec/payload/tools/functions/9": {
+   "/write/0/spec/payload/tools/functions/12": {
     "name": "render",
-    "description": "Makes new takes of boxes.",
+    "description": "Makes new takes of boxes. Of a Timeline it makes the shots that have none yet; once all have one, it puts the film together.",
     "parameters": {
      "type": "object",
      "properties": {
@@ -349,6 +288,234 @@
       "names"
      ],
      "additionalProperties": false
+    }
+   },
+   "/write/0/spec/payload/tools/functions/2/description": "Reads a box: its settings and takes, and below --- its words.",
+   "/write/0/spec/payload/tools/functions/2/name": "read_box",
+   "/write/0/spec/payload/tools/functions/2/parameters/properties/limit": {
+    "type": "integer",
+    "minimum": 1,
+    "description": "For long words: how many lines"
+   },
+   "/write/0/spec/payload/tools/functions/2/parameters/properties/offset": {
+    "type": "integer",
+    "minimum": 0,
+    "description": "For long words: the line to start from, the first is 0"
+   },
+   "/write/0/spec/payload/tools/functions/2/parameters/properties/take": null,
+   "/write/0/spec/payload/tools/functions/3/description": "Shows you what a box made: a picture, a clip, or a Timeline's film once it's put together. Without sound.",
+   "/write/0/spec/payload/tools/functions/3/name": "look_at",
+   "/write/0/spec/payload/tools/functions/3/parameters/properties/kind": null,
+   "/write/0/spec/payload/tools/functions/3/parameters/properties/name": {
+    "type": "string",
+    "description": "The box's name"
+   },
+   "/write/0/spec/payload/tools/functions/3/parameters/properties/take": {
+    "type": "integer",
+    "minimum": 1,
+    "description": "Left out: the approved one, else the newest"
+   },
+   "/write/0/spec/payload/tools/functions/3/parameters/required/0": "name",
+   "/write/0/spec/payload/tools/functions/4/description": "Lists the models a box can have.",
+   "/write/0/spec/payload/tools/functions/4/name": "list_tools",
+   "/write/0/spec/payload/tools/functions/4/parameters/properties/field": null,
+   "/write/0/spec/payload/tools/functions/4/parameters/properties/kind": {
+    "type": "string",
+    "enum": [
+     "image",
+     "video",
+     "audio",
+     "text"
+    ]
+   },
+   "/write/0/spec/payload/tools/functions/4/parameters/properties/tool": null,
+   "/write/0/spec/payload/tools/functions/4/parameters/required/0": null,
+   "/write/0/spec/payload/tools/functions/5/description": "Lists the settings of a model.",
+   "/write/0/spec/payload/tools/functions/5/name": "explain_tool",
+   "/write/0/spec/payload/tools/functions/5/parameters/properties/approved": null,
+   "/write/0/spec/payload/tools/functions/5/parameters/properties/description": null,
+   "/write/0/spec/payload/tools/functions/5/parameters/properties/field": {
+    "type": "string",
+    "description": "Only this one"
+   },
+   "/write/0/spec/payload/tools/functions/5/parameters/properties/fields": null,
+   "/write/0/spec/payload/tools/functions/5/parameters/properties/kind": null,
+   "/write/0/spec/payload/tools/functions/5/parameters/properties/name": null,
+   "/write/0/spec/payload/tools/functions/5/parameters/properties/text": null,
+   "/write/0/spec/payload/tools/functions/5/parameters/properties/tool/description": "Its id",
+   "/write/0/spec/payload/tools/functions/5/parameters/required/0": "tool",
+   "/write/0/spec/payload/tools/functions/6/description": "Reads a guide. film: how to make a film, an ad, a trailer, a music video, anything of more than one shot. Or a model's id, such as minimax-h3: how its prompts are written, all it can do and be set to, and examples. When one is relevant, read it as your first action, before you reply.",
+   "/write/0/spec/payload/tools/functions/6/name": "read_guide",
+   "/write/0/spec/payload/tools/functions/6/parameters/properties/name/description": "film, or a model's id",
+   "/write/0/spec/payload/tools/functions/7/description": "Replaces exact text in a box's words. Read the box before. Include enough context for one exact match.",
+   "/write/0/spec/payload/tools/functions/7/name": "edit",
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/expanded": {
+    "type": "string",
+    "description": "The changed prompt in full, in the model's own form. Every box it names is named in the box's words too. Left out, it's written anew before the render"
+   },
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/name": {
+    "type": "string",
+    "description": "The box's name"
+   },
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/names": null,
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/new_string": {
+    "type": "string",
+    "description": "The exact text to replace it with"
+   },
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/old_string": {
+    "type": "string",
+    "description": "The exact text to replace"
+   },
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/replace_all": {
+    "type": "boolean",
+    "description": "Replace all occurrences of old_string (default false)"
+   },
+   "/write/0/spec/payload/tools/functions/7/parameters/properties/takes": null,
+   "/write/0/spec/payload/tools/functions/7/parameters/required/0": "name",
+   "/write/0/spec/payload/tools/functions/7/parameters/required/1": "old_string",
+   "/write/0/spec/payload/tools/functions/7/parameters/required/2": "new_string",
+   "/write/0/spec/payload/tools/functions/8": {
+    "name": "write_box",
+    "description": "Makes a new box, or sets the model or the settings of one. Whoever or whatever another box shows is written as <its_name> in the prompt, or somebody else comes out; <Ines.2> is her take 2. What a person brought in has no model: to change it, make a new box that mentions it.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": "string",
+       "description": "The box's name"
+      },
+      "prompt": {
+       "type": "string",
+       "description": "What a new box shows, or a text's own words. Beside expanded it's the summary that the person reads: two or three sentences that say what counts and name every person, place and shot it hangs on, never expanded over again"
+      },
+      "kind": {
+       "type": "string",
+       "enum": [
+        "image",
+        "video",
+        "audio",
+        "text"
+       ]
+      },
+      "tool": {
+       "type": "string",
+       "description": "The model: the one the person names, or the one whose guide expanded follows"
+      },
+      "fields": {
+       "type": "object",
+       "description": "Other settings by name, such as aspect_ratio"
+      },
+      "expanded": {
+       "type": "string",
+       "description": "The same in full, in the model's own form, as its guide says. Every box it names is named in prompt too, and tool names that model, or it isn't kept. Left out, it's written from prompt before the render"
+      }
+     },
+     "required": [
+      "name"
+     ],
+     "additionalProperties": false
+    }
+   },
+   "/write/0/spec/payload/tools/functions/9": {
+    "name": "plan_timeline",
+    "description": "Plans a film on a Timeline: makes and changes its shots, and says in which order they play, together with the person's own videos and pictures. Use it for a film, an ad, a trailer, several shots or one long one, and to change a Timeline. Read the guide film first. It renders nothing.\n\nA shot is a video box of its own, made from its own words alone: whoever or whatever a box shows is written as `<Name>` in every shot.\n\nWhat it has `in_other_rows` lies over or under the film and stays as the person put it.\n\nOnly what you give changes. If they say how long the film is to be, the clips add up to that.\n",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "name"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "name": {
+       "type": "string",
+       "description": "The Timeline's name, or one for a new film"
+      },
+      "length_s": {
+       "type": "number",
+       "description": "How long the film is to be, in seconds, only if the person said so"
+      },
+      "aspect_ratio": {
+       "type": "string",
+       "description": "Such as 16:9 or 9:16, only if the person said something of it"
+      },
+      "shots": {
+       "type": "array",
+       "description": "The shots to make or to change",
+       "items": {
+        "type": "object",
+        "required": [
+         "shot"
+        ],
+        "additionalProperties": false,
+        "properties": {
+         "shot": {
+          "type": "string",
+          "description": "Its name, a new one for a new shot"
+         },
+         "prompt": {
+          "type": "string",
+          "description": "The shot in a few sentences that hold all that matters, for a new shot"
+         },
+         "seconds": {
+          "type": "number",
+          "description": "How long it is"
+         },
+         "follows": {
+          "type": "string",
+          "enum": [
+           "goes_on",
+           "last_picture",
+           "meets",
+           "same_place",
+           "new_place"
+          ],
+          "description": "How it comes after another shot. goes_on: the same take runs on with its motion, no cut. last_picture: begins on its last picture. meets: that one ends on this one's `picture`, so they meet there whichever is made anew. same_place: a cut to another angle, with the same place and people. new_place: somewhere else"
+         },
+         "after": {
+          "type": "string",
+          "description": "That other shot. Left out: the one before"
+         },
+         "picture": {
+          "type": "string",
+          "description": "The picture it begins on, made before with write_box: that of its camera angle. With goes_on or last_picture it ends on it"
+         },
+         "expanded": {
+          "type": "string",
+          "description": "The same in full, in its model's own form, as the guide says. Every box it names is named in prompt too"
+         }
+        }
+       }
+      },
+      "film": {
+       "type": "array",
+       "description": "All clips of the film in their order, without those in_other_rows, which stay as they are. Left out: they stay, and new shots go to the end",
+       "items": {
+        "type": "object",
+        "required": [
+         "clip"
+        ],
+        "additionalProperties": false,
+        "properties": {
+         "clip": {
+          "type": "string",
+          "description": "The name of a shot, or of any video or picture"
+         },
+         "from_s": {
+          "type": "number",
+          "description": "Only a part of it: from here"
+         },
+         "to_s": {
+          "type": "number",
+          "description": "Only a part of it: to here"
+         },
+         "seconds": {
+          "type": "number",
+          "description": "How long it plays"
+         }
+        }
+       }
+      }
+     }
     }
    }
   }

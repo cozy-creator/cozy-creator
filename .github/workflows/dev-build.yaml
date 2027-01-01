@@ -169,6 +169,20 @@ jobs:
         with:
           name: ${{ inputs.kernel_pins_artifact }}
           path: target/manylinux/kernel-pins
+      # A program without this list can't tell its own kernels from others with the same interface (cl-1969).
+      - name: Take the list of this commit's kernels
+        if: ${{ inputs.kernel_pins_artifact == '' && inputs.profile != 'dev' && runner.os == 'Linux' && runner.arch == 'X64' && hashFiles('scripts/ci/kernel-release.sh') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if said=$(scripts/ci/kernel-release.sh pins target/manylinux/kernel-pins/kernel-pins.toml linux-x86_64 2>&1); then
+            echo "$said"
+          elif grep -q "no release holds these kernels" <<< "$said"; then
+            echo "::warning::No release holds this commit's kernels: this cozy checks only their interface and can't fetch them. Lay them beside it yourself."
+          else
+            echo "$said"; exit 1
+          fi
       # Stamped with its commit: a release's <version>+dev.g<sha8> here, the RC's monotonic
       # <x.y.z>-rc.<N>+g<sha8> (when COZY_RC_NUMBER is set) or <x.y.z>-dev+g<sha8> by
       # crates/build-stamp/build.rs from COZY_COMMIT / COZY_RC_NUMBER (cl-976).
@@ -274,7 +288,9 @@ jobs:
               append_feature "strict-kernel-pins"
             fi
           elif [ "$PROFILE" != "dev" ]; then
+            # It takes kernels laid by hand (`--strassen <file>`), and checks any others by the list, if there is one.
             append_feature "dev-unpinned-kernels"
+            [ ! -f "$target/kernel-pins/kernel-pins.toml" ] || kernel_pins=(-e "COZY_KERNEL_PINS_FILE=/target/kernel-pins/kernel-pins.toml")
           fi
           export FEATURES
           # rustc 1.99.1 already defaults to bundled `rust-lld` on `x86_64-unknown-linux-gnu`;

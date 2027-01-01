@@ -37,9 +37,6 @@ export interface Made {
 
 export const madeBy = (call: Called): readonly Made[] => (call as { made?: readonly Made[] }).made ?? []
 
-/** It did nothing yet, as it could mean more than one box: the assistant asks which. */
-const asksFirst = (call: Called) => (call as { asks?: boolean }).asks === true
-
 /** What each of `calls` shows for what it made: each take, else the box itself, unless a later one shows it anew. By the call and not its id:
  *  models count theirs from one again in each answer. */
 export function shownFor(calls: readonly Called[]): ReadonlyMap<Called, readonly { box: string; name: string; take?: string }[]> {
@@ -62,15 +59,15 @@ export function lookingAt(call: Called | undefined): string | undefined {
   if (!call) return undefined
   const [box] = boxesOf(call)
   if (call.name === "read_box" || call.name === "look_at") return `Looking at ${box ?? "a box"}…`
-  return call.name.startsWith("list_") || call.name.startsWith("explain_") ? "Looking around…" : undefined
+  return ["list_", "grep_", "explain_"].some((does) => call.name.startsWith(does)) ? "Looking around…" : undefined
 }
 
 /** What it really did for a message, a line for each call, in Cozy's words and not the model's; and what it was to do and in the end didn't: a call
  *  that failed, and none like it did it later. What it only looked up isn't told, nor a render: its takes have cards, one that failed says so
- *  there, and the one its person said no to they know of. Nor what it asks about in words. */
+ *  there, and the one its person said no to they know of. */
 export function whatItDid(calls: readonly Called[]): string[] {
   const did = own(calls)
-  const told = did.filter((call, at) => call.did && !asksFirst(call) && call.name !== "render" && !lookingAt(call) &&
+  const told = did.filter((call, at) => call.did && call.name !== "render" && !lookingAt(call) &&
     !(call.failed && did.slice(at + 1).some((later) => !later.failed && later.did && later.name === call.name && boxesOf(call).every((name) => boxesOf(later).includes(name)))))
   return [...new Set(told.map((call) => call.did!))]
 }

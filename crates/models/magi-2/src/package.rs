@@ -4,6 +4,7 @@ use cozy_model_catalog::models::magi_2_preview::{GenerateInput, SPEC};
 use serde::{Serialize, de::DeserializeOwned};
 use strassen::DenoiseGeometry;
 use strassen::adapter::ModelWorkload;
+use strassen::prelude::DType;
 use strassen_model::{
     BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount, ModelError, Result as ModelResult, SlotMountKind, TypedEntrypointPackage, TypedPrepareCtx, WeightSlots,
     slot_config_extractor,
@@ -57,14 +58,14 @@ fn prepare(input: &GenerateInput, ctx: &TypedPrepareCtx<'_>) -> ModelResult<Entr
     Ok(hints)
 }
 
-/// A part of the checkpoint by its architecture, with its config as it is.
-fn part<C: Serialize + DeserializeOwned + 'static>(name: &str, arch: &'static str) -> EntrypointSlotMount {
+/// A part of the checkpoint by its architecture, with its config as it is, and its weights in `width` or as they're stored.
+fn part<C: Serialize + DeserializeOwned + 'static>(name: &str, arch: &'static str, width: Option<fn(&str) -> DType>) -> EntrypointSlotMount {
     let read = |component: &Component| serde_json::from_value::<C>(serde_json::Value::Object(component.config.clone())).map_err(|e| e.to_string());
     slot(name, SlotMountKind::CheckpointComponent {
         preferred_components: vec![name.into()],
         expected_arch: Some(arch),
         allow_fallback_component: false,
-        align_dense_float_to: None,
+        align_dense_float_to: width,
         key_filter: None,
         validate_config_json: None,
         extract_slot_config: Some(slot_config_extractor(read)),
@@ -79,9 +80,10 @@ fn mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
     EntrypointMountPlan {
         default_slot: TRANSFORMER.into(),
         slots: vec![
-            part::<TransformerConfig>(TRANSFORMER, COZY_ARCH_MAGI_2_PREVIEW_DIT),
-            part::<DecoderConfig>(VAE, "cozy.magi_2.video_decoder/1"),
-            part::<serde_json::Value>(AUDIO_VAE, "cozy.stable_audio_open.decoder/1"),
+            part::<TransformerConfig>(TRANSFORMER, COZY_ARCH_MAGI_2_PREVIEW_DIT, None),
+            // Stored in 32 bits; the maker computes it in 16.
+            part::<DecoderConfig>(VAE, "cozy.magi_2.video_decoder/1", Some(|_| DType::Bf16)),
+            part::<serde_json::Value>(AUDIO_VAE, "cozy.stable_audio_open.decoder/1", None),
             slot(TEXT_ENCODER, SlotMountKind::NativeTextEncoder { max_layers: None, fallback_template: None }),
         ],
         declared_roles: [TRANSFORMER, VAE, AUDIO_VAE, TEXT_ENCODER].map(Into::into).into(),

@@ -14105,6 +14105,13 @@ mod option_b_pool_tests {
         fs::remove_file(&format).unwrap();
         assert!(std::process::Command::new("mkfifo").arg(&format).status().unwrap().success());
 
+        // A load answers before the scheduler's thread has put the model on its list.
+        let listed = |plan: &Plan| {
+            let since = Instant::now();
+            while pool.level(&plan.construction) != Some(Level::Gpu) && since.elapsed().as_secs() < 30 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
         std::thread::scope(|scope| {
             let keep_u = scope.spawn(|| pool.keep(&engine, "u"));
             // `answers` gives up on the hanging folder; only AFTER `pool.keep` has returned and
@@ -14114,13 +14121,6 @@ mod option_b_pool_tests {
             }
             keep_u.join().unwrap();
 
-            // A load answers before the scheduler's thread has put the model on its list.
-            let listed = |plan: &Plan| {
-                let since = Instant::now();
-                while pool.level(&plan.construction) != Some(Level::Gpu) && since.elapsed().as_secs() < 30 {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            };
             listed(&local_plan);
             let members_u = pool.members("u");
             assert_eq!(members_u.len(), 2);
@@ -14194,6 +14194,7 @@ mod option_b_pool_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         pool.keep(&engine, "u");
+        listed(&linked_plan);
         assert_eq!(pool.members("u"), vec![(Level::Gpu, ""), (Level::Gpu, "")]);
         assert_eq!(pool.level(&linked_plan.construction), Some(Level::Gpu));
 
@@ -14205,6 +14206,7 @@ mod option_b_pool_tests {
         assert!(offline_fetch.keep(&offline_plan.read()).is_err());
         pool.set_members("x", vec![offline_member]);
         pool.keep(&engine, "x");
+        listed(&offline_plan);
         assert_eq!((pool.members("x"), pool.level(&offline_plan.construction)), (vec![(Level::Gpu, "")], Some(Level::Gpu)));
     }
 

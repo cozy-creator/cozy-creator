@@ -70,6 +70,7 @@ const {
   selectActiveEnhancing,
   skippedRefsPillText,
 } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
+const { writerOf } = await import("../src/canvas/autoRoute.ts")
 const { matchOmittedReferenceLabel, readDraftOmittedReferences } = await import("../src/canvas/referenceColumn.ts")
 
 describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-1740)", () => {
@@ -103,62 +104,40 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       "minimax-h3-image/generate": {
         prompt: "<Picture 1> shows the base scene. The woman in <Picture 2> is <Subject 1>.",
         active: true,
-        basis: "basis-1",
         rewriter: "qwen4",
         rewriter_label: "Qwen-4",
       },
       "qwen-image-2/image": {
         prompt: "Edit <image1> to place <image2> in a lantern-lit courtyard.",
         active: true,
-        basis: "basis-2",
         rewriter: "qwen4",
         rewriter_label: "Qwen-4",
       },
-      "flux.3-klein/image": {
-        prompt: "Inactive entry that must never be returned.",
-        active: false,
-        basis: "basis-3",
-        rewriter: "qwen4",
-      },
-      "p-h3-image/generate": {
-        prompt: "Inactive wire entry with omitted active field must never be returned.",
-        basis: "basis-4",
-        rewriter: "qwen4",
-      },
     }
 
-    // Switched optimistically from minimax-h3-image to qwen-image-2 while basis is still basis-1:
-    // MUST NOT return minimax-h3-image's entry even though its basis matches basis-1!
+    const holds = (model) => ({ model, by: "rewriter", holds: true })
+    // Switched here from minimax-h3-image to qwen-image-2, and Calcifer's word is still of the first: neither's is taken.
     assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", "basis-1", "qwen4"),
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", holds("minimax-h3-image/generate"), "qwen4"),
       undefined,
     )
-    // Switched to a model with no active enhanced entry (omitted active on wire = inactive):
+    // A matching model key returns ONLY that model's entry:
     assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "p-h3-image/generate", "basis-4", "qwen4"),
-      undefined,
-    )
-    // Matching model key + basis + rewriter returns ONLY that model's entry:
-    assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", "basis-2", "qwen4")?.prompt,
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", holds("qwen-image-2/image"), "qwen4")?.prompt,
       "Edit <image1> to place <image2> in a lantern-lit courtyard.",
     )
     // Checkpoint override isolates from bare tool key:
     assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image@org/custom", "basis-2", "qwen4"),
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image@org/custom", holds("qwen-image-2/image@org/custom"), "qwen4"),
       undefined,
     )
-    // Explicitly inactive entry, mismatched rewriter, or off mode return undefined:
+    // Qwen4 writes for a model without a rewriter of its own also where "The model's own" is set: Calcifer knows, and it isn't judged again here.
     assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "flux.3-klein/image", "basis-3", "qwen4"),
-      undefined,
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", holds("qwen-image-2/image"), "official"),
+      enhancedMap["qwen-image-2/image"],
     )
     assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", "basis-2", "official"),
-      undefined,
-    )
-    assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", "basis-2", "off"),
+      selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", holds("qwen-image-2/image"), "off"),
       undefined,
     )
     // Legacy `_/`-prefixed map key still resolves for the matching model only:
@@ -166,79 +145,24 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       "_/qwen-image-2/image": enhancedMap["qwen-image-2/image"],
     }
     assert.equal(
-      selectActiveEnhancedEntry(prefixed, "qwen-image-2/image", "basis-2", "qwen4")?.prompt,
+      selectActiveEnhancedEntry(prefixed, "qwen-image-2/image", holds("qwen-image-2/image"), "qwen4")?.prompt,
       "Edit <image1> to place <image2> in a lantern-lit courtyard.",
     )
   })
 
-  it("honors cr-675 basis_holds for legacy bases while preserving cross-model isolation", () => {
-    const enhancedMap = {
-      "minimax-h3/generate": {
-        prompt: "An earlier build's video rewrite without length/sound suffix.",
-        active: true,
-        basis: "991ae6150633f56e",
-        rewriter: "qwen4",
-      },
-      "minimax-h3/edit": {
-        prompt: "A silent video-edit rewrite.",
-        active: true,
-        basis: "991ae6150633f56e+generate_audio=false",
-        rewriter: "qwen4",
-      },
-    }
-
-    // Legacy basis (without `+`) stands across length/sound suffix changes for the same model:
-    assert.equal(
-      selectActiveEnhancedEntry(
-        enhancedMap,
-        "minimax-h3/generate",
-        "991ae6150633f56e+duration_s=15,generate_audio=false",
-        "qwen4",
-      )?.prompt,
-      "An earlier build's video rewrite without length/sound suffix.",
-    )
-    // One written before the megapixels were set by hand stands. One written since hasn't read them, so back on Auto it doesn't (cl-1806).
-    const [unset, sized] = ["991ae6150633f56e+", "991ae6150633f56e++sized"]
-    const stands = (basis, now) => Boolean(selectActiveEnhancedEntry({ "qwen-image-2/image": { ...enhancedMap["minimax-h3/generate"], basis } }, "qwen-image-2/image", now, "qwen4"))
-    assert.deepEqual([stands(unset, sized), stands(sized, sized), stands(sized, unset)], [true, true, false])
-    // Cross-model isolation still holds even when the legacy prefix matches another model's entry:
-    assert.equal(
-      selectActiveEnhancedEntry(
-        enhancedMap,
-        "qwen-image-2/image",
-        "991ae6150633f56e+duration_s=15",
-        "qwen4",
-      ),
-      undefined,
-    )
-    // Modern `+`-suffixed entry matches only the exact length/sound settings it was written for:
-    assert.equal(
-      selectActiveEnhancedEntry(
-        enhancedMap,
-        "minimax-h3/edit",
-        "991ae6150633f56e+generate_audio=false",
-        "qwen4",
-      )?.prompt,
-      "A silent video-edit rewrite.",
-    )
-    assert.equal(
-      selectActiveEnhancedEntry(
-        enhancedMap,
-        "minimax-h3/edit",
-        "991ae6150633f56e+generate_audio=true",
-        "qwen4",
-      ),
-      undefined,
-    )
-    assert.equal(
-      selectActiveEnhancedEntry(
-        enhancedMap,
-        "minimax-h3/edit",
-        "991ae6150633f56e+",
-        "qwen4",
-      ),
-      undefined,
-    )
+  it("leaves it to Calcifer whether a full text holds, and who wrote it", () => {
+    const key = "minimax-h3/generate"
+    // What it was written from isn't compared here: the assistant's has a basis of its own kind.
+    const entry = { prompt: "summary: A boat.", active: true, basis: "plan:991ae6150633f56e", rewriter: "qwen4", rewriter_label: "Qwen-4" }
+    const full = (more) => ({ model: `_/${key}`, by: "assistant", holds: true, ...more })
+    const sent = (now) => selectActiveEnhancedEntry({ [key]: entry }, key, now, "qwen4")
+    assert.equal(sent(full()), entry)
+    assert.deepEqual([sent(full({ holds: false })), sent(full({ model: "qwen-image-2/image" })), sent(undefined)], [undefined, undefined, undefined])
+    const by = (now, held = entry) => writerOf(held, key, now)
+    assert.deepEqual([by(full()), by(full({ holds: false })), by(full({ by: "rewriter" }))], ["the assistant", "the assistant", "Qwen4"])
+    assert.equal(by(full({ by: "rewriter" }), { ...entry, rewriter: "official", rewriter_label: "MiniMax-H3-Image PE" }), "MiniMax-H3-Image PE")
+    // Nothing is said of a draft that isn't the open one, or of another model's text.
+    assert.deepEqual([by(undefined), by(full({ model: "qwen-image-2/image" })), by(full(), {})], [undefined, undefined, undefined])
   })
 
   it("shows calm Queued for Qwen-4… -> Enhancing… -> Ready transitions with cross-model isolation (cl-1855)", () => {
@@ -360,25 +284,24 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       "ideogram-4-6/generate": {
         prompt: "{\"instruction_caption\":{\"high_level_instruction\":\"...\"}}",
         active: true,
-        basis: "basis-1",
         rewriter: "qwen4",
         omitted_references: ["ashlyn.face"],
       },
     }
-    const asset = { tool: "ideogram-4-6/generate", basis: "basis-1" }
+    const asset = { tool: "ideogram-4-6/generate", full: { model: "ideogram-4-6/generate", by: "rewriter", holds: true } }
 
     // Active qwen4 entry with global Settings = "qwen4" reports omitted refs.
     assert.deepEqual(
       readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "qwen4"),
       ["ashlyn.face"],
     )
-    // Switching global Settings to "off" or "official" clears stale qwen4 skipped badges!
+    // Switching global Settings to "off", or to one whose text this isn't, clears its skipped badges.
     assert.deepEqual(
       readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "off"),
       [],
     )
     assert.deepEqual(
-      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", asset, "official"),
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", { ...asset, full: { ...asset.full, holds: false } }, "official"),
       [],
     )
     // Explicit per-box rewriter override ("qwen4") still matches even if global Settings is "off".
@@ -391,9 +314,9 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       readDraftOmittedReferences(makeStore({ enhanced, rewriter: "off" }), "Shot", asset, "qwen4"),
       [],
     )
-    // Missing asset.basis returns [] (matching selectActiveEnhancedEntry).
+    // Without Calcifer's word there's none (matching selectActiveEnhancedEntry).
     assert.deepEqual(
-      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", { tool: "ideogram-4-6/generate", basis: undefined }, "qwen4"),
+      readDraftOmittedReferences(makeStore({ enhanced }), "Shot", { tool: "ideogram-4-6/generate" }, "qwen4"),
       [],
     )
   })

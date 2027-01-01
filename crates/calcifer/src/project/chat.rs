@@ -43,7 +43,7 @@ pub(crate) struct Turn {
     /// What of its words was pasted (`Runs::pasted`). `prompt` has it marked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pasted: Vec<(u32, u32)>,
-    /// What its model was told of the project before that (`functions::told`), when that was new to the conversation. Sent again as it
+    /// What its model was told of what its person was looking at (`assistant::looking`). Sent again as it
     /// was, as all of a conversation is, or what's saved of it would be read again.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub told: String,
@@ -147,11 +147,10 @@ impl Did {
 
     /// Its words as the model reads them, with its file as a question's mention gives one.
     pub(crate) fn text(&self) -> Value {
-        let again = if self.again { "\n\nYou called this already and it said the same. Do something else, or answer the person." } else { "" };
         match &self.file {
-            None => json!(format!("{}{again}", self.output)),
+            None => json!(self.output),
             Some(file) => json!({
-                "text": format!("{}{again}\n<{}>", self.output, file.name),
+                "text": format!("{}\n<{}>", self.output, file.name),
                 "references": [{"key": file.name, "type": file.kind, "file": file.sha256, "description": "", "role": "reference"}],
             }),
         }
@@ -247,9 +246,12 @@ impl Turn {
         self.calls = (calls.into_iter())
             .map(|Call { id, name, arguments }| Called { own: self.functions.contains(&name), id, name, arguments, did: String::new(), failed: false, made: vec![] })
             .collect();
-        if !self.calls.is_empty() {
-            self.thinking = item["thinking"].as_str().unwrap_or_default().to_owned();
-        }
+        self.thinking = item["thinking"].as_str().unwrap_or_default().to_owned();
+    }
+
+    /// Whether its answer still had something to do: a message that goes on from it came in between, and is no end of the work.
+    pub(crate) fn meanwhile(&self) -> bool {
+        self.own().next().is_some() && self.ended.is_empty()
     }
 
     /// Its answer's calls of Cozy's own functions.
@@ -554,20 +556,6 @@ pub(crate) fn view(folder: &Folder, lock: &Lock, name: &str, after: &str, return
     Ok(view)
 }
 
-/// `turn` of box `name`, told before its question what boxes there are (`told`), unless the conversation says that already, and `now`, which is of
-/// this question alone.
-pub(crate) fn tells(lock: &Lock, name: &str, prompt: &str, payload: &mut Map<String, Value>, turn: &mut Turn, told: String, now: String) {
-    let held = lock.asset(name);
-    let before = held.zip(turn.after.as_ref()).and_then(|(held, after)| Some(line(held, held.by_id(after)?).0)).unwrap_or_default();
-    let last = before.iter().find(|(_, turn)| turn.told.starts_with(super::functions::BOXES_NOW));
-    let told = if last.is_some_and(|(_, turn)| turn.told.starts_with(&told)) { String::new() } else { told };
-    let told = [told, now].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
-    if !told.is_empty() {
-        turn.told = told;
-        payload.insert(prompt.to_owned(), turn.question());
-    }
-}
-
 /// Why `run`'s answer ends before its model was done: someone stopped it, it reached its longest answer or longest conversation, or the
 /// GPU had no room for more of it.
 pub(crate) fn cut_short(run: &Run) -> Option<&str> {
@@ -592,6 +580,11 @@ pub(crate) fn line<'a>(held: &'a Asset, last: &'a folder::Version) -> (Vec<(&'a 
         cut = turn.after.is_some() && next.is_none();
     }
     (line, cut)
+}
+
+/// Where in `line`, newest first, the question stands that began the work: not one that came in between.
+pub(crate) fn began(line: &[(&folder::Version, &Turn)]) -> Option<usize> {
+    (0..line.len()).find(|at| line[*at].1.asks() && !line.get(at + 1).is_some_and(|(_, before)| before.meanwhile()))
 }
 
 /// Those of `line`'s turns, newest first, a model gets as they were, and the summary it gets in place of the others: `next`, one made for
@@ -623,6 +616,9 @@ fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::V
         if !turn.calls.is_empty() {
             let calls = turn.calls.iter().map(|call| json!({"id": call.id, "name": call.name, "arguments": call.arguments}));
             answer["calls"] = calls.collect();
+        }
+        // Qwen4 reads all its earlier thoughts again, not only those before a call.
+        if !turn.thinking.is_empty() {
             answer["thinking"] = json!(turn.thinking);
         }
         let asked = (turn.asks() && !alone(version)).then(|| json!({"role": "user", "text": turn.question()}));
