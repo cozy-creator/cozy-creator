@@ -167,7 +167,7 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, item)): Path<(
         let lock = folder.lock()?;
         // A box's row waits for such a render by itself (`purge`); a take's has no box any more to be known by.
         if is.take.is_some() && lock.asset(&is.name).is_some_and(|held| purge::Used::of(folder, &lock).uses(held)) {
-            return Err(Error::new(Kind::Conflict, "deleted_in_use", format!("A render that waits or runs may still read {}. Delete it once that's over.", is.name)));
+            return Err(Error::new(Kind::Conflict, "deleted_in_use", format!("A render or a question that waits or runs may still read {}. Delete it once that's over.", is.name)));
         }
         history::without(folder, &of.gone)?;
         folder.update_lock(|lock| match &of.gone {
