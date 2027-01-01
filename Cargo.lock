@@ -3686,6 +3686,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "scene-plan"
+version = "0.30.0-dev"
+dependencies = [
+ "scene",
+ "serde_json",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"

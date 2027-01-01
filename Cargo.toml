@@ -39,6 +39,7 @@ members = [
     "crates/project-mount",
     "crates/cozy-runtime",
     "crates/scene",
+    "crates/scene-plan",
     "crates/strassen",
     "crates/strassen-components",
     "crates/strassen-kernels",
