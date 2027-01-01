@@ -207,21 +207,26 @@ async fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner)
     for n in 1..=PICTURES { std::fs::write(scratch.support_dir.join(format!("p{n:03}.png")), [&picture[..], format!("{n}").as_bytes()].concat())?; }
     let boxes: String = (1..=PICTURES).map(|n| format!("p{n}:\n  kind: image\n  takes:\n    - file: {}\n", scratch.support_dir.join(format!("p{n:03}.png")).display())).collect();
     runner.run_ok_stdin("bring in many pictures", &["apply", "-f", "-", "--json"], &scratch.path, &boxes)?;
-    let outside = pictures_outside(&scratch.path)?.iter().filter(|path| path.starts_with(scratch.path.join(".thumbs"))).count();
-    if outside >= PICTURES { return Err(JourneyError::Assertion("all thumbnails were there before the project was encrypted: this proves nothing".into())); }
+    // A page asks for them all, and two are drawn at a time.
+    let ((url, token), http) = (calcifer(runner)?, http_client()?);
+    let ask = async |hex: &String| http.get(format!("{url}/v1/projects/{id}/thumbs/{hex}")).bearer_auth(&token).send().await.map(|answer| answer.status()).map_err(|e| JourneyError::Assertion(e.to_string()));
+    let hashes = |at: &std::path::Path| -> Result<Vec<_>, JourneyError> { Ok(std::fs::read_dir(at.join("files"))?.flatten().filter_map(|file| file.path().file_stem().map(|hex| hex.to_string_lossy().into_owned())).collect()) };
+    for hex in &hashes(&scratch.path)? { ask(hex).await?; }
+    let store = scratch.path.join(".thumbs");
+    let drawn = || std::fs::read_dir(&store).map_or(0, |all| all.count());
+    super::j8_rental_disk::until("the first thumbnail", || Ok(drawn() > 0))?;
     let changed = runner.run_json("encrypt it", &["vault", "encrypt", "--passphrase-file", &pass, "--json"], &scratch.path)?;
     let status = runner.run_json("where it's open", &["vault", "status", "--json"], &scratch.path)?;
     let view = std::path::PathBuf::from(status["view"].as_str().ok_or_else(|| JourneyError::Assertion(format!("no view: {status}, {changed}")))?);
     // Asked for as a page does: what a change of storage cut short is drawn then.
-    let ((url, token), http) = (calcifer(runner)?, http_client()?);
-    let pictures = std::fs::read_dir(view.join("files"))?.flatten().filter_map(|file| file.path().file_stem().map(|hex| hex.to_string_lossy().into_owned())).collect::<Vec<_>>();
+    let pictures = hashes(&view)?;
     if pictures.len() != PICTURES { return Err(JourneyError::Assertion(format!("{} of {PICTURES} pictures are in the encrypted project", pictures.len()))); }
     for hex in &pictures {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
-            let answer = http.get(format!("{url}/v1/projects/{id}/thumbs/{hex}")).bearer_auth(&token).send().await.map_err(|e| JourneyError::Assertion(e.to_string()))?;
-            if answer.status() == 200 { break; }
-            if answer.status() != 202 || std::time::Instant::now() > until { return Err(JourneyError::Assertion(format!("a thumbnail didn't come: {}", answer.status()))); }
+            let answer = ask(hex).await?;
+            if answer == 200 { break; }
+            if answer != 202 || std::time::Instant::now() > until { return Err(JourneyError::Assertion(format!("a thumbnail didn't come: {answer}"))); }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -229,7 +234,7 @@ async fn encrypted_among_thumbnails(config: &HarnessConfig, runner: &CozyRunner)
     if !found.is_empty() { return Err(JourneyError::Assertion(format!("{} pictures lie outside the project's store: {:?}", found.len(), &found[..found.len().min(3)]))); }
 
     runner.run_json("lock it", &["lock", "--json"], &scratch.path)?;
-    let (store, thumb) = (scratch.path.join(".thumbs"), format!("{}-512-0.webp", random_hex(32)));
+    let thumb = format!("{}-512-0.webp", random_hex(32));
     std::fs::create_dir(&store)?;
     for name in [&thumb, "mine.png"] { std::fs::copy(scratch.support_dir.join("p001.png"), store.join(name))?; }
     runner.run_json("open it again", &["vault", "unlock", "--passphrase-file", &pass, "--json"], &scratch.path)?;
