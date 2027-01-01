@@ -23,8 +23,28 @@ pub(crate) struct Read {
 /// Says what is read for a block. What can't be read ahead isn't in it.
 pub(crate) type ReadsOf = Box<dyn Fn(&[WeightRef]) -> Vec<Read> + Send>;
 
+/// Of blocks of these sizes that every step reads in turn, those that stay in RAM, where `room` is less than all of them. The page cache by
+/// itself keeps what was read last, which in a round is what's needed last. Each block has a rank of its own, and the ranks lie evenly in the
+/// round (the golden section's multiples), so the disk brings about as much at any time, and with less room some leave but no others come.
+pub(super) fn stay_in_ram(sizes: &[u64], room: u64) -> Vec<bool> {
+    let mut by_rank: Vec<usize> = (0..sizes.len()).collect();
+    by_rank.sort_by_key(|&at| (at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let (mut stay, mut kept) = (vec![false; sizes.len()], 0);
+    for at in by_rank {
+        kept += sizes[at];
+        if kept > room {
+            break;
+        }
+        stay[at] = true;
+    }
+    stay
+}
+
 pub(super) struct Ahead<B: DmaRingBackend> {
     round: Vec<Vec<WeightRef>>,
+    /// Which of them stay in RAM. The others leave it once they're read, as soon as it's sure that they come again and again.
+    stay: Vec<bool>,
+    comes_again: bool,
     reads_of: ReadsOf,
     /// The block whose turn it is, counted on from round to round.
     turn: u64,
@@ -55,11 +75,12 @@ pub(super) struct Fill {
     turn: u64,
     reads: Vec<(UploadSource, Range<usize>)>,
     ends: bool,
+    stays: bool,
 }
 
 impl<B: DmaRingBackend> Ahead<B> {
-    pub(super) fn new(round: Vec<Vec<WeightRef>>, reads_of: ReadsOf) -> Self {
-        Self { round, reads_of, turn: 0, pieces: VecDeque::new(), next: Next { turn: 0, reads: None } }
+    pub(super) fn new(round: Vec<Vec<WeightRef>>, stay: Vec<bool>, reads_of: ReadsOf) -> Self {
+        Self { round, stay, comes_again: false, reads_of, turn: 0, pieces: VecDeque::new(), next: Next { turn: 0, reads: None } }
     }
 
     pub(super) fn is_of<'a>(&self, round: impl Iterator<Item = &'a Vec<WeightRef>>) -> bool {
@@ -68,6 +89,20 @@ impl<B: DmaRingBackend> Ahead<B> {
 
     fn block(&self, turn: u64) -> &[WeightRef] {
         &self.round[(turn % self.round.len() as u64) as usize]
+    }
+
+    /// The next step copies in the same: it's a round. What goes through once, such as a prompt, leaves the page cache as it finds it.
+    pub(super) fn comes_again(&mut self) {
+        self.comes_again = true;
+    }
+
+    fn stays(&self, turn: u64) -> bool {
+        !self.comes_again || self.stay.get((turn % self.round.len() as u64) as usize).copied().unwrap_or(true)
+    }
+
+    /// Whether the block whose turn it is stays in RAM.
+    pub(super) fn this_stays(&self) -> bool {
+        self.stays(self.turn)
     }
 
     /// It's the turn of `weights`. Returns the pieces of blocks that were passed over. False if the round hasn't got them.
@@ -141,15 +176,15 @@ impl<B: DmaRingBackend> Ahead<B> {
                 }
             }
             if !reads.is_empty() {
-                return Some(Fill { turn, reads, ends });
+                return Some(Fill { turn, reads, ends, stays: self.stays(turn) });
             }
             self.next = Next { turn: turn + 1, reads: None };
         }
         None
     }
 
-    pub(super) fn is_filled_with(&mut self, Fill { turn, reads, ends }: Fill, fill: impl FnOnce(Vec<(UploadSource, Range<usize>)>) -> Filling<B::Slot>) {
-        let filling = fill(reads.clone());
+    pub(super) fn is_filled_with(&mut self, Fill { turn, reads, ends, stays }: Fill, fill: impl FnOnce(Vec<(UploadSource, Range<usize>)>, bool) -> Filling<B::Slot>) {
+        let filling = fill(reads.clone(), stays);
         self.pieces.push_back(AheadPiece { turn, filling, reads: reads.into(), ends, parts: Vec::new() });
     }
 

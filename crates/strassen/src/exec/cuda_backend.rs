@@ -37,7 +37,7 @@ use crate::exec::dma_stage::PinnedDmaConfig;
 #[cfg(feature = "cuda")]
 use crate::exec::dma_stage::{DmaUploadOutcome, LockedCopies, PinnedDmaRing, UploadSource, reach};
 #[cfg(feature = "cuda")]
-use crate::exec::read_ahead::Read;
+use crate::exec::read_ahead::{Read, stay_in_ram};
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
 use crate::exec::executor::{
@@ -14112,13 +14112,25 @@ impl LiveExecBackend {
             _ => None,
         });
         let streams = copied_each_step().next().is_some();
+        let mut stay = Vec::new();
         if streams && !dma_ring.follows(copied_each_step()) {
             let (from_files, kept) = weight_source.map_or((0, 0), |source| in_files_and_kept(copied_each_step().flatten(), source));
-            let free = u64::try_from(varena::ledger::host::admission(&varena::ledger::host::budget())).unwrap_or(0);
+            let free = u64::try_from(varena::ledger::host::admission(&varena::ledger::host::budget())).unwrap_or(0).saturating_add(dma_ring.bytes() as u64);
             // Before copies are merged, which take all the RAM that is left.
-            let bytes = reach(from_files, free.saturating_add(dma_ring.bytes() as u64), kept);
+            let bytes = reach(from_files, free, kept);
             dma_ring.resize(bytes)?;
-            tracing::info!(from_files_mib = from_files >> 20, free_mib = free >> 20, merged_mib = kept >> 20, wanted_mib = bytes >> 20, locked_mib = dma_ring.bytes() >> 20, "streamed weights are read ahead");
+            let mut stays = from_files;
+            if let Some(source) = weight_source
+                && from_files > free
+                // Ranks of one computer read the same file at different times.
+                && !graph.ulysses_rank.is_distributed()
+                && !copied_each_step().flatten().any(|weight| source.adapters_for_ref(weight).is_ok_and(|adapters| adapters.is_some()))
+            {
+                let blocks: Vec<u64> = copied_each_step().map(|block| in_files_and_kept(block.iter(), source).0).collect();
+                stay = stay_in_ram(&blocks, free.saturating_sub(bytes as u64));
+                stays = blocks.iter().zip(&stay).filter_map(|(bytes, stays)| stays.then_some(bytes)).sum();
+            }
+            tracing::info!(from_files_mib = from_files >> 20, free_mib = free >> 20, merged_mib = kept >> 20, stays_mib = stays >> 20, wanted_mib = bytes >> 20, locked_mib = dma_ring.bytes() >> 20, "streamed weights are read ahead");
         } else if !streams && !(missing_keys.is_empty() && rooms.is_empty()) {
             // Another stage begins, or a mixture that was streamed gets its slots back.
             dma_ring.rest()?;
@@ -14587,7 +14599,7 @@ impl LiveExecBackend {
         if streams && let (Some(ring), Some(source)) = (&mut state.dma_ring, &self.weight_source) {
             ring.follow(copied_each_step(), || {
                 let source = Arc::clone(source);
-                Box::new(move |weights| reads_ahead(weights, &*source))
+                (Box::new(move |weights| reads_ahead(weights, &*source)), stay)
             })?;
         }
 

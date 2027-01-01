@@ -128,6 +128,13 @@ impl UploadSource {
         }
     }
 
+    /// Its first `len` bytes needn't stay in the page cache.
+    fn leaves_ram(&self, len: usize) {
+        if let Self::File(file, at) = self {
+            platform::durable::wont_need(file, *at, len as u64);
+        }
+    }
+
     pub(super) fn read(&self, buf: &mut [u8]) -> Result<(), ExecError> {
         let err = |detail: String| ExecError::Backend {
             context: "dma_ring_read".to_owned(),
@@ -262,7 +269,8 @@ pub(super) struct Filling<S> {
 
 #[cfg(any(feature = "cuda", test))]
 impl<S: AsMut<[u8]> + Send + 'static> Filling<S> {
-    fn begin(slot: S, reads: Vec<(UploadSource, Range<usize>)>, wanted: Wanted) -> Self {
+    /// Without `stays`, what is read leaves the page cache again.
+    fn begin(slot: S, reads: Vec<(UploadSource, Range<usize>)>, wanted: Wanted, stays: bool) -> Self {
         let waits = Arc::new(Mutex::new(Some(slot)));
         let (send, filled) = mpsc::sync_channel(1);
         let slot = Arc::clone(&waits);
@@ -271,7 +279,14 @@ impl<S: AsMut<[u8]> + Send + 'static> Filling<S> {
             let buf = slot.as_mut();
             let read = reads
                 .into_iter()
-                .try_for_each(|(src, range)| src.read(&mut buf[range]));
+                .try_for_each(|(src, range)| {
+                    let len = range.len();
+                    src.read(&mut buf[range])?;
+                    if !stays {
+                        src.leaves_ram(len);
+                    }
+                    Ok(())
+                });
             let _ = send.send((slot, read));
         }));
         Self { waits, filled }
@@ -389,16 +404,19 @@ impl<B: DmaRingBackend> DmaRing<B> {
     }
 
     /// A step begins that copies in the weights of these blocks, in this order, as those behind it will: they're read ahead, up to the ring's
-    /// size, and `reads_of` says what that is for a block. If that's what the ring follows already, it goes on with it.
+    /// size. `reads_of` says what that is for a block, and which blocks stay in RAM. If that's what the ring follows already, it goes on with it.
     pub(crate) fn follow<'a>(
         &mut self,
         round: impl Iterator<Item = &'a Vec<WeightRef>> + Clone,
-        reads_of: impl FnOnce() -> ReadsOf,
+        reads_of: impl FnOnce() -> (ReadsOf, Vec<bool>),
     ) -> Result<(), ExecError> {
         self.refused = false;
-        if !self.follows(round.clone()) {
+        if self.follows(round.clone()) {
+            self.ahead.as_mut().into_iter().for_each(Ahead::comes_again);
+        } else {
             self.forget();
-            self.ahead = Some(Ahead::new(round.cloned().collect(), reads_of()));
+            let (reads_of, stay) = reads_of();
+            self.ahead = Some(Ahead::new(round.cloned().collect(), stay, reads_of));
         }
         self.read_on()
     }
@@ -436,7 +454,7 @@ impl<B: DmaRingBackend> DmaRing<B> {
                 self.idle.push(slot);
                 break;
             };
-            ahead.is_filled_with(fill, |reads| Filling::begin(slot, reads, Wanted::Ahead));
+            ahead.is_filled_with(fill, |reads, stays| Filling::begin(slot, reads, Wanted::Ahead, stays));
         }
         Ok(())
     }
@@ -635,8 +653,9 @@ impl<B: DmaRingBackend> DmaRing<B> {
         let Some(piece) = self.open.take() else {
             return;
         };
+        let stays = !self.in_turn || self.ahead.as_ref().is_none_or(Ahead::this_stays);
         self.reading.push_back(Reading {
-            filling: Filling::begin(piece.slot, piece.reads, Wanted::Now),
+            filling: Filling::begin(piece.slot, piece.reads, Wanted::Now, stays),
             parts: piece.parts,
             then: Vec::new(),
         });

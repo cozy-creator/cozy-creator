@@ -28,7 +28,7 @@ pub mod wal;
 pub use commits::Durable;
 pub use disk::{
     DiskClass, Filesystem, cached, cached_pages, cached_pages_each, cached_runs, filesystem,
-    open_direct, page_size, renames_after_data, uncached_runs, will_need,
+    open_direct, page_size, renames_after_data, will_need, wont_need,
 };
 pub use private::{create_private_new, make_private_dir, open_to_others, shut_to_others};
 

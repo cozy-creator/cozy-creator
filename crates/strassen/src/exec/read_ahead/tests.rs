@@ -251,7 +251,7 @@ fn run(graph: &OpGraph, weights: &Weights, slots: usize, pieces: usize, eager: O
     }).collect();
     assert_eq!((plan.ring_slots, round.len()), (slots.min(2), if slots > 2 { 10 - slots } else { 8 }));
     for _step in 0..3 {
-        ring.follow(round.iter(), || reads_of(weights)).unwrap();
+        ring.follow(round.iter(), || (reads_of(weights), Vec::new())).unwrap();
         let mut places = BTreeMap::new();
         for op in &schedule {
             match op {
@@ -349,7 +349,7 @@ fn blocks_are_read_before_they_are_asked_for_and_once_a_round() {
     let reads = |nth: usize| weights[&format!("w{nth}")].reads.load(Ordering::SeqCst);
     let card = Card::new(&[PIECE], Some(COPIES));
     let (mut ring, _) = ring(&card, 3);
-    ring.follow(round.iter(), || reads_of(&weights)).unwrap();
+    ring.follow(round.iter(), || (reads_of(&weights), Vec::new())).unwrap();
     for step in 1..=4 {
         for (nth, block) in round.iter().enumerate() {
             // This block and the two behind it, over the end of the step too.
@@ -362,7 +362,7 @@ fn blocks_are_read_before_they_are_asked_for_and_once_a_round() {
             assert!(card.0.lock().unwrap().memory[0] == **weights[&block[0].key].bytes);
         }
         // The same round goes on.
-        ring.follow(round.iter(), || reads_of(&weights)).unwrap();
+        ring.follow(round.iter(), || (reads_of(&weights), Vec::new())).unwrap();
     }
 }
 
@@ -393,7 +393,7 @@ fn whatever_comes_between_the_right_bytes_arrive_and_no_piece_is_lost() {
                         let read = |(nth, w): (usize, &WeightRef)| Read { src: source(&from, w), len: w.bytes as usize, ends: nth % 3 == ends };
                         block.iter().enumerate().filter(|(nth, _)| nth % 4 != left_out).map(read).collect()
                     };
-                    ring.follow(round.iter(), || Box::new(reads_of)).unwrap();
+                    ring.follow(round.iter(), || (Box::new(reads_of), Vec::new())).unwrap();
                 }
                 1 => ring.resize(any(20) * PIECE).unwrap(),
                 2 => assert!(ring.rest().unwrap() <= 20 * PIECE),
@@ -477,7 +477,7 @@ fn what_can_not_be_read_ends_the_load_that_asks_for_it() {
     let card = Card::new(&[PIECE], None);
     let (mut ring, _) = ring(&card, 4);
     let ahead = place.clone();
-    ring.follow(round.iter(), || Box::new(move |block| block.iter().map(|w| Read { src: ahead(w), len: PIECE, ends: false }).collect())).unwrap();
+    ring.follow(round.iter(), || (Box::new(move |block| block.iter().map(|w| Read { src: ahead(w), len: PIECE, ends: false }).collect()), Vec::new())).unwrap();
     let mut load = |nth: usize| ring.load_block(&round[nth], |ring| ring.queue(&0, 0, &place(&round[nth][0]), PIECE));
     load(0).unwrap();
     assert!(matches!(load(1), Err(ExecError::Backend { context, .. }) if context == "dma_ring_read"));
@@ -498,6 +498,71 @@ fn only_what_the_ram_can_not_hold_is_read_far_ahead() {
     assert_eq!((reach(20 * GB, 10 * GB, 0), reach(12 * GB, 2 * GB, 8 * GB)), (1_250_000_000, 1_250_000_000));
 }
 
+#[test]
+fn what_stays_in_ram_is_spread_over_the_round() {
+    // MAGI-2's Preview: a layer of 0.27 GB, then twelve heads' experts.
+    let sizes: Vec<u64> = (0..36).flat_map(|_| std::iter::once(270).chain([252; 12])).collect();
+    let all: u64 = sizes.iter().sum();
+    let layers = |stay: &[bool]| -> Vec<u64> { stay.chunks(13).zip(sizes.chunks(13)).map(|(stay, sizes)| stay.iter().zip(sizes).map(|(stays, size)| size * u64::from(*stays)).sum()).collect() };
+    for part in [3, 5, 7] {
+        let room = all * part / 10;
+        let stay = stay_in_ram(&sizes, room);
+        let of_layers = layers(&stay);
+        let kept: u64 = of_layers.iter().sum();
+        assert!(kept <= room && kept + 270 > room);
+        let even = room / 36;
+        assert!(of_layers.iter().all(|kept| kept.abs_diff(even) <= 2 * 270), "{even}: {of_layers:?}");
+        // A little less room: some leave, no others come.
+        let less = stay_in_ram(&sizes, room - room / 150);
+        assert!(less.iter().zip(&stay).all(|(less, more)| !less || *more) && less != stay);
+    }
+    assert_eq!((stay_in_ram(&sizes, 0), stay_in_ram(&sizes, all)), (vec![false; sizes.len()], vec![true; sizes.len()]));
+}
+
+/// What isn't to stay leaves the page cache once it's read, and only that.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_block_that_is_not_to_stay_leaves_the_page_cache() {
+    use std::io::Write;
+    const BLOCK: usize = 1 << 20;
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&vec![5; 4 * BLOCK]).unwrap();
+    // What was just written lies there in larger pieces than a block, which only leave whole. So it's read from the disk here, as models are.
+    file.sync_all().unwrap();
+    platform::durable::wont_need(&file, 0, 4 * BLOCK as u64);
+    let in_ram = platform::durable::cached_pages(&file, 0, 4 * BLOCK as u64).is_none_or(|(held, _)| held > 0);
+    let file = Arc::new(file);
+    let (refs, _) = weights([BLOCK; 4]);
+    let round: Vec<_> = refs.chunks(1).map(<[_]>::to_vec).collect();
+    let card = Card::new(&[BLOCK], None);
+    let config = PinnedDmaConfig { slot_bytes: BLOCK, max_total_bytes: 2 * BLOCK };
+    let mut ring = DmaRing::with_backend(card.clone(), COPIES, varena::PinnedHostBudget::with_limit(2 * BLOCK), config);
+    let place = { let (file, refs) = (Arc::clone(&file), refs.clone()); move |w: &WeightRef| UploadSource::File(Arc::clone(&file), (refs.iter().position(|of| of == w).unwrap() * BLOCK) as u64) };
+    let ahead = place.clone();
+    ring.follow(round.iter(), || (Box::new(move |block| block.iter().map(|w| Read { src: ahead(w), len: BLOCK, ends: false }).collect()), vec![true, false, true, false])).unwrap();
+    let held = [false, true].map(|comes_again| {
+        // The first step drops nothing: it may be the only one.
+        for _ in 0..1 + usize::from(comes_again) {
+            if comes_again {
+                ring.follow(round.iter(), || unreachable!()).unwrap();
+            }
+            for block in &round {
+                ring.load_block(block, |ring| ring.queue(&0, 0, &place(&block[0]), BLOCK)).unwrap();
+            }
+        }
+        card.join();
+        [0, 1, 2, 3].map(|block| platform::durable::cached_pages(&file, (block * BLOCK) as u64, BLOCK as u64))
+    });
+    ring.rest().unwrap();
+    // A temporary folder that lies in RAM keeps everything.
+    if let (false, [first, [Some((a, of)), Some((b, _)), Some((c, _)), Some((d, _))]]) = (in_ram, held) {
+        assert!(first.iter().all(|held| *held == Some((of, of))), "{first:?}");
+        // The piece read ahead last may have come back meanwhile.
+        assert!((a, c) == (of, of) && (b + d) * 4 <= 5 * of, "{held:?}");
+        eprintln!("looked at the page cache: {held:?}");
+    }
+}
+
 /// A moment without RAM costs one step, and a larger ring makes way for whoever can't do without.
 #[test]
 fn the_ring_grows_again_and_makes_way() {
@@ -509,7 +574,7 @@ fn the_ring_grows_again_and_makes_way() {
     let mut ring = DmaRing::with_backend(card.clone(), COPIES, Arc::clone(&budget), config);
     let others = budget.try_reserve(7 * PIECE).unwrap();
     let step = |ring: &mut DmaRing<Card>| {
-        ring.follow(round.iter(), || reads_of(&weights)).unwrap();
+        ring.follow(round.iter(), || (reads_of(&weights), Vec::new())).unwrap();
         for block in &round {
             queue_block(ring, 0, block, &weights).unwrap();
         }
