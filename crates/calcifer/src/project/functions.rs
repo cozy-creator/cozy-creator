@@ -484,8 +484,13 @@ impl Doing {
             let how = Terms { receipt: goes.receipt, whole: true, with: Some(&with), says: kept.asked, ..Terms::default() };
             return render_scoped(api, &project.id, runs, how).await.map(drop).map_err(|Refusal(why)| why);
         }
-        folder.act(|| {
+        let looked = did.file.clone();
+        let acted = folder.act(|| {
             (kept.wanted)()?;
+            // A moment goes with its film: shown once that's gone for good, it would stay.
+            if let Some(Looked { name, of: Some(film), .. }) = &looked && !folder.reading_lock(|lock| lock.files.contains_key(film))? {
+                return Err(wrong(format!("The film of {name} was deleted for good while it was looked through.")));
+            }
             match &then {
                 Then::Read | Then::Render { .. } | Then::Undo { .. } => {}
                 Then::Write { name, worked, expanded } => {
@@ -514,7 +519,11 @@ impl Doing {
                 }
             }
             (kept.came)(Came::Did(did.clone()))
-        })?;
+        });
+        if acted.is_err() && looked.is_some_and(|looked| looked.of.is_some()) {
+            super::kept::gone(project)?;
+        }
+        acted?;
         let followed = match then {
             Then::Write { worked, .. } => worked.done(api, project).await.map(drop),
             Then::Plan(work) => work.done(api, project).await,

@@ -50,8 +50,8 @@ async fn a_chat_saw(film: &Film, pictures: &[&std::path::PathBuf]) {
     film.project.folder.update_lock(|lock| lock.asset_mut("chat", "text").list(answer)).unwrap();
 }
 
-/// Answer `n` of the chat looks for `query` in Quay and keeps nothing, and search `run` finds `picture`. Then it's stopped.
-async fn a_chat_finds(film: &Film, n: u8, query: &str, run: u64, picture: &std::path::Path) {
+/// Answer `n` of the chat looks for `query` in Quay and keeps nothing.
+fn a_chat_looks(film: &Film, n: u8, query: &str) {
     let mut version = super::chat_tests::turn(n, n.into(), None, query);
     version.turn.as_mut().unwrap().functions = std::iter::once("find".to_owned()).collect();
     film.project.folder.act(|| {
@@ -59,11 +59,21 @@ async fn a_chat_finds(film: &Film, n: u8, query: &str, run: u64, picture: &std::
         super::Walk::new(&film.api, &film.project).land(&key, &super::chat_work_tests::calling(&[("find", json!({"name": "Quay", "query": query}))])).map(drop)
     }).unwrap();
     super::chat_work::go_on(&film.api, &film.project);
-    film.searched(run, Ok(Some(picture))).await;
+}
+
+/// What it's told of that.
+async fn a_chat_hears(film: &Film, n: u8) -> super::chat::Did {
     let did = || film.project.folder.lock().unwrap().asset("chat").unwrap().by_id(&super::chat_tests::id_of(n)).unwrap().turn.as_ref().unwrap().did.values().next().cloned();
     let shown = async { while did().is_none() { tokio::time::sleep(std::time::Duration::from_millis(20)).await } };
     tokio::time::timeout(std::time::Duration::from_secs(60), shown).await.expect("the chat isn't told what was found");
-    let file = did().unwrap().file.unwrap();
+    did().unwrap()
+}
+
+/// Both, and search `run` finds `picture`. Then the chat is stopped.
+async fn a_chat_finds(film: &Film, n: u8, query: &str, run: u64, picture: &std::path::Path) {
+    a_chat_looks(film, n, query);
+    film.searched(run, Ok(Some(picture))).await;
+    let file = a_chat_hears(film, n).await.file.unwrap();
     assert_eq!((file.sha256, file.of), (folder::hash(picture).unwrap(), Some(folder::hash(&film.clip).unwrap())));
     film.asks(Method::POST, "cancel", json!({"names": ["chat"]})).await;
     film.is_over().await;
@@ -295,6 +305,69 @@ fn a_moment_that_a_chat_was_shown_goes_with_its_film() {
         assert!(said(1).contains(&folder::hash(&robot).unwrap()) && !said(1).contains("was deleted"), "{}", said(1));
         let marked = folder.document().unwrap().unwrap().purged_files(&[]).unwrap();
         assert!(marked.contains(&folder::hash(&film.clip).unwrap()) && [&robot, &wooden].into_iter().all(|picture| !marked.contains(&folder::hash(picture).unwrap())), "{marked:?}");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A film is deleted for good while the assistant looks through it: it's told so, and is shown nothing that would stay.
+#[test]
+fn a_film_deleted_for_good_while_its_looked_through_shows_nothing() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let lamp = other_at(root.path(), "blue");
+        quay(&film).await;
+        film.asks(Method::POST, "assets", json!({"name": "chat", "exact": true, "kind": "text", "tool": super::chat_tests::TOOL, "fields": {}})).await;
+        a_chat_looks(&film, 1, "the lamp");
+        film.accepted(2).await;
+        film.asks(Method::DELETE, "assets/Quay", json!({})).await;
+        purge::purge(&film.project.folder, super::now_ms() + purge::window_ms() + 1).unwrap();
+        assert!(!has(&film, &film.clip), "nothing else has it");
+        film.searched(2, Ok(Some(&lamp))).await;
+        let did = a_chat_hears(&film, 1).await;
+        assert!(did.failed && did.file.is_none() && did.output.contains("was deleted for good"), "{did:?}");
+        film.asks(Method::POST, "cancel", json!({"names": ["chat"]})).await;
+        film.is_over().await;
+        assert!(!has(&film, &lamp));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A question on its way holds a moment: its film waits for that, and then both go.
+#[test]
+fn a_film_waits_for_a_question_that_holds_its_moment() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let (folder, lamp) = (&film.project.folder, other_at(root.path(), "blue"));
+        quay(&film).await;
+        film.asks(Method::POST, "assets", json!({"name": "chat", "exact": true, "kind": "text", "tool": super::chat_tests::TOOL, "fields": {}})).await;
+        a_chat_finds(&film, 1, "the lamp", 2, &lamp).await;
+        let asked = folder.written().unwrap();
+        let chat = asked.get("chat").unwrap().id.clone();
+        let (digest, snapshot) = asked.snapshot();
+        let mut question = super::chat_tests::turn(2, 2, Some(1), "And at noon?");
+        question.turn.as_mut().unwrap().prompt["references"] = json!([{"key": "lamp", "type": "image", "file": folder::hash(&lamp).unwrap()}]);
+        let take = folder::Take { key: question.id.clone(), asset: "chat".into(), number: 2, ..Default::default() };
+        folder.act(|| {
+            folder.keep_snapshot(&digest, &snapshot)?;
+            folder.update_walk(|walk| {
+                walk.walk.asks.push(folder::Ask { id: "waits".into(), digest: digest.clone(), takes: vec![take.clone()].into(), ..Default::default() });
+                walk.pending.insert(question.id.clone(), folder::Pending {
+                    kind: "text".into(), job: String::new(), ask: "waits".into(), asset: "chat".into(), version: question.clone(), run: 99, take: None, words: Some("text".into()),
+                    target: folder::Target::default(), stopped: false, box_id: chat.clone(),
+                });
+            })
+        }).unwrap();
+        super::assets::deleted(&film.api, &film.project, &film.project.id, "Quay").map_err(|refused| refused.0).unwrap();
+        let late = super::now_ms() + purge::window_ms() + 1;
+        purge::purge(folder, late).unwrap();
+        assert!(has(&film, &film.clip) && has(&film, &lamp));
+        folder.update_walk(|walk| { walk.pending.clear(); walk.walk.asks.clear(); }).unwrap();
+        purge::purge(folder, late).unwrap();
+        assert!(!has(&film, &film.clip) && !has(&film, &lamp));
         film.api.down().await.unwrap();
     });
 }
