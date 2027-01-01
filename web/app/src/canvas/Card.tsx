@@ -22,6 +22,7 @@ import {
 import { ChatCard } from "./ChatCard"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { CharacterFocus } from "./character/CharacterFocus"
+import { SceneFocus } from "./scene/SceneFocus"
 import type { CropRect } from "./cropMath"
 import { CropOverlay } from "./CropOverlay"
 import { FailedTakePanel } from "./FailedTakePanel"
@@ -34,7 +35,7 @@ import { Media, Thumb } from "./Media"
 import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceColumn"
 import { SlowNotice } from "./RenderTime"
 import { VideoTransport } from "./Segments"
-import { bodyWidth, shownOf, valuesOf, widthFor } from "./shown"
+import { bodyWidth, shownOf, valueIn, valuesOf, widthFor } from "./shown"
 import type { NodeRecord } from "./state"
 import { useNodeTake } from "./TakeDetails"
 import { TakeSigns } from "./TakeSigns"
@@ -492,6 +493,7 @@ export function FocusedCard({ name, actionsSlot }: { name: string; actionsSlot?:
   const view = useElement(name)
   if (!view) return null
   if (view.asset?.fields?.character != null) return <CharacterFocus key={view.id} name={name} view={view} />
+  if (valueIn(view, "scene") != null) return <SceneFocus key={view.id} name={name} view={view} />
   return (
     <CardBody
       key={store.idOf(name) ?? name}

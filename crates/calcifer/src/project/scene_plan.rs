@@ -4,6 +4,7 @@ use api::{
     calcifer::node::{self, Apply},
     error::{Error, Kind},
 };
+pub(super) use scene_plan::plan::Plan;
 use scene_plan::{kinds, plan};
 use serde_json::{Map, Value, json};
 use std::io::Write as _;

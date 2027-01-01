@@ -4394,6 +4394,60 @@ draft?: string | null, };
 export type Said = { level: NoteLevel, message: string, names?: Array<string>, };
 
 /**
+ * `GET /v1/projects/{id}/assets/{name}/scene`: a Scene as the page plays it. Each shot's grey clip is at `…/scene/{n}.mp4` and its first picture at
+ * `…/scene/{n}.png`, `n` from 1. Metres and degrees, as seen from the front; a turn of 0 looks there.
+ */
+export type SceneFilm = {
+/**
+ * Another one once anything of it changes: the clips and the pictures are asked for with it.
+ */
+rev: string,
+/**
+ * Each person's colour, `#rrggbb`.
+ */
+people: { [key in string]: string }, shots: Array<SceneShot>, };
+
+export type SceneMoment = { people: Array<ScenePerson>,
+/**
+ * Where the camera stands, and what it looks at.
+ */
+camera?: [[number, number], [number, number]] | null, };
+
+export type ScenePerson = { name: string, at: [number, number], turn: number,
+/**
+ * Where the top of their head is in the picture, as shares of its width and height. None: it's outside.
+ */
+head?: [number, number] | null, };
+
+export type SceneShot = { name: string, place: string, seconds: number,
+/**
+ * The camera runs on from the shot before.
+ */
+goes_on?: boolean,
+/**
+ * False: whom and what it's to show isn't there, so there's no clip of it.
+ */
+filmed: boolean,
+/**
+ * Width and depth. None: outdoors.
+ */
+room?: [number, number] | null,
+/**
+ * What stands there as it begins.
+ */
+things: Array<SceneThing>,
+/**
+ * What happens, and from which second on.
+ */
+does: Array<[number, string]>,
+/**
+ * Four times a second.
+ */
+moments: Array<SceneMoment>, };
+
+export type SceneThing = { name: string, at: [number, number], size: [number, number], };
+
+/**
  * A file or folder a client sent by content (`PUT /v1/files`): a file's digest, or a folder's
  * tree document's (`api::tree`), sent after each file it names.
  */

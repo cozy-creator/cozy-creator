@@ -1762,6 +1762,68 @@ pub struct AssetsRead {
     pub covered: Option<super::ProjectEventCursor>,
 }
 
+/// `GET /v1/projects/{id}/assets/{name}/scene`: a Scene as the page plays it. Each shot's grey clip is at `…/scene/{n}.mp4` and its first picture at
+/// `…/scene/{n}.png`, `n` from 1. Metres and degrees, as seen from the front; a turn of 0 looks there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SceneFilm {
+    /// Another one once anything of it changes: the clips and the pictures are asked for with it.
+    pub rev: String,
+    /// Each person's colour, `#rrggbb`.
+    pub people: std::collections::BTreeMap<String, String>,
+    pub shots: Vec<SceneShot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SceneShot {
+    pub name: String,
+    pub place: String,
+    pub seconds: f64,
+    /// The camera runs on from the shot before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goes_on: bool,
+    /// False: whom and what it's to show isn't there, so there's no clip of it.
+    pub filmed: bool,
+    /// Width and depth. None: outdoors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<[f64; 2]>,
+    /// What stands there as it begins.
+    pub things: Vec<SceneThing>,
+    /// What happens, and from which second on.
+    pub does: Vec<(f64, String)>,
+    /// Four times a second.
+    pub moments: Vec<SceneMoment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SceneThing {
+    pub name: String,
+    pub at: [f64; 2],
+    pub size: [f64; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SceneMoment {
+    pub people: Vec<ScenePerson>,
+    /// Where the camera stands, and what it looks at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<[[f64; 2]; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ScenePerson {
+    pub name: String,
+    pub at: [f64; 2],
+    pub turn: f64,
+    /// Where the top of their head is in the picture, as shares of its width and height. None: it's outside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<[f64; 2]>,
+}
+
 /// `GET /v1/projects/{id}/assets/{name}`: an asset and each of its versions, 1 first.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

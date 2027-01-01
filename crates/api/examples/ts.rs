@@ -125,6 +125,7 @@ fn main() {
     v.visit::<project::Imported>();
     v.visit::<project::Canvas>();
     v.visit::<project::CanvasPatched>();
+    v.visit::<project::SceneFilm>();
     v.visit::<project::History>();
     v.visit::<project::HistoryStep>();
     v.visit::<project::HistoryStepped>();

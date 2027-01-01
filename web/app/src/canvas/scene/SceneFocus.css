@@ -1,0 +1,202 @@
+.scene-focus {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) min(376px, 27vw);
+  grid-template-rows: minmax(0, 1fr) 173px;
+  gap: 16px;
+  min-width: 0;
+  min-height: 0;
+  outline: none;
+}
+.scene-view,
+.scene-plan,
+.scene-film {
+  min-width: 0;
+  background: var(--panel);
+  border: 1.5px solid var(--line2);
+  border-radius: 12px;
+  overflow: hidden;
+}
+/* The picture keeps its shape, so that the names stand over their heads. */
+.scene-view {
+  position: relative;
+  aspect-ratio: 1280 / 704;
+  max-width: 100%;
+  max-height: 100%;
+  justify-self: center;
+  align-self: center;
+  background: #ece9e2;
+}
+.scene-view video {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.scene-none {
+  margin: auto;
+  padding: 16px;
+  text-align: center;
+}
+.scene-view .scene-none {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+.scene-tag {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  padding: 0 8px;
+  border-radius: 5px;
+  font: 700 15px / 24px var(--mono);
+  color: #fff;
+  text-shadow: 0 0 2px #000, 0 0 3px #000;
+  pointer-events: none;
+}
+.scene-story {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 14px;
+  margin: 0;
+  text-align: center;
+  pointer-events: none;
+}
+.scene-story span {
+  display: inline-block;
+  max-width: 90%;
+  padding: 3px 13px;
+  border-radius: 7px;
+  background: #201b17c9;
+  color: #fff;
+  font-size: 18px;
+}
+.scene-plan {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px;
+}
+.scene-plan p {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+}
+.scene-plan svg {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  margin-top: 6px;
+}
+.scene-plan text {
+  text-anchor: middle;
+  font-size: 15px;
+  fill: #3f2f24;
+}
+.scene-plan .scene-who {
+  font-weight: 700;
+  fill: var(--ink);
+  paint-order: stroke;
+  stroke: #cec9c0;
+  stroke-width: 3px;
+}
+.scene-ground {
+  fill: #cec9c0;
+}
+.scene-ground[data-room] {
+  stroke: #8b857b;
+  stroke-width: 4;
+}
+.scene-thing {
+  fill: #aba598;
+  stroke: #7d776c;
+}
+.scene-camera {
+  fill: #225a7926;
+  stroke: #225a79;
+  stroke-width: 1.6;
+}
+.scene-film {
+  grid-column: 1 / -1;
+  padding: 10px 14px;
+}
+.scene-top {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 36px;
+  font: 18px var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.scene-play {
+  width: 40px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.scene-lane {
+  display: flex;
+  gap: 3px;
+  height: 104px;
+  margin-top: 8px;
+}
+.scene-shot {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0;
+  border: 1.5px solid var(--line2);
+  border-radius: 7px;
+  background: #ded8cc;
+  cursor: pointer;
+}
+.scene-shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 5px;
+}
+/* A take that goes on: the camera runs through. */
+.scene-shot[data-goes-on] {
+  margin-left: -3px;
+  border-left: 4px dotted var(--line2);
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+.scene-shot[aria-current] {
+  outline: 3px solid var(--ember);
+}
+.scene-shot-name,
+.scene-shot-long {
+  position: absolute;
+  max-width: calc(100% - 10px);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 0 6px;
+  border-radius: 5px;
+  font: 700 13px / 20px var(--mono);
+}
+.scene-shot-name {
+  left: 5px;
+  top: 5px;
+  background: #fffcf5ec;
+  color: #3f2f24;
+}
+.scene-shot-long {
+  right: 5px;
+  bottom: 5px;
+  border-radius: 10px;
+  background: #201b17c9;
+  color: #fff;
+}
+.scene-now {
+  position: absolute;
+  top: -5px;
+  bottom: -5px;
+  width: 2px;
+  background: var(--ember);
+  pointer-events: none;
+}

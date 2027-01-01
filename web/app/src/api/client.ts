@@ -79,6 +79,7 @@ import type {
   ProjectView,
   ProjectViewPatch,
   ProjectShowReply,
+  SceneFilm,
   Projects,
   Proven,
   Quote,
@@ -919,6 +920,16 @@ export class Client {
   shotRefPicture(id: string, name: string, shot: string, index: number, v?: string): string {
     const query = v ? `?v=${encodeURIComponent(v)}` : ""
     return `${project(id)}/assets/${encodeURIComponent(name)}/shots/${encodeURIComponent(shot)}/refs/${index}/picture${query}`
+  }
+
+  /** A Scene as its box plays it (cl-1959). */
+  sceneFilm(id: string, name: string, signal?: AbortSignal): Promise<SceneFilm> {
+    return this.json(`${project(id)}/assets/${encodeURIComponent(name)}/scene`, { signal })
+  }
+
+  /** Shot `number`'s grey clip or its still, as the Scene was at `rev`. */
+  sceneFile(id: string, name: string, number: number, as: "mp4" | "png", rev: string): string {
+    return `${project(id)}/assets/${encodeURIComponent(name)}/scene/${number}.${as}?rev=${rev}`
   }
 
   /** This version was looked at: it leaves the box's `unseen` in its project-owned activity journal (cl-928). No key: saying it twice is saying it once. */

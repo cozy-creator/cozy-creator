@@ -201,3 +201,40 @@ async fn a_scene_is_told_through_the_functions() {
     assert_eq!(call("finish", json!({"scene": "Morning"})).await.as_deref(), Ok("The film is 10 of 14 seconds long."));
     api.down().await.unwrap();
 }
+
+/// The page's film of a Scene (cl-1959): where everybody is, and each shot's clip and still, which leave nothing behind in the project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scene_is_played_from_memory() {
+    use crate::project::scene_film;
+    use axum::{body::to_bytes, http::header};
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let made = Bytes::from(json!({"nodes": {"Morning": {"kind": "scene", "scene": kiosk()}}}).to_string());
+    assert!(apply::apply(State(api.clone()), Path(project.id.clone()), Ok(made)).await.unwrap_or_else(|why| panic!("{:?}", why.0)).0.errors.is_empty());
+    let files = || {
+        let (mut all, mut left) = (vec![], vec![root.path().to_owned()]);
+        while let Some(dir) = left.pop() {
+            for file in std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path()) {
+                if file.is_dir() { left.push(file) } else if file.extension().is_some_and(|ext| ext == "png" || ext == "mp4") { all.push(file) }
+            }
+        }
+        all.sort();
+        all
+    };
+    let before = files();
+    let film = scene_film::show(State(api.clone()), Path((project.id.clone(), "Morning".to_owned()))).await.map_err(|why| why.0.message.to_string()).unwrap().0;
+    assert_eq!(film.shots.iter().map(|shot| (shot.name.as_str(), shot.seconds, shot.goes_on, shot.filmed, shot.moments.len())).collect::<Vec<_>>(), [("He comes", 10., false, true, 41), ("He goes", 6., true, true, 25)]);
+    assert_eq!((film.people["Orla"].as_str(), film.shots[0].does[0].1.as_str()), ("#c8b090", "Bastian comes in"));
+    let orla = &film.shots[0].moments[0].people[0];
+    assert!(orla.name == "Orla" && orla.head.is_some_and(|at| at.iter().all(|v| (0. ..1.).contains(v))), "{orla:?}");
+    for (file, kind, begins) in [("1.png", "image/png", &b"\x89PNG"[..]), ("2.mp4", "video/mp4", &b"ftyp"[..])] {
+        let answer = scene_film::picture(State(api.clone()), Path((project.id.clone(), "Morning".to_owned(), file.to_owned()))).await.map_err(|why| why.0.message.to_string()).unwrap();
+        assert_eq!((answer.headers()[header::CONTENT_TYPE].to_str().unwrap(), answer.headers()[header::CACHE_CONTROL].to_str().unwrap()), (kind, "private, no-store"));
+        let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        assert!(bytes[..12].windows(4).any(|part| part == begins), "{file}");
+    }
+    let gone = scene_film::picture(State(api.clone()), Path((project.id.clone(), "Morning".to_owned(), "3.mp4".to_owned()))).await.unwrap_err();
+    assert_eq!(&*gone.0.code, "scene_shot_unknown");
+    assert_eq!(files(), before, "nothing of it is on the disk");
+    api.down().await.unwrap();
+}

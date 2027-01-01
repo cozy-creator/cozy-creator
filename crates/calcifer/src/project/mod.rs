@@ -56,6 +56,7 @@ mod film_tests;
 mod plain_tests;
 #[cfg(test)]
 mod rewrite_tests;
+mod scene_film;
 mod scene_plan;
 #[cfg(test)]
 pub(crate) mod files_room_tests;
@@ -503,6 +504,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/messages/{take}", get(chat_line::read).patch(chat_line::change))
         .route("/v1/projects/{id}/read", post(assets::read_many))
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
+        .route("/v1/projects/{id}/assets/{name}/scene", get(scene_film::show))
+        .route("/v1/projects/{id}/assets/{name}/scene/{file}", get(scene_film::picture))
         .route("/v1/projects/{id}/assets/{name}/films/{film}", get(films::read).post(films::choose).delete(films::discard))
         .route("/v1/projects/{id}/assets/{name}/shots/{shot}/refs/{index}/picture", get(cutouts::picture))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
