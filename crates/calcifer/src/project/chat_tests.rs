@@ -739,7 +739,7 @@ async fn a_box_goes_on_with_what_its_answers_calls_returned() {
     let doc = project.read_for(&ask).unwrap();
     let payload = Map::from_iter([("prompt".to_owned(), doc.authoring_fields(doc.find("chat").unwrap())["prompt"].clone())]);
     let lock = project.folder.lock().unwrap();
-    let (went, view) = chat::turn(&project.folder, &lock, "chat", "prompt", &payload, next.after.as_deref(), &next.returned).unwrap();
+    let (went, view) = chat::turn(&project.folder, &lock, "chat", "prompt", &payload, next.after.as_deref(), &next.returned, false).unwrap();
     assert_eq!(json!(view.messages), json!([
         {"role": "user", "text": {"text": "Weather in Oslo?"}},
         {"role": "assistant", "text": "", "calls": [call], "thinking": "Oslo it is."},
@@ -753,7 +753,7 @@ async fn a_box_goes_on_with_what_its_answers_calls_returned() {
 
     // A person sees what they wrote, not what was sent, whatever their chat's tool calls that field.
     let payload = Map::from_iter([("question".to_owned(), json!("Hm, as it was sent"))]);
-    let (went, _) = chat::turn(&project.folder, &project.folder.lock().unwrap(), "chat", "question", &payload, Some(&id_of(2)), &[]).unwrap();
+    let (went, _) = chat::turn(&project.folder, &project.folder.lock().unwrap(), "chat", "question", &payload, Some(&id_of(2)), &[], false).unwrap();
     let version = Version { fields: Some(Map::from_iter([("question".to_owned(), json!("Hm"))])), turn: Some(went), ..Default::default() };
     assert_eq!(chat::asked(&version).unwrap().text, "Hm");
 }

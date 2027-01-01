@@ -768,7 +768,7 @@ const ROWS_AT: &str = "rows_at";
 
 /// What a build reads in a document, as a digest of what it reads in the one of `the_rows_form_is_what_a_document_reads_as`, which says what
 /// this has to be once that changed: builds that read the same take each other's rows (cl-1915).
-const ROWS_FORM: &str = "78a1ae14cb2249cf";
+const ROWS_FORM: &str = "b291e3afcc60c86f";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RowsAt {

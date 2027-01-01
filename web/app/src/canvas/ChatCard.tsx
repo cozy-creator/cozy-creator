@@ -49,10 +49,10 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     return typeof value === "string" ? value : ""
   }
   const typed = inComposer()
-  const busy = Boolean(live || (work ? !work.asks || saying === work.answer || !typed.trim() : saying))
+  const busy = Boolean(live || work || saying)
   // What's said now goes on once all that is done: an answer, what it calls for, a yes on its way, and what's in line already.
   const inLine = moving(line)
-  const behind = inLine.at(-1)?.take ?? live?.id ?? (work && !work.asks ? work.answer : undefined) ?? saying
+  const behind = inLine.at(-1)?.take ?? live?.id ?? work?.answer ?? saying
   const ready = Boolean(typed.trim()) && !(editing?.turn && busy)
   const stops = busy && !(live && talk.written)
 
@@ -257,7 +257,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             onSave={() => void store.save(name)}
             onSubmit={send}
           />
-          {(!stops || ready) && <button type="button" className="run chat-send" aria-label="Send" title={behind ? "Send once this is done (Enter)" : "Send (Enter)"} disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
+          {(!stops || ready) && <button type="button" className="run chat-send" aria-label="Send" title={behind && !work?.renders ? "Send once this is done (Enter)" : "Send (Enter)"} disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
           {stops && (
             <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : talk.ending === (work?.answer ?? saying)} onClick={() => {
                 if (live) return store.stopAsking(name, live)

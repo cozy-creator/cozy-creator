@@ -55,6 +55,17 @@ it("says what the assistant did, and what it was to do and in the end didn't", (
   assert.deepEqual(said(does("render", { names: ["Nets"] }, { failed: true, made: [{ box: "b1", name: "Nets", takes: ["t1"] }] })), [])
 })
 
+it("shows a take that the assistant stopped where it was begun, and says so once", () => {
+  const begun = does("render", { names: ["Ferry"] }, { did: "Rendering Ferry", made: [{ box: "b1", name: "Ferry", takes: ["t1", "t2"] }] })
+  const stop = does("cancel_render", { names: ["Ferry"] }, { did: "Stopped rendering Ferry", made: [{ box: "b1", name: "Ferry", takes: ["t2"] }] })
+  const shown = assistant.shownFor([begun, stop])
+  assert.deepEqual([shown.get(begun).map((card) => card.take), shown.get(stop)], [["t1", "t2"], []])
+  assert.deepEqual([...assistant.stoppedBy([{ calls: [begun, stop] }])], ["t2"])
+  // Its person stopped one: that one, and not another that they deleted.
+  assert.deepEqual([...assistant.stoppedBy([{ calls: [begun] }, { ended: "You stopped it.", stopped: ["t1"] }])], ["t1"])
+  assert.deepEqual(assistant.whatItDid([begun, stop, does("list_renders", {}, { did: "Looked at the renders" })]), ["Stopped rendering Ferry"])
+})
+
 it("knows the takes the assistant made and is making from a person's own", () => {
   const row = { prefixes: [
     { id: "a1", calls: [does("render", { names: ["Ferry"] }, { made: [{ box: "b1", name: "Ferry", takes: ["t1"] }] })] },
