@@ -1888,6 +1888,7 @@ impl Runs {
             let event = match kind {
                 Said::Answer => v1::Event::OutputTextDelta(delta),
                 Said::Thinking => v1::Event::ReasoningTextDelta(delta.reasoning()),
+                Said::Calling => v1::Event::CallingDelta(delta.calling()),
             };
             said.push(v1::RunEvent { sequence: 0, at_ms: now_ms() as i64, event });
         }

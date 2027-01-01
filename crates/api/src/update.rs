@@ -278,7 +278,7 @@ pub async fn install(
 /// A release beside the installed cozy, fetched, verified and run for its version, of which nothing has changed yet.
 pub struct Staged {
     new: tempfile::TempPath,
-    kernels: StagedKernels,
+    kernels: LaidKernels,
     installed: Installed,
     /// Homebrew has fetched it too, and changes its own cozy itself. Its mirror for the kernels, if there's one.
     homebrew: Option<Option<String>>,
@@ -295,23 +295,13 @@ impl Staged {
         self.homebrew.is_some()
     }
 
-    /// Takes the kernels' folder for `activate`. False: another cozy has it.
-    pub fn ready(&mut self, home: &platform::paths::Home) -> Result<bool, Error> {
-        if self.kernels._lock.is_none() {
-            self.kernels._lock = sidecars_lock(home)?.try_lock(platform::lock::Kind::Exclusive).map_err(|e| local("lock ~/.cozy/sidecars", io::Error::from(e)))?;
-        }
-        Ok(self.kernels._lock.is_some())
-    }
-
-    /// Puts it in the installed one's place, all of it or nothing.
+    /// Puts it in the installed one's place. Its kernels lie in their own folder already.
     pub async fn activate(mut self, home: &platform::paths::Home) -> Result<Installed, Error> {
         if let Some(download_url) = self.homebrew {
             return homebrew_install(home, &self.installed.binary, &self.installed.to, download_url.as_deref()).await;
         }
-        if self.kernels._lock.is_none() {
-            self.kernels._lock = Some(lock_sidecars(home)?);
-        }
-        self.installed.kernels = activate_binary_and_kernels(home, &self.installed.binary, &self.new, self.kernels)?;
+        activate(&self.installed.binary, &self.new)?;
+        self.installed.kernels = std::mem::take(&mut self.kernels.names);
         Ok(self.installed)
     }
 }
@@ -363,10 +353,10 @@ pub async fn stage(
     }
     let installed = Installed { to: version.clone(), binary: target.to_owned(), archive: release.archive.clone(), sha256, signer, kernels: vec![] };
     if stable.is_some() {
-        return Ok(Staged { new, kernels: StagedKernels::empty(), installed, homebrew: Some(download_url.map(str::to_owned)) });
+        return Ok(Staged { new, kernels: LaidKernels::default(), installed, homebrew: Some(download_url.map(str::to_owned)) });
     }
     let required_sms = host_required_kernel_sms();
-    let mut kernels = stage_pinned_kernels_for_candidate_with(
+    let kernels = stage_pinned_kernels_for_candidate_with(
         home,
         &new,
         binary,
@@ -377,8 +367,6 @@ pub async fn stage(
         fetch_kernel_blob,
     )
     .await?;
-    // Free while the release waits for its turn: what waits for the folder could be what it waits for.
-    kernels._lock = None;
     Ok(Staged { new, kernels, installed, homebrew: None })
 }
 
@@ -533,24 +521,11 @@ fn validate_safe_asset_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-struct StagedKernelItem {
-    local_name: String,
-    dest: PathBuf,
-    staged: tempfile::TempPath,
-}
-
-pub struct StagedKernels {
-    items: Vec<StagedKernelItem>,
-    _lock: Option<platform::lock::Held>,
-}
-
-impl StagedKernels {
-    fn empty() -> Self {
-        Self {
-            items: Vec::new(),
-            _lock: None,
-        }
-    }
+/// The kernels of a cozy on its way, in their own folder already: their names. They stay while this is there.
+#[derive(Default)]
+pub struct LaidKernels {
+    names: Vec<String>,
+    _used: Option<platform::lock::Held>,
 }
 
 fn sidecars_lock(home: &platform::paths::Home) -> Result<platform::lock::LockFile, Error> {
@@ -629,7 +604,7 @@ where
             ),
         ));
     }
-    let staged_kernels = stage_pinned_kernels_for_candidate_with(
+    let kernels = stage_pinned_kernels_for_candidate_with(
         home,
         &new,
         binary,
@@ -640,14 +615,14 @@ where
         fetch,
     )
     .await?;
-    let kernels = activate_binary_and_kernels(home, binary, &new, staged_kernels)?;
+    activate(binary, &new)?;
     Ok(Installed {
         to: version.clone(),
         binary: binary.to_owned(),
         archive: release.file.clone(),
         sha256: actual_sha256.to_ascii_lowercase(),
         signer: signer.to_owned(),
-        kernels,
+        kernels: kernels.names,
     })
 }
 
@@ -670,7 +645,7 @@ pub async fn co_install_pinned_kernels(
     if required_sms.is_empty() {
         return Ok(Vec::new());
     }
-    let staged = stage_pinned_kernels_for_candidate_with(
+    let laid = stage_pinned_kernels_for_candidate_with(
         home,
         binary,
         binary,
@@ -681,9 +656,7 @@ pub async fn co_install_pinned_kernels(
         fetch_kernel_blob,
     )
     .await?;
-    let backups = swap_staged_kernels(&staged.items)?;
-    cleanup_kernel_backups(&backups);
-    Ok(staged.items.into_iter().map(|i| i.local_name).collect())
+    Ok(laid.names)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -696,13 +669,13 @@ async fn stage_pinned_kernels_for_candidate_with<F, Fut>(
     required_sms: &[String],
     download_url: Option<&str>,
     mut fetch: F,
-) -> Result<StagedKernels, Error>
+) -> Result<LaidKernels, Error>
 where
     F: FnMut(String, PathBuf) -> Fut,
     Fut: std::future::Future<Output = Result<(File, String), Error>>,
 {
     if required_sms.is_empty() {
-        return Ok(StagedKernels::empty());
+        return Ok(LaidKernels::default());
     }
 
     let mut pins_cmd = std::process::Command::new(candidate_binary);
@@ -743,13 +716,12 @@ where
     let sidecars_root = home.sidecars();
     std::fs::create_dir_all(&sidecars_root)
         .map_err(|e| local("create ~/.cozy/sidecars", e))?;
-    let lock = lock_sidecars(home)?;
-    // If a prior activation was interrupted mid-swap (SIGKILL / power loss), roll it back
-    // cleanly before staging the next generation.
-    recover_interrupted_activation(home);
+    let _lock = lock_sidecars(home)?;
 
     let dirs = crate::sidecars::resolve_dirs_for_version(home, Some(install_binary), version)
-        .map_err(|e| local("prepare local GPU sidecar directory", e))?;
+        .map_err(|e| local("prepare local GPU sidecar directory", e))?
+        .with_kernels_of(&report, target, home);
+    std::fs::create_dir_all(&dirs.lib_dir).map_err(|e| local(&format!("create {}", dirs.lib_dir.display()), e))?;
     let mut search_dirs: Vec<PathBuf> = dirs
         .all_lib_dirs()
         .into_iter()
@@ -763,6 +735,7 @@ where
             }
         }
     }
+    search_dirs.extend(std::fs::read_dir(home.kernel_sets()).into_iter().flatten().flatten().map(|entry| entry.path()));
     if let Ok(entries) = std::fs::read_dir(&sidecars_root) {
         let mut version_dirs: Vec<PathBuf> = entries
             .flatten()
@@ -782,7 +755,7 @@ where
     }
     let probe_lib_dirs: Vec<&Path> = search_dirs.iter().map(PathBuf::as_path).collect();
 
-    let mut staged_items = Vec::new();
+    let mut staged_items: Vec<(String, PathBuf, tempfile::TempPath)> = Vec::new();
     for sm in required_sms {
         let pin = report.pins.iter().find(|p| p.target == target && p.sm == *sm);
         let valid_pin = pin.filter(|p| {
@@ -849,11 +822,7 @@ where
                     ));
                 }
                 validate_pinned_kernel_file(candidate_binary, &staged, is_metal, &probe_lib_dirs)?;
-                staged_items.push(StagedKernelItem {
-                    local_name: pin.local_name.clone(),
-                    dest,
-                    staged,
-                });
+                staged_items.push((pin.local_name.clone(), dest, staged));
                 continue;
             }
 
@@ -889,11 +858,7 @@ where
             let staged = staged(tempfile::NamedTempFile::from_parts(downloaded, part))
                 .map_err(|e| local("stage pinned kernel sidecar", e))?;
             validate_pinned_kernel_file(candidate_binary, &staged, is_metal, &probe_lib_dirs)?;
-            staged_items.push(StagedKernelItem {
-                local_name: pin.local_name.clone(),
-                dest,
-                staged,
-            });
+            staged_items.push((pin.local_name.clone(), dest, staged));
         } else if report.strict {
             return Err(Error::new(
                 Kind::Validation,
@@ -937,11 +902,7 @@ where
                             .map_err(|e| local(&format!("open {}", path.display()), e))?;
                         let staged = stage_binary(src, &dest)
                             .map_err(|e| local("stage unpinned kernel sidecar", e))?;
-                        staged_items.push(StagedKernelItem {
-                            local_name,
-                            dest,
-                            staged,
-                        });
+                        staged_items.push((local_name, dest, staged));
                     }
                 }
                 None => {
@@ -957,253 +918,23 @@ where
         }
     }
 
-    Ok(StagedKernels {
-        items: staged_items,
-        _lock: Some(lock),
+    for (_, dest, staged) in &staged_items {
+        platform::durable::place_program(dest, staged).map_err(|e| local(&format!("install {}", dest.display()), e))?;
+    }
+    let own = dirs.lib_dir.starts_with(home.kernel_sets());
+    let used = own.then(|| platform::lock::LockFile::new(dirs.lib_dir.join(crate::sidecars::IN_USE)).lock(platform::lock::Kind::Shared));
+    Ok(LaidKernels {
+        names: staged_items.into_iter().map(|(name, ..)| name).collect(),
+        _used: used.transpose().map_err(|e| local("mark the new kernels as used", io::Error::from(e)))?,
     })
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct KernelBackup {
-    dest: PathBuf,
-    backup: Option<PathBuf>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ActivationRecoveryRecord {
-    binary: PathBuf,
-    binary_previous: Option<PathBuf>,
-    kernels: Vec<KernelBackup>,
-}
-
-const ACTIVATION_RECOVERY_FILE: &str = ".cozy-update-activation.json";
-
-fn recovery_record_path(home: &platform::paths::Home) -> PathBuf {
-    home.sidecars().join(ACTIVATION_RECOVERY_FILE)
-}
-
-fn write_recovery_record(
-    home: &platform::paths::Home,
-    record: &ActivationRecoveryRecord,
-) -> Result<(), Error> {
-    let path = recovery_record_path(home);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| local(&format!("create {}", parent.display()), e))?;
+/// Puts `new` in the place of `binary`, whose program is kept beside it.
+fn activate(binary: &Path, new: &Path) -> Result<(), Error> {
+    if binary.exists() {
+        keep_previous(binary).map_err(|e| unwritable(binary, "keep a backup next to", e))?;
     }
-    let bytes = serde_json::to_vec(record)
-        .map_err(|e| local("serialize update activation recovery record", io::Error::other(e)))?;
-    platform::durable::replace(&path, &bytes, 0o600)
-        .map_err(|e| local("write update activation recovery record", e.into()))
-}
-
-fn clear_recovery_record(home: &platform::paths::Home) {
-    let _ = std::fs::remove_file(recovery_record_path(home));
-}
-
-/// Replays rollback of any interrupted activation recorded in `.cozy-update-activation.json`
-/// so a crash mid-swap restores the prior binary and kernel generation cleanly.
-fn recover_interrupted_activation(home: &platform::paths::Home) {
-    let path = recovery_record_path(home);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return;
-    };
-    if let Ok(record) = serde_json::from_slice::<ActivationRecoveryRecord>(&bytes) {
-        restore_kernel_backups(&record.kernels);
-        if let Some(prev) = &record.binary_previous
-            && prev.is_file()
-        {
-            let _ = platform::durable::replace_program(&record.binary, prev);
-        }
-    }
-    let _ = std::fs::remove_file(&path);
-}
-
-static KERNEL_BACKUP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Best-effort cleanup of stale unlocked kernel backup files left beside `local_name`
-/// (from previous swaps or loaded Windows DLLs that have since been released). Files still
-/// held open by a running process are skipped silently (`cl-1446`).
-fn prune_stale_kernel_backups(parent: &Path, local_name: &str) {
-    let prev_prefix = format!(".{local_name}.prev-");
-    let legacy_backup_prefix = format!(".{local_name}.cozy-backup-");
-    let legacy_fixed = format!(".{local_name}-previous");
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(&prev_prefix)
-            || name.starts_with(&legacy_backup_prefix)
-            || name == legacy_fixed
-        {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-fn prepare_kernel_backups(items: &[StagedKernelItem]) -> Result<Vec<KernelBackup>, Error> {
-    let mut backups = Vec::with_capacity(items.len());
-    let pid = std::process::id();
-    for item in items {
-        let Some(parent) = item.dest.parent() else {
-            cleanup_kernel_backups(&backups);
-            return Err(local(
-                &format!("determine parent directory for {}", item.dest.display()),
-                io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"),
-            ));
-        };
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            cleanup_kernel_backups(&backups);
-            return Err(local(&format!("create {}", parent.display()), e));
-        }
-        prune_stale_kernel_backups(parent, &item.local_name);
-        match std::fs::symlink_metadata(&item.dest) {
-            Ok(_) => {
-                // Allocate a unique generation-stamped backup path so repeated swaps never
-                // collide with a previously mapped Windows DLL backup still held by an executor.
-                let bak = loop {
-                    let generation =
-                        KERNEL_BACKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let candidate =
-                        parent.join(format!(".{}.prev-{pid}-{generation}", item.local_name));
-                    if std::fs::symlink_metadata(&candidate).is_err() {
-                        break candidate;
-                    }
-                };
-                // On Windows, `fs::hard_link` shares the mapped image section lock with any
-                // running executor holding the DLL open, preventing cleanup on swap; copy to an
-                // independent file instead (`cl-1446`).
-                let backup_res = if cfg!(windows) {
-                    std::fs::copy(&item.dest, &bak).map(drop)
-                } else {
-                    std::fs::hard_link(&item.dest, &bak)
-                        .or_else(|_| std::fs::copy(&item.dest, &bak).map(drop))
-                };
-                if let Err(e) = backup_res {
-                    cleanup_kernel_backups(&backups);
-                    return Err(local(&format!("back up {}", item.dest.display()), e));
-                }
-                backups.push(KernelBackup {
-                    dest: item.dest.clone(),
-                    backup: Some(bak),
-                });
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                backups.push(KernelBackup {
-                    dest: item.dest.clone(),
-                    backup: None,
-                });
-            }
-            Err(e) => {
-                cleanup_kernel_backups(&backups);
-                return Err(local(&format!("inspect {}", item.dest.display()), e));
-            }
-        }
-    }
-    Ok(backups)
-}
-
-fn swap_staged_kernels_with_backups(
-    items: &[StagedKernelItem],
-    backups: &[KernelBackup],
-) -> Result<(), Error> {
-    for (idx, item) in items.iter().enumerate() {
-        if let Err(e) = platform::durable::place_program(&item.dest, &item.staged) {
-            restore_kernel_backups(&backups[..=idx]);
-            cleanup_kernel_backups(&backups[idx + 1..]);
-            return Err(local(&format!("install {}", item.dest.display()), e));
-        }
-    }
-    Ok(())
-}
-
-fn swap_staged_kernels(items: &[StagedKernelItem]) -> Result<Vec<KernelBackup>, Error> {
-    let backups = prepare_kernel_backups(items)?;
-    swap_staged_kernels_with_backups(items, &backups)?;
-    Ok(backups)
-}
-
-fn restore_kernel_backups(backups: &[KernelBackup]) {
-    for entry in backups.iter().rev() {
-        match &entry.backup {
-            Some(bak) => {
-                if std::fs::rename(bak, &entry.dest).is_err() {
-                    let _ = platform::durable::replace_program(&entry.dest, bak);
-                    let _ = std::fs::remove_file(bak);
-                }
-            }
-            None => {
-                let _ = std::fs::remove_file(&entry.dest);
-            }
-        }
-    }
-}
-
-fn cleanup_kernel_backups(backups: &[KernelBackup]) {
-    for entry in backups {
-        if let Some(bak) = &entry.backup {
-            let _ = std::fs::remove_file(bak);
-        }
-        if let (Some(parent), Some(name)) = (
-            entry.dest.parent(),
-            entry.dest.file_name().and_then(|n| n.to_str()),
-        ) {
-            prune_stale_kernel_backups(parent, name);
-        }
-    }
-}
-
-fn activate_binary_and_kernels(
-    home: &platform::paths::Home,
-    binary: &Path,
-    new_binary: &Path,
-    staged: StagedKernels,
-) -> Result<Vec<String>, Error> {
-    let backups = prepare_kernel_backups(&staged.items)?;
-    let binary_previous = if binary.exists() {
-        if let Err(e) = keep_previous(binary) {
-            cleanup_kernel_backups(&backups);
-            return Err(unwritable(binary, "keep a backup next to", e));
-        }
-        Some(binary.with_file_name(".cozy-previous"))
-    } else {
-        None
-    };
-
-    if !staged.items.is_empty() {
-        let record = ActivationRecoveryRecord {
-            binary: binary.to_owned(),
-            binary_previous: binary_previous.clone(),
-            kernels: backups
-                .iter()
-                .map(|b| KernelBackup {
-                    dest: b.dest.clone(),
-                    backup: b.backup.clone(),
-                })
-                .collect(),
-        };
-        if let Err(err) = write_recovery_record(home, &record) {
-            cleanup_kernel_backups(&backups);
-            return Err(err);
-        }
-    }
-
-    if let Err(err) = swap_staged_kernels_with_backups(&staged.items, &backups) {
-        clear_recovery_record(home);
-        return Err(err);
-    }
-
-    if let Err(e) = platform::durable::place_program(binary, new_binary) {
-        restore_kernel_backups(&backups);
-        clear_recovery_record(home);
-        return Err(unwritable(binary, "replace", e));
-    }
-
-    clear_recovery_record(home);
-    cleanup_kernel_backups(&backups);
-    Ok(staged.items.into_iter().map(|i| i.local_name).collect())
+    platform::durable::place_program(binary, new).map_err(|e| unwritable(binary, "replace", e))
 }
 
 pub fn file_sha256_hex(path: &Path) -> io::Result<String> {
@@ -1831,7 +1562,7 @@ JSON\n\
         );
         assert!(!target_sidecars_dir.join("libstrassen_kernels_sm90.so").exists());
 
-        // 2. When BOTH GPU kernels succeed, BOTH kernels and the new binary activate together!
+        // 2. Both come: they lie in the new build's own folder, and the earlier one's file is as it was.
         let mut downloaded_ok = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         downloaded_ok.write_all(&cand_script).unwrap();
         downloaded_ok.rewind().unwrap();
@@ -1879,17 +1610,12 @@ JSON\n\
             std::fs::read(bin_dir.join(".cozy-previous")).unwrap(),
             b"old-cozy-0.29.0"
         );
-        assert_eq!(
-            std::fs::read(target_sidecars_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
-            sm89_blob
-        );
-        assert_eq!(
-            std::fs::read(target_sidecars_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
-            sm90_blob
-        );
+        let own = home.kernel_sets().join(crate::sidecars::kernel_set(&report, TARGET).unwrap());
+        let lie_there = || ["sm89", "sm90"].map(|sm| std::fs::read(own.join(format!("libstrassen_kernels_{sm}.so"))).unwrap()) == [sm89_blob.clone(), sm90_blob.clone()];
+        assert!(lie_there());
+        assert_eq!(std::fs::read(target_sidecars_dir.join("libstrassen_kernels_sm89.so")).unwrap(), prior_sm89);
 
-        // 3. Offline upgrade from v0.30.0-dev -> v0.31.0-dev reuses matching blobs from v0.30.0-dev
-        //    into v0.31.0-dev with ZERO network calls!
+        // 3. Another build with the same kernels uses that folder, and asks no network.
         let next_version = "0.31.0-dev+g99999999";
         let next_script = make_mock_candidate_script(next_version, &pins_json, true);
         let next_sha = hex::encode(Sha256::digest(&next_script));
@@ -1919,69 +1645,8 @@ JSON\n\
                 fail_fetch,
             ))
             .expect("offline upgrade must copy matching blobs from previous sidecar dir with 0 network calls");
-        assert_eq!(
-            offline_installed.kernels,
-            vec!["libstrassen_kernels_sm89.so", "libstrassen_kernels_sm90.so"]
-        );
-        let next_sidecars_dir = home.sidecars_versioned("0.31.0-dev");
-        assert_eq!(
-            std::fs::read(next_sidecars_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
-            sm89_blob
-        );
-        assert_eq!(
-            std::fs::read(next_sidecars_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
-            sm90_blob
-        );
-        // Previous version's sidecars remain intact for rollback!
-        assert_eq!(
-            std::fs::read(target_sidecars_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
-            sm89_blob
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn activate_binary_and_kernels_rolls_back_kernels_when_binary_swap_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let sidecars = dir.path().join("sidecars");
-        std::fs::create_dir_all(&sidecars).unwrap();
-
-        let existing_kernel = sidecars.join("libstrassen_kernels_sm89.so");
-        let new_kernel_dest = sidecars.join("libstrassen_kernels_sm90.so");
-        std::fs::write(&existing_kernel, b"original-sm89").unwrap();
-
-        let mut staged_sm89 = tempfile::NamedTempFile::new_in(&sidecars).unwrap();
-        staged_sm89.write_all(b"replacement-sm89").unwrap();
-        let mut staged_sm90 = tempfile::NamedTempFile::new_in(&sidecars).unwrap();
-        staged_sm90.write_all(b"brand-new-sm90").unwrap();
-
-        let staged = StagedKernels {
-            items: vec![
-                StagedKernelItem {
-                    local_name: "libstrassen_kernels_sm89.so".into(),
-                    dest: existing_kernel.clone(),
-                    staged: staged_sm89.into_temp_path(),
-                },
-                StagedKernelItem {
-                    local_name: "libstrassen_kernels_sm90.so".into(),
-                    dest: new_kernel_dest.clone(),
-                    staged: staged_sm90.into_temp_path(),
-                },
-            ],
-            _lock: None,
-        };
-
-        // Point `binary` at a directory so `keep_previous` / `replace_program` fails.
-        let home = platform::paths::Home::under(&dir.path().join("home"));
-        let bad_binary_dir = dir.path().join("cozy-is-a-dir");
-        std::fs::create_dir_all(&bad_binary_dir).unwrap();
-        let new_bin = dir.path().join("cozy-new");
-        std::fs::write(&new_bin, b"new-binary").unwrap();
-
-        assert!(activate_binary_and_kernels(&home, &bad_binary_dir, &new_bin, staged).is_err());
-        // Existing kernel MUST be restored to original bytes, and newly added kernel removed!
-        assert_eq!(std::fs::read(&existing_kernel).unwrap(), b"original-sm89");
-        assert!(!new_kernel_dest.exists());
+        assert_eq!(offline_installed.kernels, Vec::<String>::new());
+        assert!(lie_there());
     }
 
     #[cfg(unix)]
@@ -2032,109 +1697,5 @@ JSON\n\
             .unwrap_err();
         assert_eq!(err.code, "kernel_pins_probe_failed");
         assert_eq!(std::fs::read(&target_bin).unwrap(), b"old-cozy-binary");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn interrupted_activation_recovery_restores_prior_binary_and_kernels() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = platform::paths::Home::under(&dir.path().join("home"));
-        let bin_dir = home.root().join("bin");
-        let sidecars = home.sidecars_versioned("0.30.0");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        std::fs::create_dir_all(&sidecars).unwrap();
-
-        let target_bin = bin_dir.join("cozy");
-        let prev_bin = bin_dir.join(".cozy-previous");
-        let k1 = sidecars.join("libstrassen_kernels_sm89.so");
-        let k1_bak = sidecars.join(".libstrassen_kernels_sm89.so.cozy-backup-test");
-        let k2 = sidecars.join("libstrassen_kernels_sm90.so");
-
-        // Simulate crash mid-activation: binary & k1 partially swapped, k2 newly written,
-        // recovery record still present on disk.
-        std::fs::write(&prev_bin, b"prior-cozy").unwrap();
-        std::fs::write(&target_bin, b"partial-new-cozy").unwrap();
-        std::fs::write(&k1_bak, b"prior-sm89").unwrap();
-        std::fs::write(&k1, b"partial-new-sm89").unwrap();
-        std::fs::write(&k2, b"partial-new-sm90").unwrap();
-
-        write_recovery_record(
-            &home,
-            &ActivationRecoveryRecord {
-                binary: target_bin.clone(),
-                binary_previous: Some(prev_bin.clone()),
-                kernels: vec![
-                    KernelBackup {
-                        dest: k1.clone(),
-                        backup: Some(k1_bak.clone()),
-                    },
-                    KernelBackup {
-                        dest: k2.clone(),
-                        backup: None,
-                    },
-                ],
-            },
-        )
-        .unwrap();
-
-        recover_interrupted_activation(&home);
-
-        assert_eq!(std::fs::read(&target_bin).unwrap(), b"prior-cozy");
-        assert_eq!(std::fs::read(&k1).unwrap(), b"prior-sm89");
-        assert!(!k2.exists());
-        assert!(!k1_bak.exists());
-        assert!(!recovery_record_path(&home).exists());
-    }
-
-    #[test]
-    fn repeated_kernel_backups_use_unique_generations_and_prune_stale_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let sidecars = dir.path().join("sidecars");
-        let stage = dir.path().join("stage");
-        std::fs::create_dir_all(&sidecars).unwrap();
-        std::fs::create_dir_all(&stage).unwrap();
-
-        let dest = sidecars.join("strassen_kernels_sm89.dll");
-        std::fs::write(&dest, b"dll-v1").unwrap();
-        // Simulate a stale fixed legacy backup left behind by an earlier swap.
-        let legacy = sidecars.join(".strassen_kernels_sm89.dll-previous");
-        std::fs::write(&legacy, b"stale-legacy").unwrap();
-
-        let mut staged1 = tempfile::NamedTempFile::new_in(&stage).unwrap();
-        io::Write::write_all(&mut staged1, b"dll-v2").unwrap();
-        let items1 = vec![StagedKernelItem {
-            local_name: "strassen_kernels_sm89.dll".to_owned(),
-            staged: staged1.into_temp_path(),
-            dest: dest.clone(),
-        }];
-        let b1 = prepare_kernel_backups(&items1).unwrap();
-        let bak1 = b1[0].backup.clone().unwrap();
-        assert!(
-            bak1.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".strassen_kernels_sm89.dll.prev-")
-        );
-        assert!(!legacy.exists(), "stale legacy backup must be pruned");
-        swap_staged_kernels_with_backups(&items1, &b1).unwrap();
-
-        // Simulate Windows holding `bak1` locked (do NOT call cleanup_kernel_backups yet) and
-        // immediately run a second backup + swap: must pick a distinct generation path and succeed!
-        let mut staged2 = tempfile::NamedTempFile::new_in(&stage).unwrap();
-        io::Write::write_all(&mut staged2, b"dll-v3").unwrap();
-        let items2 = vec![StagedKernelItem {
-            local_name: "strassen_kernels_sm89.dll".to_owned(),
-            staged: staged2.into_temp_path(),
-            dest: dest.clone(),
-        }];
-        let b2 = prepare_kernel_backups(&items2).unwrap();
-        let bak2 = b2[0].backup.clone().unwrap();
-        assert_ne!(bak1, bak2, "repeated swaps must never collide on backup path");
-        swap_staged_kernels_with_backups(&items2, &b2).unwrap();
-        cleanup_kernel_backups(&b2);
-
-        assert_eq!(std::fs::read(&dest).unwrap(), b"dll-v3");
-        assert!(!bak1.exists());
-        assert!(!bak2.exists());
     }
 }

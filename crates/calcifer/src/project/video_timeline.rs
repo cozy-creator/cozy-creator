@@ -16,14 +16,15 @@ use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
     AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared,
     RefMediaKind, Shot, ShotEditMode, ShotFramePlan, ShotKeyframe, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
-    Timeline, TimelineIssue, VideoTrack, extract_bracketed_mentions,
+    Timeline, TimelineIssue, VideoTrack,
     extract_single_frame_png, is_valid_sha256, materialize_audio_slice, name_key,
-    parse_inline_frame_mention, unwrap_single_mention,
+    unwrap_single_mention,
 };
 
 use super::{
     folder::{self, Along, Folder, Lock, MadeFor, Version},
     format::{self, Doc, VIDEO_TIMELINE, invalid},
+    graph,
     written::Written,
 };
 
@@ -601,7 +602,7 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
         (None, says) => json!([says.map(MadeFor::key), frame]),
     };
     let file_of = |inner: &str| -> Value {
-        let Some((parsed, j)) = super::graph::mention(inner).and_then(|parsed| Some((parsed, doc.find(parsed.name)?))) else { return json!(inner) };
+        let Some((parsed, j)) = graph::mention(inner).and_then(|parsed| Some((parsed, doc.find(parsed.name)?))) else { return json!(inner) };
         let files = match parsed.version {
             Some(version) => doc.version_files(j, version, lock),
             None => stand[j].files.clone().or_else(|| lock.asset(&doc.assets[j].name).and_then(folder::Asset::latest_succeeded).map(|version| version.files.clone())),
@@ -609,7 +610,7 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
         json!({ "file": files.as_ref().and_then(folder::main_of), "span": parsed.span.map(|span| format!("{span:?}")), "part": parsed.part })
     };
     let named = |inner: &str, now: &Shots| -> Value {
-        let shot = parse_inline_frame_mention(inner).and_then(|point| Some((timeline.shot(point.name)?, point.selector?)));
+        let shot = graph::mention(inner).and_then(|point| Some((timeline.shot(point.name)?, point.frame()?)));
         match shot {
             Some((up, selector)) => match selector.resolve_editorial_frame(up.frames, timeline.fps) {
                 Ok(frame) => film_of(up, frame, now),
@@ -622,7 +623,7 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
     for id in order {
         let Some(shot) = timeline.shot(id) else { continue };
         let words = doc.expand_text_mentions(&shot.prompt, &[]);
-        let mentions = extract_bracketed_mentions(&words);
+        let mentions = graph::bracketed(&words);
         let blind = mentions.iter().enumerate().fold(words.clone(), |words, (n, inner)| words.replacen(&format!("<{inner}>"), &format!("<{n}>"), 1));
         let reads: Vec<Value> = mentions.iter().map(|inner| named(inner, &now)).collect();
         let refs: Vec<Value> = shot.refs.iter().map(|one| match one {
@@ -681,7 +682,7 @@ pub(super) enum Said {
 /// How `text` names `name`, in any case. What's spoken (`<d>…</d>`) names nobody, nor does another mention that holds the name, nor the longer name of one
 /// of `others`: "Mara Lind" isn't Mara.
 pub(super) fn says(text: &str, name: &str, others: &[&str]) -> Said {
-    if extract_bracketed_mentions(text).iter().any(|inner| name_key(inner) == name_key(name)) {
+    if graph::bracketed(text).iter().any(|inner| name_key(inner) == name_key(name)) {
         return Said::Mentioned;
     }
     let alone = |next: Option<char>| next.is_none_or(|next| !next.is_alphanumeric());
@@ -1232,8 +1233,8 @@ pub(super) fn prepare_shot_inputs(
             }
             rest = &after[inner.len() + 1..];
         } else if let Some(inner) = inner
-            && let Some(parsed) = parse_inline_frame_mention(inner)
-            && let Some(sel) = parsed.selector
+            && let Some(parsed) = graph::mention(inner)
+            && let Some(sel) = parsed.frame()
             && let Some(up) = timeline.shot(parsed.name)
         {
             let cache_key = (up.id.clone(), sel.selector_text());
@@ -1287,8 +1288,8 @@ pub(super) fn prepare_shot_inputs(
             }
             ShotRef::Mention { mention, voice_owner, .. } => {
                 if let Some(inner) = unwrap_single_mention(mention)
-                    && let Some(parsed) = parse_inline_frame_mention(inner)
-                    && let Some(sel) = parsed.selector
+                    && let Some(parsed) = graph::mention(inner)
+                    && let Some(sel) = parsed.frame()
                     && let Some(up) = timeline.shot(parsed.name)
                 {
                     let cache_key = (up.id.clone(), sel.selector_text());
@@ -1307,7 +1308,7 @@ pub(super) fn prepare_shot_inputs(
                 } else {
                     if let Some(owner) = voice_owner.as_deref().map(str::trim).filter(|s| !s.is_empty())
                         && let Some(inner) = unwrap_single_mention(mention)
-                        && let Some(parsed) = super::graph::mention(inner)
+                        && let Some(parsed) = graph::mention(inner)
                     {
                         let clean_owner = unwrap_single_mention(owner).unwrap_or(owner).trim();
                         if !clean_owner.is_empty() {
@@ -1371,8 +1372,8 @@ pub(super) fn prepare_shot_inputs(
             let sha = if is_valid_sha256(&kf.image) {
                 kf.image.clone()
             } else if let Some(inner) = unwrap_single_mention(&kf.image) {
-                if let Some(parsed) = parse_inline_frame_mention(inner)
-                    && let Some(sel) = parsed.selector
+                if let Some(parsed) = graph::mention(inner)
+                    && let Some(sel) = parsed.frame()
                     && let Some(up) = timeline.shot(parsed.name)
                 {
                     extract_upstream_frame(&up.id, sel, &mut extra_clips)?
@@ -1411,7 +1412,7 @@ pub(super) fn prepare_shot_inputs(
                 || shot.refs.is_empty()
                     && extra_prompt_refs.is_empty()
                     && inline.is_empty()
-                    && extract_bracketed_mentions(&rewritten_prompt).is_empty());
+                    && graph::bracketed(&rewritten_prompt).is_empty());
         if fl2va_eligible {
             for (f, _, sha) in resolved_kfs {
                 if f == 0 {
@@ -1502,7 +1503,7 @@ fn resolve_canvas_keyframe_image(
     inner: &str,
     extra_clips: &mut Vec<(String, PathBuf)>,
 ) -> Result<String, Error> {
-    let parsed = super::graph::mention(inner)
+    let parsed = graph::mention(inner)
         .ok_or_else(|| bad(format!("Invalid keyframe mention `<{inner}>`.")))?;
     let j = doc
         .find(parsed.name)

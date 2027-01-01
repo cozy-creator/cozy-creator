@@ -14,11 +14,12 @@ use axum::{
 };
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    Shot, ShotRef, Timeline, parse_inline_frame_mention, unwrap_single_mention,
+    Shot, ShotRef, Timeline, unwrap_single_mention,
 };
 
 use super::{
     CANCELED, Doc, GONE, Kind, STOPPING, Target, UNMADE, UNSENT, Walk, cannot, folder, format,
+    graph,
     media_type, vault, video_timeline,
 };
 use crate::{api::{Api, Refusal}, vlm};
@@ -156,8 +157,8 @@ fn resolve_ref_picture(
         }
         ShotRef::Mention { mention, .. } => {
             let Some(inner) = unwrap_single_mention(mention) else { return Err(missing()) };
-            let Some(parsed) = parse_inline_frame_mention(inner) else { return Err(missing()) };
-            let Some(selector) = parsed.selector else { return Err(missing()) };
+            let Some(parsed) = graph::mention(inner) else { return Err(missing()) };
+            let Some(selector) = parsed.frame() else { return Err(missing()) };
             (parsed.name, selector)
         }
         ShotRef::Digest { .. } => return Err(missing()),
@@ -182,6 +183,53 @@ fn resolve_ref_picture(
 }
 
 impl Walk {
+    /// Search `asks` of film `film` by `finder`, over, and its hold on what it made until that's kept: what `name`, made by `job`, needs first. `whom` are looked for, for a person: `Mara in Quay`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn searched(&self, job: &str, name: &str, film: &str, (finder, mut asks): (&str, Map<String, Value>), whom: &str, target: &Target, priority: Priority) -> Result<(Run, Arc<crate::Taking>), Error> {
+        let api = self.host.api();
+        let _row = self.films(name, &format!("looking for {whom}"));
+        let taking = crate::Taking::new(&api.calcifer, film);
+        let began = taking.clone();
+        let place = crate::enhance::Place {
+            project: Some(self.project.id.clone()),
+            on: target.on.clone(),
+            hub: target.hub.clone(),
+            downloads: self.may_download(job, true),
+            priority,
+            began: Some(Box::new(move |run| began.began(run))),
+            ..Default::default()
+        };
+        asks.insert("video".to_owned(), json!(film));
+        let search = async { self.host.wait(&vlm::run_call(&api, place, finder, asks).await?.id).await };
+        let answered = tokio::select! {
+            answered = search => answered,
+            () = self.canceled(job) => return Err(Error::new(Kind::Validation, CANCELED, "The render was canceled.")),
+        };
+        if *api.stop_signal().borrow() || vault::closes(&self.project).await {
+            return Err(Error::internal(STOPPING, "The project is closing. This goes on once it's open again."));
+        }
+        match answered {
+            Ok(run) => Ok((run, taking)),
+            // No machine took it: the video is still owed and has its turn again, as after a shot that wasn't sent.
+            Err(why) if (why.code == UNSENT && why.metadata.is_some()) || ([UNSENT].iter().chain(&GONE).any(|code| why.code == *code) && self.place_again(job)) => {
+                if let Some(missed) = why.metadata.clone().and_then(|missed| serde_json::from_value(missed).ok()) {
+                    self.project.walker.lock().expect("walker lock").missed.insert(job.to_owned(), missed);
+                }
+                Err(Error::new(Kind::Unavailable, UNMADE, "Nobody could be looked for."))
+            }
+            // What looks for them isn't on this computer, and is large: the person is asked, as for the video's own models.
+            Err(why) if let Some(bytes) = vlm::unagreed(&why).filter(|_| !self.asks_nobody(job)) => {
+                self.waits_for_word(job, name, bytes, &["Qwen4".to_owned()], true)?;
+                Err(Error::new(Kind::Unavailable, UNMADE, "Its person is asked first."))
+            }
+            // One that failed says nothing of who is in the film: the shot isn't made, and paid, without them. The next render looks again.
+            Err(why) => {
+                let said = format!("{name}: Cozy couldn't look for {whom}: {}", why.message);
+                Err(why.with_message(said))
+            }
+        }
+    }
+
     /// The pictures of whom `shot` of box `name` takes over from other shots, and a warning for each who isn't in that shot's film: this one is made
     /// without them. An error if that couldn't be looked for.
     pub(super) async fn cut_out(&self, job: &str, name: &str, timeline: &Timeline, shot: &Shot, target: &Target, priority: Priority) -> Result<(Cutouts, Vec<String>), Error> {
@@ -212,54 +260,14 @@ impl Walk {
                 Ok::<_, Error>(())
             })?;
         }
-        let api = self.host.api();
         // Another shot of this render was refused the same model: its person is being asked, once for both.
         if !films.is_empty() && self.project.walker.lock().expect("walker lock").asked.contains_key(job) {
             return Err(Error::new(Kind::Unavailable, UNMADE, "Its person is asked first."));
         }
         for (film, whom) in films {
             let names = whom.iter().map(|one| one.name.as_str()).collect::<Vec<_>>().join(", ");
-            let _row = self.films(name, &format!("looking for {names} in another shot"));
-            let taking = crate::Taking::new(&api.calcifer, film);
-            let began = taking.clone();
-            let place = crate::enhance::Place {
-                project: Some(self.project.id.clone()),
-                on: target.on.clone(),
-                hub: target.hub.clone(),
-                downloads: self.may_download(job, true),
-                priority,
-                began: Some(Box::new(move |run| began.began(run))),
-                ..Default::default()
-            };
-            let asks = Map::from_iter([("video".to_owned(), json!(film)), ("look_for".to_owned(), whom.iter().map(|one| one.look.clone()).collect())]);
-            let search = async { self.host.wait(&vlm::run_call(&api, place, FINDER, asks).await?.id).await };
-            let answered = tokio::select! {
-                answered = search => answered,
-                () = self.canceled(job) => return Err(stopped()),
-            };
-            if *api.stop_signal().borrow() || vault::closes(&self.project).await {
-                return Err(Error::internal(STOPPING, "The project is closing. This goes on once it's open again."));
-            }
-            let run = match answered {
-                Ok(run) => run,
-                // No machine took it: the video is still owed and has its turn again, as after a shot that wasn't sent.
-                Err(why) if (why.code == UNSENT && why.metadata.is_some()) || ([UNSENT].iter().chain(&GONE).any(|code| why.code == *code) && self.place_again(job)) => {
-                    if let Some(missed) = why.metadata.clone().and_then(|missed| serde_json::from_value(missed).ok()) {
-                        self.project.walker.lock().expect("walker lock").missed.insert(job.to_owned(), missed);
-                    }
-                    return Err(Error::new(Kind::Unavailable, UNMADE, "Nobody could be looked for."));
-                }
-                // What looks for them isn't on this computer, and is large: the person is asked, as for the video's own models.
-                Err(why) if let Some(bytes) = vlm::unagreed(&why).filter(|_| !self.asks_nobody(job)) => {
-                    self.waits_for_word(job, name, bytes, &["Qwen4".to_owned()], true)?;
-                    return Err(Error::new(Kind::Unavailable, UNMADE, "Its person is asked first."));
-                }
-                // One that failed says nothing of who is in the film: the shot isn't made, and paid, without them. The next render looks again.
-                Err(why) => {
-                    let said = format!("{name}: Cozy couldn't look for {names} in another shot: {}", why.message);
-                    return Err(why.with_message(said));
-                }
-            };
+            let asks = Map::from_iter([("look_for".to_owned(), whom.iter().map(|one| one.look.clone()).collect())]);
+            let (run, taking) = self.searched(job, name, film, (FINDER, asks), &format!("{names} in another shot"), target, priority).await?;
             let access = vault::admit_work(&self.project).await?;
             tokio::task::block_in_place(|| {
                 let _read = access.here();

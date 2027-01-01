@@ -31,9 +31,9 @@ pub(crate) fn egid() -> u32 {
 
 /// Direct launch command for a native Rust executor (`gpu-worker`):
 /// clean inherited handle set, and its own process group on Unix so `pgid == pid` and teardown
-/// kills only the executor's group.
+/// kills only the executor's group. This program's own worker is this build's, though an update has put another where it lay (cl-1969).
 pub(crate) fn native_command(binary: &Path) -> io::Result<Command> {
-    let mut command = Command::new(binary);
+    let mut command = Command::new(platform::exe::or_running(binary).map_err(io::Error::other)?);
     platform::process::inherit_nothing(&mut command);
     #[cfg(unix)]
     command.process_group(0);

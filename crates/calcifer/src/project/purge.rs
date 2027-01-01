@@ -234,6 +234,11 @@ fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> (Option<i64
     let Ok(dir) = vault::resolve_path(path) else { return (again(), Left::Nothing) };
     let folder = Folder::at(&dir);
     let next = purge(&folder, now_ms());
+    if let Some(project) = api.projects.open_now(id)
+        && let Err(error) = super::kept::gone(&project)
+    {
+        warn!(code = %error.code, "what was found in a deleted film stays for now");
+    }
     match next.and_then(|next| Ok((next, copies::clear(api, &folder)?))) {
         Ok(done) => done,
         Err(error) => {
@@ -297,11 +302,16 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
         let forgotten = |held: &super::folder::Asset| emptied(held) && held.deleted_ms.is_some_and(|at| at < oldest);
         let stubs = lock.assets.iter().any(|(key, held)| set_aside(key) && forgotten(held));
         // Run rows that keep nothing: a file of a take's run landed after its run arrived was listed as a loose row,
-        // which goes when its purged version's run goes.
+        // which goes when its purged version's run goes. And a search's, of a picture that a take which goes has or had kept.
         let gone_versions: Vec<&super::folder::Version> = gone.iter().flat_map(|key| lock.assets[key].on_record()).collect();
         let late = |row: &RunFile| gone_versions.iter().any(|version| row.of(version) && version.files.values().any(|file| *file == row.sha256));
+        let made: BTreeSet<&String> = gone_versions.iter().flat_map(|version| version.made()).collect();
+        // A chat's answer had only what it saw.
+        let takes: BTreeSet<&str> = gone_versions.iter().filter(|version| version.turn.is_none()).map(|version| version.id.as_str()).collect();
+        let mut before: BTreeSet<String> = if takes.is_empty() { BTreeSet::new() } else { folder.document()?.map(|document| document.ever_had(&takes)).unwrap_or_default() };
+        let shown = |row: &RunFile| row.function.starts_with(api::calcifer::goes::FRAME_FINDER) && (made.contains(&row.sha256) || before.contains(&row.sha256));
         let on_its_way = |row: &RunFile| lock.walk.runs.contains_key(&row.run) || lock.pending.values().any(|pending| pending.run == row.run);
-        let stray: BTreeSet<RowKey> = lock.runs.iter().filter(|row| !on_its_way(row) && late(row)).map(row_key).collect();
+        let stray: BTreeSet<RowKey> = lock.runs.iter().filter(|row| !on_its_way(row) && (late(row) || shown(row))).map(row_key).collect();
         if gone.is_empty() && !stubs && stray.is_empty() {
             return Ok((next_due(&lock, window), BTreeSet::new(), vec![], vec![]));
         }
@@ -311,17 +321,20 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
         let went = || gone.iter().map(|key| &lock.assets[key]);
         // What a chat that's gone saw is still another chat's, if it was given to both.
         let its = went().flat_map(super::folder::Asset::seen).filter(|sha256| !seen.contains(*sha256));
-        let mut freed: BTreeSet<String> = went().flat_map(super::folder::Asset::made).chain(its).cloned().chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
-        // What a box had only named itself, now or earlier, another's edit or draft can name too: its Undo puts it back.
-        let made: BTreeSet<&String> = gone.iter().flat_map(|key| lock.assets[key].on_record()).flat_map(super::folder::Version::made).collect();
-        if gone.iter().any(|key| !lock.assets[key].held_media.is_empty()) {
+        // What a box had only named itself, now or earlier, or a take had earlier, another's edit or draft can name too: its Undo puts it back.
+        before.retain(|sha256| lock.files.contains_key(sha256));
+        before.extend(went().flat_map(|held| held.held_media.iter().cloned()));
+        before.retain(|sha256| !made.contains(sha256));
+        let files = went().flat_map(super::folder::Asset::made).chain(its).chain(&before).cloned();
+        let mut freed: BTreeSet<String> = files.chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        if !before.is_empty() {
             let (over, stay): (Vec<_>, Vec<_>) = lock.assets.iter().partition(|(key, held)| set_aside(key) && held.lapsed(now));
             // Undo can have brought one back since, without its files and beside this row: what it names counts again.
             let back = |held: &super::folder::Asset| if held.id.is_empty() { doc.find(&held.name).is_some() } else { doc.assets.iter().any(|asset| asset.id == held.id) };
-            let boxes: Vec<(String, String)> = over.into_iter().filter(|(_, held)| !back(held)).map(|(_, held)| (held.id.clone(), held.name.clone())).collect();
+            let boxes: Vec<_> = over.into_iter().filter(|(_, held)| !back(held)).map(|(_, held)| history::Its::with(&held.id, &held.name, held.on_record())).collect();
             let takes = stay.into_iter().flat_map(|(_, held)| held.on_record()).chain(lock.pending.values().map(|pending| &pending.version));
             let named = history::named_beside(folder, &boxes, takes)?;
-            freed.retain(|sha256| made.contains(sha256) || !gone.iter().any(|key| lock.assets[key].held_media.contains(sha256)) || named.as_ref().is_some_and(|named| !named.has(sha256)));
+            freed.retain(|sha256| !before.contains(sha256) || named.as_ref().is_some_and(|named| !named.has(sha256)));
         }
         let paths: Vec<PathBuf> = freed
             .iter()

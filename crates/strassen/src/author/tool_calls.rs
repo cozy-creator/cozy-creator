@@ -344,8 +344,11 @@ impl Calls {
     /// The name and arguments of the call `body` is.
     fn read(&self, body: &str) -> Result<(String, String), Unread> {
         let call = self.parts(body)?;
-        let offered = self.callable() && self.allows(&call.0) && self.tools.functions.iter().any(|function| function.name == call.0);
-        if offered { Ok(call) } else { Err(Unread::NoCall) }
+        if self.offers(&call.0) { Ok(call) } else { Err(Unread::NoCall) }
+    }
+
+    fn offers(&self, name: &str) -> bool {
+        self.callable() && self.allows(name) && self.tools.functions.iter().any(|function| function.name == name)
     }
 
     fn parts(&self, body: &str) -> Result<(String, String), Unread> {
@@ -377,38 +380,41 @@ impl Calls {
                 }).collect();
                 Ok((function.name.clone(), python_json(&Value::Object(given))))
             }
-            CallForm::Xml { .. } | CallForm::XmlCompact => {
-                let (name, mut rest) = body.trim_start().strip_prefix("<function=").and_then(|rest| rest.split_once('>')).ok_or(Unread::NoCall)?;
-                let function = self.tools.functions.iter().find(|function| function.name == name.trim());
-                let schema = function.map_or(&Value::Null, |function| &function.parameters);
-                let mut given = Map::new();
-                let tag = VALUE_END.trim_start();
-                loop {
-                    rest = rest.trim_start();
-                    if let Some(after) = rest.strip_prefix("</function>") {
-                        let whole = after.trim().is_empty().then(|| (name.trim().to_owned(), python_json(&Value::Object(given))));
-                        return whole.ok_or(Unread::NoCall);
-                    }
-                    let (key, value) = rest.strip_prefix("<parameter=").ok_or(Unread::NoCall)?.split_once('>').ok_or(Unread::Within)?;
-                    let mut ends = value.match_indices(tag).map(|(at, tag)| (at, value[at + tag.len()..].trim_start()));
-                    let (end, after) = ends
-                        .find(|(_, after)| {
-                            // Another function right after this one is no part of the value: then neither is a call.
-                            let over = |rest: &str| rest.is_empty() || rest.starts_with("<function=");
-                            let last = after.strip_prefix("</function>").is_some_and(|rest| over(rest.trim_start()));
-                            last || after.is_empty() || after.starts_with("<parameter=")
-                        })
-                        .ok_or(Unread::Within)?;
-                    let value = &value[..end];
-                    let value = value.strip_prefix("\r\n").or_else(|| value.strip_prefix('\n')).unwrap_or(value);
-                    let value = value.strip_suffix("\r\n").or_else(|| value.strip_suffix('\n')).unwrap_or(value);
-                    // Words copied into a value may name a parameter again, which must not change what it was given.
-                    if given.insert(key.to_owned(), json_schema::unquoted(schema, key, value)).is_some() {
-                        return Err(Unread::NoCall);
-                    }
-                    rest = after;
-                }
+            CallForm::Xml { .. } | CallForm::XmlCompact => self.tagged(body),
+        }
+    }
+
+    /// The call that `body` is in tags.
+    fn tagged(&self, body: &str) -> Result<(String, String), Unread> {
+        let (name, mut rest) = body.trim_start().strip_prefix("<function=").and_then(|rest| rest.split_once('>')).ok_or(Unread::NoCall)?;
+        let function = self.tools.functions.iter().find(|function| function.name == name.trim());
+        let schema = function.map_or(&Value::Null, |function| &function.parameters);
+        let mut given = Map::new();
+        let tag = VALUE_END.trim_start();
+        loop {
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix("</function>") {
+                let whole = after.trim().is_empty().then(|| (name.trim().to_owned(), python_json(&Value::Object(given))));
+                return whole.ok_or(Unread::NoCall);
             }
+            let (key, value) = rest.strip_prefix("<parameter=").ok_or(Unread::NoCall)?.split_once('>').ok_or(Unread::Within)?;
+            let mut ends = value.match_indices(tag).map(|(at, tag)| (at, value[at + tag.len()..].trim_start()));
+            let (end, after) = ends
+                .find(|(_, after)| {
+                    // Another function right after this one is no part of the value: then neither is a call.
+                    let over = |rest: &str| rest.is_empty() || rest.starts_with("<function=");
+                    let last = after.strip_prefix("</function>").is_some_and(|rest| over(rest.trim_start()));
+                    last || after.is_empty() || after.starts_with("<parameter=")
+                })
+                .ok_or(Unread::Within)?;
+            let value = &value[..end];
+            let value = value.strip_prefix("\r\n").or_else(|| value.strip_prefix('\n')).unwrap_or(value);
+            let value = value.strip_suffix("\r\n").or_else(|| value.strip_suffix('\n')).unwrap_or(value);
+            // Words copied into a value may name a parameter again, which must not change what it was given.
+            if given.insert(key.to_owned(), json_schema::unquoted(schema, key, value)).is_some() {
+                return Err(Unread::NoCall);
+            }
+            rest = after;
         }
     }
 }
@@ -778,6 +784,8 @@ pub(crate) struct CallReader {
     held: String,
     /// In a call: the blanks before it, which its template writes itself.
     call: Option<String>,
+    /// How much of that call `writing` has told: nothing, its function, or its first argument too.
+    told: u8,
     /// Whether anything but blanks came since the last call.
     spoke: bool,
     made: usize,
@@ -785,7 +793,7 @@ pub(crate) struct CallReader {
 
 impl CallReader {
     pub(crate) fn new(calls: Arc<Calls>, answer: bool, tokens: bool) -> Self {
-        Self { calls, answer, tags: tokens.then(Vec::new), written: String::new(), held: String::new(), call: None, spoke: false, made: 0 }
+        Self { calls, answer, tags: tokens.then(Vec::new), written: String::new(), held: String::new(), call: None, told: 0, spoke: false, made: 0 }
     }
 
     /// The token for a tag comes after `before` bytes of the answer.
@@ -836,6 +844,7 @@ impl CallReader {
                     let blanks = words.split_off(said.len());
                     self.say(words, &mut heard);
                     self.call = Some(blanks);
+                    self.told = 0;
                     continue;
                 }
                 let begun = (1..CALL.len()).rev().find(|&n| self.held.ends_with(&CALL[..n])).unwrap_or(0);
@@ -881,6 +890,32 @@ impl CallReader {
                 return heard;
             }
         }
+    }
+
+    /// What has come to be known of the call that's being written, as `Part::Calling` holds it.
+    pub(crate) fn writing(&mut self) -> Option<String> {
+        self.call.as_ref()?;
+        let (name, given) = match (self.calls.form, self.told) {
+            (_, 2..) => return None,
+            (CallForm::Json, 0) => {
+                let name = self.held.trim_start().strip_prefix("{\"name\":")?.trim_start().strip_prefix('"')?.split_once('"')?.0;
+                (name.to_owned(), None)
+            }
+            (CallForm::Json, _) => return None,
+            // Up to there it's a call of its own, but for its end.
+            (_, told) => {
+                let end = if told == 0 { ">" } else { VALUE_END.trim_start() };
+                let begun = &self.held[..self.held.find(end)? + end.len()];
+                let (name, arguments) = self.calls.tagged(&format!("{begun}</function>")).ok()?;
+                (name, (told == 1).then_some(arguments))
+            }
+        };
+        if !self.calls.offers(&name) {
+            return None;
+        }
+        self.told += 1;
+        let line = serde_json::json!({"index": self.made, "name": name, "arguments": given.unwrap_or_else(|| "{}".into())});
+        Some(format!("{line}\n"))
     }
 
     /// What was held to the end.
@@ -995,6 +1030,39 @@ mod tests {
                     assert_eq!(&read(&calls, false, &[&answer[..at], &answer[at..]]), expected, "{form:?} at {at}: {answer}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn what_a_call_is_shows_while_it_is_written() {
+        for form in FORMS {
+            let calls = Arc::new(Calls::new(&weather(Some(false)), form).unwrap());
+            let mut reader = CallReader::new(calls, false, false);
+            let first = json!({"city": "Porto"}).to_string();
+            let answer = write(form, &[("get_weather", r#"{"city": "Porto", "days": 3}"#), ("now", "{}")]);
+            let mut told = Vec::new();
+            for (at, letter) in answer.char_indices() {
+                reader.read(&answer[at..at + letter.len_utf8()]);
+                if let Some(line) = reader.writing() {
+                    let mut told_now: Value = serde_json::from_str(line.strip_suffix('\n').unwrap()).unwrap();
+                    told_now["arguments"] = serde_json::from_str::<Value>(told_now["arguments"].as_str().unwrap()).unwrap().to_string().into();
+                    told.push((answer[..at].matches(CALL_END).count(), !answer[..at].contains("days"), told_now));
+                }
+            }
+            let line = |index: usize, name: &str, arguments: &str| json!({"index": index, "name": name, "arguments": arguments});
+            let mut expected = vec![(0, true, line(0, "get_weather", "{}")), (0, true, line(0, "get_weather", &first)), (1, false, line(1, "now", "{}"))];
+            if form == CallForm::Json {
+                expected.remove(1);
+            }
+            assert_eq!(told, expected, "{form:?}: {answer}");
+
+            let mut reader = CallReader::new(Arc::new(Calls::new(&weather(Some(false)), form).unwrap()), false, false);
+            let unknown = write(form, &[("stop", "{}")]);
+            let told = unknown.char_indices().any(|(at, letter)| {
+                reader.read(&unknown[at..at + letter.len_utf8()]);
+                reader.writing().is_some()
+            });
+            assert!(!told, "{form:?}: a function that isn't offered");
         }
     }
 

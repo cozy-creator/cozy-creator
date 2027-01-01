@@ -181,9 +181,11 @@ impl Builtins {
         {
             return Ok(cached);
         }
-        let digest = sha256_file(binary)?;
+        // This build's own, though an update has put another where it lay (`native_command`).
+        let program = platform::exe::or_running(binary).map_err(|e| e.to_string())?;
+        let digest = sha256_file(&program)?;
 
-        let mut cmd = Command::new(binary);
+        let mut cmd = Command::new(&program);
         if multi_call {
             cmd.arg(RUNTIME_SUBCOMMAND);
         }

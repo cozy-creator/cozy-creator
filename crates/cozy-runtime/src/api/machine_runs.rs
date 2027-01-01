@@ -131,7 +131,7 @@ async fn log(
             ended |= matches!(event.event, v1::Event::Outcome(_));
             let hidden = limit.as_ref().is_some_and(|grant| !visible(grant, &mut event));
             // Words are each follower's own (xs-209), heard from where it is, whatever its cursor.
-            let words = matches!(event.event, v1::Event::OutputTextDelta(_) | v1::Event::ReasoningTextDelta(_));
+            let words = matches!(event.event, v1::Event::OutputTextDelta(_) | v1::Event::ReasoningTextDelta(_) | v1::Event::CallingDelta(_));
             if (event.sequence <= cursor && !words) || hidden {
                 continue;
             }

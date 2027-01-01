@@ -39,7 +39,7 @@ use super::{
     folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
     graph::{self, name_key},
-    history, keyed,
+    history, kept, keyed,
     nodes::{self, Shown},
     planned, render_scoped, timeline_plan, vault,
     written::Boxed,
@@ -226,6 +226,23 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             does: "render",
             run: |at, args| Box::pin(render(at, args)),
         },
+        Function {
+            name: "find",
+            description: "Finds a moment in what a video box made and shows you that whole frame, or tells you that nothing shows it. Say keep, and the frame stays with that take: other boxes then show the same by writing <box.name>, such as <Quay.robot>, and it's found again when the box is rendered anew.",
+            parameters: takes(
+                json!({
+                    "name": name,
+                    "query": {"type": "string", "description": "What the frame is to show, in plain words: the last moment where everybody can be seen; she laughs; the robot, seen best"},
+                    "from_s": {"type": "number", "description": "Look only from this second on. -2: in the last two seconds, to see how a shot ends"},
+                    "keep": {"type": "string", "description": "The name to keep it by"},
+                    "take": {"type": "integer", "minimum": 1, "description": "Left out: the approved one, else the newest"},
+                }),
+                &["name", "query"],
+            ),
+            asks: false,
+            does: "look for something in {}",
+            run: |at, args| Box::pin(find(at, args)),
+        },
     ]
 });
 
@@ -343,6 +360,8 @@ enum Then {
     Undo { chat: String, edit: String },
     /// A film planned on a Timeline, with its shots.
     Plan(Box<timeline_plan::Work>),
+    /// What was found in take `number` of box `name`, kept there as `called`.
+    Keep { name: String, number: u32, called: String, found: kept::Found, sought: kept::Sought },
     /// This box gone, while it's still what was read.
     Delete { name: String, id: String, etag: String },
     /// New takes of `names`, `n` each: `takes` in all, of `boxes`, and `said` of them.
@@ -485,6 +504,7 @@ impl Doing {
                     let id = folder.reading_boxes(|written| written.get(&work.name).map(|held| held.id.clone()))?;
                     did.made = id.into_iter().map(|box_id| Made { box_id, name: work.name.clone(), takes: vec![] }).collect();
                 }
+                Then::Keep { name, number, called, found, sought } => kept::keep(folder, name, *number, called, found, sought)?,
                 Then::Delete { name, id, etag } => {
                     let still = folder.reading_boxes(|written| written.get(name).is_some_and(|held| held.id == *id && held.etag() == *etag))?;
                     if !still {
@@ -893,6 +913,10 @@ async fn read_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     if let Some(takes) = held.get("takes").and_then(Value::as_array).filter(|takes| !takes.is_empty()) {
         said.insert("takes".into(), takes.iter().map(take_said).collect());
     }
+    let kept = at.project.folder.reading_lock(|lock| lock.asset(&name).map(kept::names).unwrap_or_default())?;
+    if !kept.is_empty() {
+        said.insert("kept".into(), kept.iter().map(|called| format!("<{name}.{called}>")).collect());
+    }
     if !read.warnings.is_empty() {
         said.insert("warnings".into(), json!(read.warnings));
     }
@@ -946,6 +970,42 @@ fn take_said(take: &Value) -> Value {
         said.insert("chosen_by_auto".into(), format!("{tool}.{better}").into());
     }
     Value::Object(said)
+}
+
+/// Something in the film of a take, looked for on a machine as a render is, and kept with it if it's to have a name.
+async fn find(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let called = args.named("keep").map(str::to_owned);
+    if let Some(called) = called.as_deref().filter(|called| !kept::can_name(called)) {
+        return Err(wrong(format!("Nothing can be kept as {called}. Take a word, such as robot.")));
+    }
+    let query = args.words("query").map(str::trim).filter(|query| !query.is_empty()).ok_or_else(|| wrong("find: say `query`, what the frame is to show."))?;
+    let sought = kept::Sought { query: query.to_owned(), from_s: args.given.get("from_s").and_then(Value::as_f64) };
+    let folder = &at.project.folder;
+    let read = folder.node_snapshot()?;
+    let (name, number) = nodes::named(&read.written, args.name("name")?)?;
+    let boxed = read.written.get(&name).expect("a box just named");
+    let held = read.lock.asset(&name);
+    let approved = nodes::view(boxed, &read.lock, folder).approved;
+    let stands = approved.or_else(|| held.and_then(folder::Asset::latest_succeeded).map(|version| version.number));
+    let number = args.count("take").or(number).or(approved);
+    let version = number.map_or_else(|| held.and_then(folder::Asset::latest_succeeded), |number| held.and_then(|held| held.version(number)).filter(|version| !version.is_failed()));
+    let version = version.ok_or_else(|| wrong(number.map_or_else(|| format!("{name} has no take yet."), |number| format!("{name} has no take {number}."))))?;
+    let film = version.files.get("video").ok_or_else(|| wrong(format!("{name} is no video: use look_at.")))?;
+    let run = kept::look(at.api, at.project, film, &sought).await?;
+    let access = vault::admit_work(at.project).await?;
+    let found = tokio::task::block_in_place(|| { let _read = access.here(); kept::found(folder, &run) })?;
+    let what = format!("{name} take {}", version.number);
+    let best = match found {
+        Ok(best) => best,
+        Err(why) => return Ok(Doing::read(format!("Nothing in {what} shows that. {why}"), format!("Found nothing in {name} for \"{query}\""))),
+    };
+    // Without a number it's the picture of the take that stands.
+    let of = if stands == Some(version.number) { name.clone() } else { format!("{name}.{}", version.number) };
+    let stays = called.as_deref().map_or_else(|| " It isn't kept.".to_owned(), |called| format!(" It's kept: write <{of}.{called}> in another box to show the same there."));
+    let output = format!("{what}, at {:.1} s: {}{stays}", best.at_s, best.why);
+    let file = Some(Looked { name: name.clone(), kind: "image".into(), sha256: best.sha256.clone() });
+    let then = called.map_or(Then::Read, |called| Then::Keep { name: name.clone(), number: version.number, called, found: best, sought });
+    Ok(Doing { did: Did { output, said: format!("Found \"{query}\" in {name}"), file, ..Did::default() }, asks: None, then })
 }
 
 fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
@@ -1209,7 +1269,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     // Its full text is looked through too: what stands in both is the short one's, and the full one is written anew from that.
     let full = if field == "prompt" && !old.is_empty() && !now.contains(old) { full_of(at.api, &at.project.folder, &name)?.filter(|(full, _)| full.contains(old)) } else { None };
     if let Some((_, false)) = full {
-        return Err(wrong(format!("Failed to edit. That stands only in {name}'s full text, which is from before its words changed: it's written anew from them before the render. What its `prompt` doesn't say yet belongs there, in a few words. To keep a full text of your own, give the whole of it to write_box as `expanded`.")));
+        return Err(wrong(format!("Failed to edit. That stands only in {name}'s full text, which isn't sent as things stand: it's written anew before a render, if prompts are rewritten. What its `prompt` doesn't say yet belongs there, in a few words. To keep a full text of your own, give the whole of it to write_box as `expanded`.")));
     }
     let in_full = full.is_some();
     let now = full.map_or(now, |(full, _)| full);
@@ -1230,7 +1290,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     Ok(doing)
 }
 
-/// The full text of box `name` for its model, and whether it holds: one from before its words changed isn't sent.
+/// The full text of box `name` for its model, and whether it's sent as things stand.
 fn full_of(api: &Api, folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
     let (doc, lock) = (format::Doc::load(folder)?, folder.lock()?);
     let Some(i) = doc.find(name) else { return Ok(None) };
@@ -1343,7 +1403,7 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     }
     let args = &Args { of: args.of, given };
     let usual;
-    let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { (args, "") };
+    let (args, left_out) = if at.chat().is_some() { usual = usually(at, args).await?; (&usual.0, usual.1.as_str()) } else { usual = (at_the_top(at, args)?, String::new()); (&usual.0, "") };
     // After `usually`, which finds the box that the name means.
     let (args, moved) = &in_its_place(at, args).await?;
     let full = args.words("expanded").filter(|words| !words.trim().is_empty());
@@ -1374,6 +1434,27 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     doing.did.output += moved;
     doing.did.output += said;
     Ok(doing)
+}
+
+/// A client's call of `write_box`, whose prompt stands at the top, as the function says: a text's own words, else its tool's, as in `fields`.
+fn at_the_top<'a>(at: &At<'_>, args: &Args<'a>) -> Result<Args<'a>, Error> {
+    let mut given = args.given.clone();
+    if let Some(words) = given.remove("prompt") {
+        let read = at.project.folder.node_snapshot()?;
+        let held = read.written.get(args.name("name")?);
+        let tools = [given.get("tool"), held.and_then(|held| held.get("tool"))];
+        let has_tool = tools.into_iter().flatten().filter_map(Value::as_str).any(|tool| !tool.trim().is_empty());
+        let is_text = held.map_or_else(|| given.get("kind").and_then(Value::as_str) == Some(TEXT), |held| nodes::view(held, &read.lock, &at.project.folder).kind.to_string() == TEXT);
+        if is_text && !has_tool {
+            given.entry(TEXT).or_insert(words);
+            return Ok(Args { of: args.of, given });
+        }
+        match given.entry("fields").or_insert_with(|| json!({})) {
+            Value::Object(fields) => drop(fields.entry("prompt").or_insert(words)),
+            _ => drop(given.insert("prompt".into(), words)),
+        }
+    }
+    Ok(Args { of: args.of, given })
 }
 
 /// A chat's call of `write_box` as the rest here takes it: its words may stand at the top or in `fields`, a setting may go by its usual name, a name may

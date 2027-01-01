@@ -509,7 +509,8 @@ impl Machines {
             return self.bootstrap_rc(name, &frame).await.update();
         }
         let idle = || {
-            self.calcifer.busy(name).is_ok_and(|busy| busy == 0)
+            !self.calcifer.at_work()
+                && self.calcifer.busy(name).is_ok_and(|busy| busy == 0)
                 && self.frame(name).is_none_or(|frame| self.others_on(&frame) == 0)
                 && self.store().updating(name).is_ok_and(|updating| !updating)
                 && self.held_by_hand(name).is_none()

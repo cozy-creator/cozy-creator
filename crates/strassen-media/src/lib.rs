@@ -35,6 +35,7 @@ pub mod image_ops;
 pub mod kept_size;
 pub mod letters;
 pub mod mask;
+pub mod mention;
 pub mod mux;
 pub mod painted;
 pub mod place;

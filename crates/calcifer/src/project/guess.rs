@@ -262,6 +262,11 @@ pub(super) fn closed() {
     CLOSED.send_modify(|n| *n += 1);
 }
 
+/// Told each time a project closes.
+pub(crate) fn closings() -> watch::Receiver<u64> {
+    CLOSED.subscribe()
+}
+
 /// A box as it's guessed for: its name, tool, kind, fields, how many pictures and videos they read, and when its draft was last new
 /// (`touched`).
 type Boxed = (String, String, String, Map<String, Value>, u32, Instant);

@@ -154,6 +154,11 @@ impl Home {
         self.sidecars().join("cuda-runtime")
     }
 
+    /// The GPU kernels: each build's in a folder named by their digests, whose files never change (cl-1969).
+    pub fn kernel_sets(&self) -> PathBuf {
+        self.sidecars().join("kernels")
+    }
+
     pub fn config(&self) -> PathBuf {
         self.root.join("config.toml")
     }

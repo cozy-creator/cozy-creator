@@ -29,14 +29,15 @@ export const CUT: Record<string, string> = {
   memory: "The GPU ran out of memory here. Ask it to go on, or first close what else uses the GPU.",
 }
 
-/** What turn `id`'s run thinks before it answers, as it comes, and what it last warned of, such as why it's slow. Heard to the run's
+/** What turn `id`'s run thinks before it answers, as it comes, the call it's writing, and what it last warned of, such as why it's slow. Heard to the run's
  *  end: its answer comes on another stream, which can be ahead. */
-function useThinking(id: string | undefined, run: number | undefined): { thinking?: string; warning?: string } {
+function useThinking(id: string | undefined, run: number | undefined): { thinking?: string; warning?: string; call?: { name: string; arguments: string } } {
   const { client } = useConnection()
   const store = useCanvasStore()
   const project = store.projectId
   const [, heard] = useState(0)
   const [warned, setWarned] = useState<{ id: string; warning: string }>()
+  const [call, setCall] = useState<{ id: string; name: string; arguments: string }>()
   useEffect(() => {
     if (!id || run === undefined || !project) return
     const stop = new AbortController()
@@ -66,6 +67,7 @@ function useThinking(id: string | undefined, run: number | undefined): { thinkin
         if ("sequence_number" in event) after = Math.max(after, event.sequence_number)
         if (event.type === "run.completed" || event.type === "run.failed" || event.type === "run.canceled") ended = true
         if (event.type === "run.log" && event.level === "warning") setWarned({ id, warning: plain(event.text) })
+        if (event.type === "call.writing") setCall({ id, name: event.name, arguments: event.arguments })
         if (event.type !== "reasoning_text.delta") return
         if (event.attempt !== attempt) {
           attempt = event.attempt
@@ -84,7 +86,7 @@ function useThinking(id: string | undefined, run: number | undefined): { thinkin
       if (timer !== undefined) keep()
     }
   }, [client, store, project, id, run])
-  return { thinking: id && store.thoughtOf(id), warning: warned?.id === id ? warned?.warning : undefined }
+  return { thinking: id && store.thoughtOf(id), warning: warned?.id === id ? warned?.warning : undefined, call: call?.id === id ? call : undefined }
 }
 
 /** `words` laid out as JSON when they are, else as they are. */
@@ -260,7 +262,7 @@ export function useTalk(name: string, view: NodeRecord, said: Turn[]) {
   const spoken = useRef<{ id?: string; words?: string }>({})
   if (spoken.current.id !== live?.id) spoken.current = { id: live?.id }
   if (now !== undefined) spoken.current.words = now
-  const { thinking, warning } = useThinking(live?.id, live?.run)
+  const { thinking, warning, call } = useThinking(live?.id, live?.run)
   return {
     name,
     view,
@@ -278,6 +280,8 @@ export function useTalk(name: string, view: NodeRecord, said: Turn[]) {
     words: spoken.current.words,
     thinking,
     warning,
+    /** The call it's writing just now, as far as that's known. */
+    call,
   }
 }
 export type Talk = ReturnType<typeof useTalk>

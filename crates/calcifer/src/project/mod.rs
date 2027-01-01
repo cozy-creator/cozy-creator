@@ -26,6 +26,9 @@ mod deleted;
 mod crdt;
 mod crop;
 mod cutouts;
+mod kept;
+#[cfg(test)]
+mod kept_tests;
 mod director_chat;
 mod director_compare;
 mod director_loop;
@@ -90,6 +93,7 @@ pub(crate) mod key;
 pub(crate) use db::BusyTimeoutGuard;
 pub(crate) use db::by_disk;
 pub(crate) use folder::DISK_FAILED;
+pub(crate) use guess::closings;
 pub(crate) use journal::{OpenProject, ProjectStore, RunOwner, UNSAID};
 mod keyed;
 mod media_refs;
@@ -392,6 +396,8 @@ pub(crate) struct Project {
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
     rendering: Arc<Mutex<BTreeMap<String, f64>>>,
+    /// The last search somebody asked for (`kept::look`). What it found stays until the next one, and longer if a take or a chat has it.
+    searched: Mutex<Option<Arc<crate::Taking>>>,
     /// Serializes materialization of files already stored at the Hub.
     moving: tokio::sync::Mutex<()>,
     /// What opening it did to it, for the first to read it.
@@ -834,6 +840,7 @@ impl Projects {
                     enhancer: api.enhancer.clone(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
+                    searched: Mutex::default(),
                     moving: tokio::sync::Mutex::default(),
                     said: Mutex::default(),
                     unsent: Mutex::default(),
@@ -1785,6 +1792,12 @@ pub(crate) fn any_at_work(api: &Api) -> bool {
     api.projects.now_open().iter().any(busy)
 }
 
+/// Whether an open project, or `project`, has begun a timeline's film and not finished it (`Lock::has_a_film_begun`).
+pub(crate) fn any_film_begun(api: &Api, project: Option<&str>, unbegun: &HashSet<String>, there: &dyn Fn(&str) -> bool) -> bool {
+    let begun = |open: &Arc<Project>| open.folder.lock().is_ok_and(|lock| lock.has_a_film_begun(unbegun, there));
+    api.projects.now_open().iter().filter(|open| project.is_none_or(|id| id == open.id)).any(begun)
+}
+
 /// Where the folder of a project at work is now, wherever it was moved: None if that can't be told.
 fn moved_to(api: &Api, open: &Project) -> Option<PathBuf> {
     let at = open.place.as_ref().filter(|_| at_work(api, open)).and_then(platform::durable::path_now)?;
@@ -1957,6 +1970,10 @@ pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(
     chat_work::go_on(api, project);
     chat_fit::go_on(api, project);
     chat_line::go_on(api, project);
+    // What a search found that nobody had yet as Cozy stopped. The film it's from may be gone by now.
+    for search in project.folder.reading_lock(|lock| lock.searches())? {
+        if let Some(run) = store.run(search.as_str()).map_err(|error| project.folder.said_of_journal(error.into()))? { api.calcifer.found_late(&run) }
+    }
     Ok(())
 }
 
@@ -8739,6 +8756,22 @@ impl Walk {
         if target.on.is_empty() {
             return self.unsent(ask, &key, &name);
         }
+        // A picture kept of a take is looked for in the new one first, and then this is read again.
+        let owed = kept::owed(doc, lock, stand, i);
+        if !owed.is_empty() {
+            member.leave();
+            let priority = next.take.as_ref().map(folder::Take::priority).unwrap_or_default();
+            return match self.finds_again(&key, &name, &owed, &target, priority).await {
+                Err(error) if error.code == CANCELED => self.folder().update_walk(|walk| walk.leaves(&key, Left::Canceled)).map(drop),
+                Err(error) if error.code != UNMADE => Err(error),
+                _ => {
+                    if self.folder().walk_now()?.walk.asks.iter().any(|ask| ask.takes.iter().any(|take| take.key == key)) {
+                        self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                    }
+                    Ok(())
+                }
+            };
+        }
         let target_shot = next.take.as_ref().and_then(|take| take.target_video_shot());
         // One that picks up from a take is that take going on, whatever its box has planned.
         if next.take.as_ref().is_none_or(|take| take.pickup.is_none()) && video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), target_shot) {
@@ -8987,8 +9020,8 @@ impl Walk {
                                     &explicit_fields,
                                 )
                         });
-                    // A rewriter named for this render alone writes, whoever wrote what's there.
-                    let goes = |ep: &format::EnhancedPrompt| ep.goes_with(&effective_mode) && (take_rewriter.is_none() || ep.rewriter.as_deref() == Some(effective_mode.as_str()));
+                    // A rewriter named for this render alone writes, and the assistant's isn't sent.
+                    let goes = |ep: &format::EnhancedPrompt| ep.goes_with(&effective_mode) && (take_rewriter.is_none() || ep.by() == api::calcifer::project::WrittenBy::Rewriter);
                     let cached_ep = if pickup_adds_inferable {
                         None
                     } else if is_auto {
