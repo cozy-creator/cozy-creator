@@ -27,7 +27,11 @@
   align-self: center;
   background: #ece9e2;
 }
-/* Until its clip is drawn, a shot shows its still. */
+/* Until its clip is drawn and has got to its second, a shot shows its still over it. */
+.scene-view img {
+  position: absolute;
+  inset: 0;
+}
 .scene-view video,
 .scene-view img {
   display: block;
@@ -162,6 +166,7 @@
 /* As high as the strip, and its middle in the strip's. */
 .scene-shot img {
   position: absolute;
+  top: 0;
   left: 50%;
   height: 100%;
   max-width: none;

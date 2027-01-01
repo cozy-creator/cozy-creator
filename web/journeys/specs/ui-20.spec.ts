@@ -58,8 +58,13 @@ test("UI-20: a Scene opened plays as a grey film over its cuts, with names, what
     await expect.poll(async () => (await scene.locator(".scene-tag").allTextContents()).sort()).toEqual(["Inés", "Pavo"])
     await shots.snap(page, "in-the-middle")
 
+    // Each strip's still begins where the strip does.
+    const off = await strip.evaluateAll((all) => all.map((one) => Math.abs(one.querySelector("img")!.getBoundingClientRect().top - one.getBoundingClientRect().top)))
+    expect(Math.max(...off)).toBeLessThan(3)
+
     // Changed while it's open, as the assistant does it: the page follows.
-    runCozy(["apply", "-f", "-"], scratch.projectDir, `greenhouse:\n  kind: scene\n  scene: ${JSON.stringify({ ...SCENE, shots: { ...SCENE.shots, "He looks": null, Later: { ...SCENE.shots["He looks"], seconds: 7 } } }, (_, v) => v ?? undefined)}\n`)
+    const rev = JSON.parse(runCozy(["get", "greenhouse", "--json"], scratch.projectDir)).nodes.greenhouse.rev as string
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `greenhouse:\n  kind: scene\n  rev: "${rev}"\n  scene: ${JSON.stringify({ ...SCENE, shots: { ...SCENE.shots, "He looks": null, Later: { ...SCENE.shots["He looks"], seconds: 7 } } }, (_, v) => v ?? undefined)}\n`)
     await expect(strip.nth(1)).toContainText("Later", { timeout: 20_000 })
     health.assertClean("at the end")
   } finally {
