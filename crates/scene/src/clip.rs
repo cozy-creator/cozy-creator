@@ -37,9 +37,18 @@ impl Checked {
         let (status, clip, said) = thread::scope(|scope| {
             // If ffmpeg ends early, writing fails, and it says why itself.
             scope.spawn(move || {
-                (0..shot.frames()).try_for_each(|i| {
+                let draw = |i: u32| {
                     let t = shot.from + f64::from(i) / f64::from(FPS);
-                    frames.write_all(&self.draw(shot.room, t, &shot.camera(t), width, height).data)
+                    self.draw(shot.room, t, &shot.camera(t), width, height).data
+                };
+                // Some at a time side by side, and written in their order.
+                let side_by_side = thread::available_parallelism().map_or(1, |cores| cores.get().min(8)) as u32;
+                (0..shot.frames()).step_by(side_by_side as usize).try_for_each(|first| {
+                    let drawn: Vec<Vec<u8>> = thread::scope(|scope| {
+                        let drawing: Vec<_> = (first..(first + side_by_side).min(shot.frames())).map(|i| scope.spawn(move || draw(i))).collect();
+                        drawing.into_iter().map(|one| one.join().expect("drawing only reads the Scene")).collect()
+                    });
+                    drawn.iter().try_for_each(|frame| frames.write_all(frame))
                 })
             });
             let said = scope.spawn(move || {
