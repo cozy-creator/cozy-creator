@@ -16,25 +16,30 @@ pub(crate) const RULE: &str = "sand-ai.magi-2-preview/1";
 /// A weight that only its transformer has, as it's written here.
 pub(crate) const MARK: &str = "block.layers.0.mhc_phi_fused_attn.weight";
 
+/// The same weight as its maker names it.
+const STREAMS: &str = "block.layers.0.mhc_phi_fused_attn";
+
 const KINDS: [&str; 3] = ["video", "audio", "text"];
 
 /// Every group that is one. Whether there was any.
 pub(crate) fn split(set: &mut SourceSet) -> bool {
-    let mut any = false;
+    // Without the transformer it's Stable Audio Open by itself, and stays whole.
+    let any = set.groups.iter().any(|group| group.tensors.contains_key(STREAMS));
+    if !any {
+        return false;
+    }
     for group in &mut set.groups {
         if group.tensors.contains_key("pretransform.model.decoder.layers.1.layers.0.alpha") {
             let all = std::mem::take(&mut group.tensors).into_iter();
             group.tensors = all.filter_map(|(key, tensor)| Some((key.strip_prefix("pretransform.model.").filter(|key| key.starts_with("decoder."))?.to_owned(), tensor))).collect();
-            any = true;
             continue;
         }
-        let (Some(streams), Some(norm)) = (group.tensors.get("block.layers.0.mhc_phi_fused_attn"), group.tensors.get("block.layers.0.attention.q_norm.weight")) else { continue };
+        let (Some(streams), Some(norm)) = (group.tensors.get(STREAMS), group.tensors.get("block.layers.0.attention.q_norm.weight")) else { continue };
         let [all, _] = streams.shape[..] else { continue };
         let head_dim = norm.shape[0] / 3;
         let heads = group.tensors.iter().find(|(key, _)| key.ends_with(".moe_mlp.W_gate")).map_or(1, |(_, w)| all / 4 / w.shape[1]);
         let outer: Vec<String> = group.tensors.iter().filter(|(k, t)| k.ends_with(".q_norm.weight") && t.shape[0] == 3 * head_dim).map(|(k, _)| k.replace("attention.q_norm.weight", "")).collect();
         group.tensors = std::mem::take(&mut group.tensors).into_iter().flat_map(|(key, tensor)| one(&key, tensor, heads, &outer)).collect();
-        any = true;
     }
     any
 }
@@ -112,4 +117,30 @@ fn turned(t: Tensor) -> Tensor {
         }
         out
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::Dtype;
+    use crate::import::source::Group;
+
+    fn group(folder: &str, tensors: &[(&str, &[u64])]) -> Group {
+        let tensor = |shape: &[u64]| Tensor { dtype: Dtype::F32, shape: shape.to_vec(), file: 0, start: 0, len: 4 * shape.iter().product::<u64>(), encoded: None, derive: None };
+        Group { folder: folder.into(), stem: "model".into(), tensors: tensors.iter().map(|(key, shape)| ((*key).to_owned(), tensor(shape))).collect(), metadata: Default::default() }
+    }
+
+    #[test]
+    fn stable_audio_gives_up_all_but_its_decoder_only_beside_magi_2() {
+        let sound = || group("audio_vae", &[("pretransform.model.decoder.layers.1.layers.0.alpha", &[1]), ("model.model.transformer.layers.0.weight", &[1])]);
+        let keys = |group: &Group| group.tensors.keys().cloned().collect::<Vec<_>>();
+        let mut alone = SourceSet { groups: vec![sound()], ..SourceSet::default() };
+        assert!(!split(&mut alone));
+        assert_eq!(keys(&alone.groups[0]), keys(&sound()));
+        let transformer = group("transformer", &[(STREAMS, &[32, 24]), ("block.layers.0.attention.q_norm.weight", &[12])]);
+        let mut beside = SourceSet { groups: vec![sound(), transformer], ..SourceSet::default() };
+        assert!(split(&mut beside));
+        assert_eq!(keys(&beside.groups[0]), ["decoder.layers.1.layers.0.alpha"]);
+        assert!(beside.groups[1].tensors.contains_key(MARK));
+    }
 }

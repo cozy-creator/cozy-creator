@@ -41,7 +41,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[entrypoint_spec::<GenerateInput>(Output
     .with_module("magi_2")
     .with_memoize(true, &["seed"])
     .with_tool("MAGI-2 Preview", "video")
-    .with_router_priority(70)
+    .with_router_priority(30)
     .with_result_json(RESULT_JSON)];
 
 pub(super) const MODEL: ModelSpec = ModelSpec {

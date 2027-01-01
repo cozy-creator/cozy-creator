@@ -57,7 +57,7 @@ fn wrong(why: impl std::fmt::Display) -> AuthorError {
 
 /// `[1, words, 5120]`
 async fn read<'r>(req: &mut Request<'r>, text: &str) -> Result<Tensor<'r>> {
-    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS);
+    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail);
     Ok(req.encode_text(TEXT_ENCODER, &spec).await?.hidden)
 }
 

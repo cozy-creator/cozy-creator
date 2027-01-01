@@ -482,3 +482,17 @@ pub trait TextEncoderRole: Send + Sync {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_named_characters_are_read_by_themselves() {
+        static MODEL: Lm = Lm { forward: |_, _, _, _| unreachable!("nothing is computed"), media: None, draft: None, chat_dialect: None };
+        let pieces = |spec: TextEncode<'static>| spec.pieces().collect::<Vec<_>>();
+        assert_eq!(pieces(TextEncode::raw(&MODEL, "At 10 he runs.")), ["At 10 he runs."]);
+        let alone = TextEncode::raw(&MODEL, "At 10 é runs").with_chars_alone(&[('0', '9'), ('é', 'é')]);
+        assert_eq!(pieces(alone), ["At ", "1", "0", " ", "é", " runs"]);
+    }
+}
