@@ -85,7 +85,7 @@ fn main() {
     let header = store.get_ref(&args[4]).unwrap().expect("no model of that name").checkpoints.last().unwrap().clone();
     let checkpoint = Arc::new(store.at_checkpoint(&header).or_else(|_| store.checkpoint(&header)).unwrap());
     println!("COMPONENTS {:?}", checkpoint.components().iter().map(|c| (c.name.clone(), c.config.get("make").cloned())).collect::<Vec<_>>());
-    let weights = Arc::new(CheckpointWeightStore::from_checkpoint("model", checkpoint, "audio_vae").unwrap());
+    let weights = Arc::new(CheckpointWeightStore::from_checkpoint("model", Arc::clone(&checkpoint), "audio_vae").unwrap());
     let run = |graph: strassen::exec::graph::OpGraph, inputs: Vec<Vec<f32>>| -> Vec<f32> {
         let budget = HardwareBudget { usable_vram_bytes: 1 << 34, vram_cap_bytes: None, steps: 1 };
         let plan = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap().primary().unwrap().clone();

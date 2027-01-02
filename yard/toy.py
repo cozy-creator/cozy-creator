@@ -21,7 +21,8 @@ def flash_attn_func(q, k, v, softmax_scale=None, return_attn_probs=False, chunk=
     return torch.cat(out, 1).transpose(0, 1)[None].bfloat16(), torch.cat(lse, 1)[None], None
 
 
-fa = types.ModuleType("flash_attn"); fa.flash_attn_func = flash_attn_func; sys.modules["flash_attn"] = fa
+import importlib.machinery
+fa = types.ModuleType("flash_attn"); fa.__spec__ = importlib.machinery.ModuleSpec("flash_attn", None); fa.__version__ = "2.7.4"; fa.flash_attn_func = flash_attn_func; sys.modules["flash_attn"] = fa
 from safetensors.torch import save_file
 from inference.common.magi2_config import DataProxyConfig, ModelConfig
 from inference.model.magi2 import Magi2Transformer
