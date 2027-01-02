@@ -100,7 +100,7 @@ use crate::engine::{Engine, ProcessGroup};
 
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
-    CozyInt8Prologue, CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlMmqLaunch,
+    CozyInt8Prologue, CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlMmqLaunch, Int8Attention,
     GgmlMmvqLaunch, GgmlRopeLaunch, GgmlSsmConvStateLaunch, GgmlTopkMoeLaunch, PinnedHostBuf,
     QsaSparseAttnLaunch, StrassenQsaSparseAttnDesc, SyncEvent, qsa_sparse_attn_workspace_bytes,
 };
@@ -12630,7 +12630,7 @@ impl LiveExecBackend {
                         .map_err(Error::Config)
                 }
             }
-            ("int8_attention_key_bias_workspace_bytes", OpKind::MaskedAttention { params, .. }) => attention_key_bias::workspace_bytes(cuda, params, input(0, 4)?, input(1, 4)?),
+            ("int8_attention_key_bias_workspace_bytes", OpKind::MaskedAttention { params, .. }) => attention_key_bias::workspace_bytes(cuda, params, input(0, 4)?, input(1, 4)?, true),
             ("masked_sdpa_workspace_bytes", OpKind::MaskedAttention { params: p, .. }) => {
                 let (q, k) = (input(0, 4)?, input(1, 4)?);
                 let (_, _, esq, esk) = effective_attn_dims(graph, node, p, q, k)?;
@@ -13092,6 +13092,9 @@ impl LiveExecBackend {
                     )
                     .map(|b| b as u64)
             }
+            ("block_sparse_attention_workspace_bytes", OpKind::Attention(p)) if p.needs_more_than_sol() => {
+                attention_key_bias::workspace_bytes(cuda, p, input(0, 4)?, input(1, 4)?, false)
+            }
             ("block_sparse_attention_workspace_bytes", OpKind::Attention(p)) => {
                 let (q, k) = (input(0, 4)?, input(1, 4)?);
                 let (eh, _, esq, esk) = effective_attn_dims(graph, node, p, q, k)?;
@@ -13384,6 +13387,7 @@ impl LiveExecBackend {
                 "gemm_int8_mma" => cuda.ops().has_int8_convrot(),
                 "cuda_backend::int8_moe" => cuda.ops().has_moe_gemm_int8(),
                 attention_key_bias::KERNEL => cuda.ops().has_int8_attention(),
+                attention_key_bias::SPARSE => cuda.ops().has_int8_block_sparse_attention(),
                 "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
                 "cublaslt_matmul_fp8" => {
                     cuda.ops().has_fp8_quantize()
@@ -16294,6 +16298,11 @@ impl LiveExecBackend {
                                         .into(),
                                 )
                             })?;
+                            if params.needs_more_than_sol() {
+                                let sizes = attention_key_bias::attention(params, q_desc, k_desc)?;
+                                let at = Int8Attention { q: q_p, k: k_p, v: v_p, out: o_p, workspace: wp, workspace_bytes: wl, ..sizes };
+                                return cuda.ops().int8_attention(&at, stream);
+                            }
                             let (sink_tokens, explicit_sink_q, tau) = match params.mask {
                                 AttentionMask::SolBlockSparse {
                                     sink_tokens,
@@ -16777,7 +16786,7 @@ impl LiveExecBackend {
                     detail: "CUDA MaskedAttention requires prepared workspace slice".to_owned(),
                 })?;
                 let ws_base = ptr_of(ws)?;
-                if kernel_id == attention_key_bias::KERNEL {
+                if kernel_id == attention_key_bias::KERNEL || kernel_id == attention_key_bias::SPARSE {
                     let at = [ptr_of(&input_slices[0].1)?, ptr_of(&input_slices[1].1)?, ptr_of(&input_slices[2].1)?, ptr_of(&output_slices[0].1)?];
                     let bias = |input: usize| ptr_of(&input_slices[input].1);
                     return attention_key_bias::launch(cuda, &node.name, params, extra, &input_descs, at, bias, (ws_base, ws.len), stream);
@@ -33860,6 +33869,101 @@ mod cr444_runtime_safety_tests {
                     assert!(run(groups, capture) == whole, "{kernel}: {groups} groups, {seq_q} queries over {seq_k} keys, captured {capture}");
                 }
             }
+        }
+    }
+
+    /// 64-wide blocks chosen for each query head by its own content, with a sink for each head and key heads that several share.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sparse_attention_with_sinks_and_shared_keys_on_a_card() {
+        use crate::author::ops::{Approx, Attn, Ops};
+        const HEADS: usize = 16;
+        const KEY_HEADS: usize = 2;
+        const DIM: usize = 128;
+        const FRONT: usize = 200;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] sparse_attention_with_sinks_and_shared_keys_on_a_card: no CUDA GPU");
+            return;
+        };
+        let budget = HardwareBudget { usable_vram_bytes: 8 << 30, vram_cap_bytes: None, steps: 1 };
+        let random = |seed: u64| {
+            let z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        };
+        // Rows of one block of 64 share one of 24 directions, another set for each head.
+        let tensor = |seed: u64, rows: usize, heads: usize| -> Vec<f32> {
+            (0..rows * heads * DIM)
+                .map(|at| {
+                    let (row, head, column) = ((at / (heads * DIM)) as u64, (at / DIM % heads) as u64, (at % DIM) as u64);
+                    let direction = (row / 64).wrapping_mul(7 + head) % 24;
+                    1.5 * random((direction << 32) | column) + 0.75 * random((seed << 56) | at as u64)
+                })
+                .collect()
+        };
+        let halves = |x: &[f32]| -> Vec<u8> { x.iter().flat_map(|&x| f32_to_bf16_bits(x).to_le_bytes()).collect() };
+        let numbers = |x: &[u8]| -> Vec<f32> { x.chunks_exact(2).map(|b| bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect() };
+        let off = |x: &[f32], of: &[f32]| (x.iter().zip(of).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / of.iter().map(|b| b * b).sum::<f32>()).sqrt();
+        let store = Arc::new(CheckpointWeightStore::new());
+
+        for rows in [8_192usize, 9_001] {
+            let (q, k, v) = (tensor(1, rows, HEADS), tensor(2, rows, KEY_HEADS), tensor(3, rows, KEY_HEADS));
+            let sinks: Vec<f32> = (0..HEADS).map(|head| 3.0 * random(head as u64 + 900) + 6.0).collect();
+            // The query heads and key heads of `group`, or all of them.
+            let run = |group: Option<usize>, approx: Approx, sinks: &[f32], capture: bool| {
+                let of = |x: &[f32], heads: usize| match group {
+                    None => x.to_vec(),
+                    Some(group) => x.chunks_exact(heads * DIM).flat_map(|row| row.chunks_exact(heads * DIM / KEY_HEADS).nth(group).unwrap().to_vec()).collect(),
+                };
+                let (heads, key_heads) = if group.is_some() { (HEADS / KEY_HEADS, 1) } else { (HEADS, KEY_HEADS) };
+                let mine = group.map_or(sinks, |group| &sinks[group * heads..][..heads]);
+                let desc = |heads| TensorDesc::contiguous(vec![1, rows, heads, DIM], DType::Bf16);
+                let inputs = [("q", desc(heads)), ("k", desc(key_heads)), ("v", desc(key_heads)), ("sinks", TensorDesc::contiguous(vec![heads], DType::F32))];
+                let g = Ops::record(&inputs, store.as_ref(), |ops, x| ops.attention_with_sinks(x[0], (x[1], x[2]), x[3], &Attn { approx, ..Attn::new(heads, key_heads, DIM) })).unwrap();
+                let config = LiveBackendConfig { enable_cuda_graphs: capture, ..LiveBackendConfig::default() };
+                let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), config);
+                backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                let ladder = compile_plan_for(&g, &backend, &budget).unwrap();
+                let plan = ladder.primary().unwrap();
+                if matches!(approx, Approx::SolBlockSparse { .. }) {
+                    let choices = &plan.arena.kernel_choices;
+                    assert!(choices.iter().any(|choice| choice.kernel_id == "cuda_backend::int8_block_sparse_attention_key_bias"), "{choices:?}");
+                }
+                let bytes = [halves(&of(&q, HEADS)), halves(&of(&k, KEY_HEADS)), halves(&of(&v, KEY_HEADS)), mine.iter().flat_map(|s| s.to_le_bytes()).collect()];
+                let feed: BTreeMap<_, _> = g.inputs.iter().copied().zip(bytes).collect();
+                let mut out = Vec::new();
+                for _ in 0..if capture { 3 } else { 1 } {
+                    out = backend.execute_plan_with_graph_capture(&g, plan, &feed).unwrap().outputs[&g.outputs[0]].clone();
+                }
+                numbers(&out)
+            };
+            let none = vec![-1e4_f32; HEADS];
+            let exact = run(None, Approx::Exact, &sinks, false);
+            let without_sinks = run(None, Approx::Exact, &none, false);
+            assert!(off(&without_sinks, &exact) > 0.05, "the sinks do nothing here");
+
+            // No block left out: the formula itself, so the sinks, the heads and their places are right.
+            let all = run(None, Approx::sol_block_sparse(FRONT, -1e6), &sinks, false);
+            assert!(off(&all, &exact) < 0.02, "{rows} rows, every pair: {} off", off(&all, &exact));
+
+            // Single keys beside the blocks bring it nearer.
+            let sparse = Approx::sol_block_sparse(FRONT, 1.0);
+            let blocks = run(None, sparse, &sinks, false);
+            let with_keys = run(None, sparse.with_extra_tokens(256), &sinks, false);
+            let (blocks_off, keys_off) = (off(&blocks, &exact), off(&with_keys, &exact));
+            eprintln!("{rows} rows: every pair {:.4}, blocks {blocks_off:.4}, with 256 single keys {keys_off:.4}", off(&all, &exact));
+            assert!(blocks != all && keys_off < blocks_off, "{rows} rows: {blocks_off} off by blocks, {keys_off} with single keys");
+
+            // A key head's query heads make the same alone as beside the others, and played back from a CUDA graph.
+            for group in 0..KEY_HEADS {
+                let alone = run(Some(group), sparse.with_extra_tokens(256), &sinks, false);
+                let width = HEADS / KEY_HEADS * DIM;
+                let beside: Vec<f32> = with_keys.chunks_exact(HEADS * DIM).flat_map(|row| row[group * width..][..width].to_vec()).collect();
+                assert!(alone == beside, "{rows} rows, key head {group}");
+            }
+            assert!(run(None, sparse.with_extra_tokens(256), &sinks, true) == with_keys, "{rows} rows, captured");
         }
     }
 

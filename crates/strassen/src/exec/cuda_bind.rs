@@ -8,7 +8,7 @@
 
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionMask, DType, ElementwiseOp, FramesBefore, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
+    AttentionMask, AttentionParams, DType, ElementwiseOp, FramesBefore, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
     OpTag, TensorDesc, ValId, WeightEncoding, WeightRef, causal_conv3d_shapes,
 };
 use crate::exec::kernels::{ggml_kernel, whole_linear_kernel};
@@ -95,7 +95,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::gated_stream_sum" => (OpTag::GatedStreamSum, BF16_F32),
         "cuda_backend::gated_stream_add" => (OpTag::GatedStreamAdd, BF16_F32),
         "cuda_backend::qsa_index_blocks" => (OpTag::QsaIndexBlocks, DENSE),
-        "cuda_backend::int8_attention_key_bias" => (OpTag::MaskedAttention, BF16),
+        "cuda_backend::int8_attention_key_bias" | "cuda_backend::int8_block_sparse_attention_key_bias" => (OpTag::MaskedAttention, BF16),
         "cuda_backend::masked_sdpa_dense"
         | "cuda_backend::masked_sdpa_causal"
         | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
@@ -268,6 +268,11 @@ fn descs<'g>(graph: &'g OpGraph, ids: &[ValId]) -> Option<Vec<&'g TensorDesc>> {
 /// What the kernels for one gate a stream and for mixed streams take.
 fn four_streams(x: &TensorDesc) -> bool {
     x.shape[1] == 4 && x.shape[2].is_multiple_of(2) && x.dtype == DType::Bf16
+}
+
+/// What Sol-Attn takes beyond its blocks: single keys in 64s up to 256, in heads of 128.
+fn sol_fits(p: &AttentionParams) -> bool {
+    matches!(p.mask, AttentionMask::SolBlockSparse { extra_tokens, .. } if p.head_dim == 128 && extra_tokens <= 256 && extra_tokens.is_multiple_of(64))
 }
 
 /// From one batch's and one head's biases to the next's, in numbers; 0 where they share them.
@@ -1051,7 +1056,7 @@ fn check_operands(
                     format!("{kernel_id} needs an F32 score-tile workspace")
                 })?;
             } else {
-                ensure(kh == p.heads && p.kv_heads == p.heads, || {
+                ensure(block_sparse && p.heads.is_multiple_of(p.kv_heads) || kh == p.heads && p.kv_heads == p.heads, || {
                     format!(
                         "kv_heads {kh} != heads {} (GQA) is not supported by {kernel_id}",
                         p.heads
@@ -1073,6 +1078,11 @@ fn check_operands(
                         )
                     },
                 )?;
+            }
+            if p.needs_more_than_sol() {
+                ensure(sol_fits(p) && !node.sequence_parallel && !node.sequence_partitioned && node.ulysses_meta.is_none(), || {
+                    format!("{kernel_id} takes single keys in 64s up to 256 and shared key heads at head_dim 128, on one card, got {p:?}")
+                })?;
             }
             if node.sequence_parallel && ulysses_rank.is_distributed() {
                 ensure(b == 1, || {
@@ -1138,13 +1148,15 @@ fn check_operands(
             ensure(has_workspace, || {
                 format!("{kernel_id} needs an F32 masked score workspace")
             })?;
-            if kernel_id == "cuda_backend::int8_attention_key_bias" {
+            let sparse = kernel_id == "cuda_backend::int8_block_sparse_attention_key_bias";
+            if sparse || kernel_id == "cuda_backend::int8_attention_key_bias" {
                 let bias = extra.bias_input.filter(|(_, kind)| *kind == crate::exec::graph::AttnBiasKind::Key).and_then(|(at, _)| ins.get(at));
                 let fits = bias.is_some_and(|bias| bias.dtype == DType::F32 && key_bias_strides(&bias.shape, b, h, sk).is_some());
                 ensure(fits, || format!("{kernel_id} needs one F32 bias for each key, for all heads or for each"))?;
+                let mask = if sparse { matches!(p.mask, AttentionMask::SolBlockSparse { block_size: 64, .. }) && sol_fits(p) } else { p.mask == AttentionMask::Dense };
                 ensure(
-                    p.mask == AttentionMask::Dense && extra.key_len_input.is_none() && extra.q_segments.is_empty() && extra.k_segments.is_empty(),
-                    || format!("{kernel_id} lets every query see every key"),
+                    mask && extra.key_len_input.is_none() && extra.q_segments.is_empty() && extra.k_segments.is_empty(),
+                    || format!("{kernel_id} doesn't take {p:?} or hide a key from a query"),
                 )?;
                 ensure(!node.sequence_parallel && !node.sequence_partitioned && node.ulysses_meta.is_none(), || format!("{kernel_id} runs on one card"))?;
             }
@@ -2827,7 +2839,7 @@ fn check_operands(
 mod tests {
     use super::*;
     use crate::author::{AuthorResult, BiasMode, MemoryWeightResolver, Net, Value};
-    use crate::exec::graph::AttentionParams;
+    use crate::exec::graph::CanonicalF32;
     use crate::exec::kernels::{ExecTarget, PlanError};
     use crate::exec::planner::{HardwareBudget, PlanLadder, compile_plan_ladder_prepared};
 
@@ -2900,13 +2912,13 @@ mod tests {
     #[test]
     fn eight_bit_attention_takes_a_bias_for_each_key_and_fewer_key_heads() {
         use crate::exec::graph::{AttnBiasKind, AttnExtraMeta, OperandQuantMask, PrecisionReq};
-        let kernel = |bias: TensorDesc| {
+        let kernel_for = |mask: AttentionMask, bias: TensorDesc| {
             let mut b = crate::exec::GraphBuilder::new();
             let (q, kv) = (bf16(&[1, 300, 64, 128]), bf16(&[1, 301, 8, 128]));
             let inputs = vec![b.input("q", q.clone()), b.input("k", kv.clone()), b.input("v", kv), b.input("bias", bias)];
-            let params = AttentionParams { heads: 64, kv_heads: 8, head_dim: 128, mask: AttentionMask::Dense, scale: None };
+            let params = AttentionParams { heads: 64, kv_heads: 8, head_dim: 128, mask, scale: None };
             let extra = AttnExtraMeta { q_segments: vec![], k_segments: vec![], key_len_input: None, bias_input: Some((3, AttnBiasKind::Key)) };
-            let precision = PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8);
+            let precision = PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8).with_sparsity(mask.required_sparsity().mask());
             let out = b.push_op("attn", OpKind::MaskedAttention { params, extra }, inputs, vec![("out".into(), q)], precision, &[], &[]);
             b.mark_output(out[0]);
             let graph = b.finish().unwrap();
@@ -2915,6 +2927,14 @@ mod tests {
             assert!(choice.capture_safe);
             (choice.kernel_id.clone(), bind_cuda_plan(&graph, &plan).map(|_| ()))
         };
+        let kernel = |bias| kernel_for(AttentionMask::Dense, bias);
+        // The sparse kernel takes the same, and single keys in 64s up to 256.
+        for (extra_tokens, fits) in [(0, true), (64, true), (256, true), (100, false), (320, false)] {
+            let mask = AttentionMask::SolBlockSparse { block_size: 64, sink_tokens: 128, sink_q_tokens: Some(0), tau: CanonicalF32::new(1.0), extra_tokens };
+            let (id, bound) = kernel_for(mask, f32_desc(&[1, 64, 1, 301]));
+            assert_eq!(id, "cuda_backend::int8_block_sparse_attention_key_bias");
+            assert_eq!(bound.is_ok(), fits, "{extra_tokens} single keys: {bound:?}");
+        }
         for shape in [vec![301], vec![1, 64, 1, 301], vec![1, 1, 301]] {
             let (id, bound) = kernel(f32_desc(&shape));
             assert_eq!(id, "cuda_backend::int8_attention_key_bias");
