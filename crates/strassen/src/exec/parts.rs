@@ -955,7 +955,9 @@ pub(crate) mod tests {
             assert!(cut.nodes.iter().any(|node| node.name.contains("up") && node.inputs == norm.outputs), "{}", norm.name);
         }
         assert!(!has_rows(&graph(false, true)), "the norm stays whole for its other reader, and its product would lose it");
-        assert!(!has_rows(&graph(true, false)), "a part of a single kind would merge what the whole can't");
+        let cut = rows_in_parts(&graph(true, false), 2).unwrap();
+        let products = cut.nodes.iter().filter(|node| matches!(node.op, OpKind::Linear { .. })).count();
+        assert_eq!(products, 2, "a part of a single kind would merge its norm with the product, which the whole can't");
         crate::exec::heads::CUT_FROM.set(None);
     }
 
