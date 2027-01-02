@@ -543,10 +543,11 @@ const fn ggml_linear(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
 }
 
 /// The same product with its inputs as they are ([`OpGraph::keep_inputs_whole`](super::graph::OpGraph::keep_inputs_whole)): the weights are unpacked first.
+/// It comes after ggml's own, so only a node that forbids rounding takes it.
 #[rustfmt::skip]
 const fn whole_linear(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
     let effects = PrecisionEffects { weight_fidelity: w.fidelity(), ..EXACT };
-    KernelRow { activation: BF16_F32, effects, workspace: WorkspaceRule::Prepared { query: "whole_linear_workspace_bytes" }, priority: 5, ..backend(kernel_id, OpTag::Linear, EncodingMatch::Exact(w)) }
+    KernelRow { activation: BF16_F32, effects, workspace: WorkspaceRule::Prepared { query: "whole_linear_workspace_bytes" }, priority: 20, ..backend(kernel_id, OpTag::Linear, EncodingMatch::Exact(w)) }
 }
 
 #[rustfmt::skip]

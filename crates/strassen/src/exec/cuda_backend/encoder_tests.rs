@@ -6,6 +6,7 @@ use crate::author::net::Net;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::adapter_cache::encode_int8_convrot_packed;
 use crate::exec::check::verify_schedule;
+use crate::exec::kernels::{ExecTarget, select_kernels_for_graph};
 use crate::exec::graph::{AttentionMask, DType, OpGraph, PrecisionReq, TensorDesc, WeightEncoding};
 use crate::exec::planner::{ResidencyMode, VmmHandleRole};
 use crate::exec::schedule_opt::ScheduleOptPlan;
@@ -111,6 +112,19 @@ fn no_plan_of_an_encoder_merges_steps() {
             let scratch = plan.vmm_reservations.iter().find(|reserved| reserved.role == VmmHandleRole::DecodeScratch);
             assert!(merged.is_none() && scratch.is_none(), "{quantized}, norms in {norms}, {rows} rows, {:?}: {merged:?} {scratch:?}", plan.residency_mode);
         }
+    }
+}
+
+/// Only who asks gets the other products, only for ggml's weights, and plans kept by a graph's fingerprint aren't taken for the other's.
+#[test]
+fn whole_inputs_are_another_graph() {
+    for (quantized, changes) in [(WeightEncoding::GgmlQ8_0, true), (WeightEncoding::Int8, false)] {
+        let graph = encoder(ROWS[1], &weights(quantized, WeightEncoding::Bf16));
+        let mut whole = graph.clone();
+        whole.keep_inputs_whole();
+        assert_eq!(graph.fingerprint != whole.fingerprint, changes, "{quantized}");
+        let by = |graph: &OpGraph| select_kernels_for_graph(graph, ExecTarget::Sm120).unwrap().iter().filter(|kernel| kernel.kernel_id.ends_with("_whole")).count();
+        assert_eq!((by(&graph), by(&whole) > 0), (0, changes), "{quantized}");
     }
 }
 
