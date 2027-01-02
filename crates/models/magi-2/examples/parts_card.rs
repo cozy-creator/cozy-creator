@@ -264,7 +264,6 @@ fn main() {
         }
         return;
     }
-    let share = of("SHARE").unwrap_or(1e-3);
     let mut sums: BTreeMap<(String, String), (f64, usize)> = BTreeMap::new();
     for (case, film) in args[4..].iter().enumerate() {
         let film = std::path::Path::new(film);
@@ -286,7 +285,21 @@ fn main() {
         }
         let fed: BTreeMap<ValId, Vec<u8>> = graph.inputs.iter().copied().zip(feed).collect();
         let what = |way: &str| format!("{} {way}", film.file_name().unwrap().to_str().unwrap());
+        // The streams behind the first layer: the last result there of each branch.
+        let streams: Vec<String> = graph.nodes.iter().filter(|node| node.name.starts_with("block.layers.0.") && matches!(node.op, OpKind::GatedStreamAdd { .. })).map(|node| node.name.clone()).collect();
+        let behind: Vec<String> = streams.iter().skip(1).step_by(2).cloned().collect();
+        assert_eq!(behind.len(), clips.len(), "{streams:?}");
+        // What lies there in full, by name: a run in parts writes it part by part, and the last one counts.
+        let seen: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+        let look = || {
+            let (seen, full) = (seen.clone(), clips.iter().map(|rows| rows.total() * 4 * c.width * 2).collect::<BTreeSet<_>>());
+            *CHANGE.lock().unwrap() = Some((behind.clone(), Box::new(move |name, bytes| if full.contains(&bytes.len()) { seen.lock().unwrap().insert(name.to_owned(), bytes.to_vec()); })));
+        };
+        look();
         let Some((whole, took)) = card.run(&what("whole"), &graph, false, &fed, if case == 0 { 2 } else { 1 }) else { continue };
+        *CHANGE.lock().unwrap() = None;
+        let of_whole = std::mem::take(&mut *seen.lock().unwrap());
+        let mut share = 0.0f64;
         let Some((again, more)) = card.run(&what("whole again"), &graph, false, &fed, 1) else { continue };
         println!("STEP {}: {took:.2?} s, again {more:.2?} s, whole twice {}", what("whole"), if whole == again { "the same bits" } else { "NOT THE SAME BITS" });
         let results = ["picture", "sound", "picture without", "sound without"];
@@ -316,17 +329,24 @@ fn main() {
         };
         for &parts in &parts {
             let cut = rows_in_parts(&graph, parts).unwrap();
-            let Some((made, took)) = card.run(&what(&format!("{parts} parts")), &cut, true, &fed, if case == 0 { 2 } else { 1 }) else { continue };
+            look();
+            let made = card.run(&what(&format!("{parts} parts")), &cut, true, &fed, if case == 0 { 2 } else { 1 });
+            *CHANGE.lock().unwrap() = None;
+            let Some((made, took)) = made else { continue };
+            let of_parts = std::mem::take(&mut *seen.lock().unwrap());
+            let (mut off, mut all) = (0usize, 0usize);
+            for (name, bytes) in &of_whole {
+                off += bytes.as_chunks::<2>().0.iter().zip(of_parts[name].as_chunks::<2>().0).filter(|(a, b)| a != b).count();
+                all += bytes.len() / 2;
+            }
+            share = off as f64 / all as f64;
+            println!("SHARE {}: {off} of {all} numbers of the streams behind the first layer differ, {share:.3e}", what(&format!("{parts} parts")));
             println!("STEP {}: {took:.2?} s", what(&format!("{parts} parts")));
             judge(&format!("{parts} parts"), &made, Some(parts));
         }
-        // The streams behind the first layer: the last result there of each branch.
-        let streams: Vec<String> = graph.nodes.iter().filter(|node| node.name.starts_with("block.layers.0.") && matches!(node.op, OpKind::GatedStreamAdd { .. })).map(|node| node.name.clone()).collect();
-        let behind: Vec<String> = streams.iter().skip(1).step_by(2).cloned().collect();
-        assert_eq!(behind.len(), clips.len(), "{streams:?}");
         let changed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let count = changed.clone();
-        *CHANGE.lock().unwrap() = Some((behind, Box::new(move |bytes| {
+        *CHANGE.lock().unwrap() = Some((behind.clone(), Box::new(move |_, bytes| {
             let limit = (share * 2f64.powi(63)) as u64;
             let mut done = 0;
             for (i, two) in bytes.chunks_exact_mut(2).enumerate() {

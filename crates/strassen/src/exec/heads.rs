@@ -30,6 +30,12 @@ pub(super) fn fewest_rows() -> usize {
     FEWEST_ROWS
 }
 
+/// A part of the rows has so many at least. For fewer, cuBLASLt may split a product in 16 bits along its inputs and add up what
+/// they make in 16 bits, which is off by far more than a last bit (3,584 rows, 3,072 numbers in and 24 out).
+pub(super) fn fewest_in_a_part() -> usize {
+    if fewest_rows() < FEWEST_ROWS { 1 } else { FEWEST_ROWS }
+}
+
 /// A group's Q, K and V are made from so many parts of the rows, one after the other, as each part's norm lies beside them in
 /// 8 bits. More of them save next to nothing.
 const PARTS_BY_ROWS: usize = 4;
