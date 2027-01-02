@@ -87,7 +87,7 @@ pub async fn denoised<'r>(req: &mut Request<'r>, clip: Rows, words: Tensor<'r>, 
     let made = req
         .sample(x, &sampler, &inputs, |ops, x, step, i| {
             let o = ops.slot(TRANSFORMER)?;
-            let heads = Attn { approx: if std::env::var_os("EXACT").is_some() { Approx::Exact } else { Approx::Int8Dense }, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
+            let heads = Attn { approx: if std::env::var_os("SPARSE").is_some() { Approx::sol_block_sparse(sounds + rows.text, 1.0).with_extra_tokens(256).exact_at_end() } else { Approx::Exact }, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
             let picture = o.reshape(o.slice(x, 1, 0, of_picture)?, [1, pictures, c.channels[0]])?;
             let sound = o.reshape(o.slice(x, 1, of_picture, of_sound)?, [1, sounds, c.channels[1]])?;
             let text = o.reshape(o.cast(i[0], DType::F32)?, [1, rows.text, c.channels[2]])?;

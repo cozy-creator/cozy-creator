@@ -1225,7 +1225,9 @@ impl<'g> Ops<'g> {
         let prec_override = match p.approx {
             Approx::Exact => Some(PrecisionReq::exact_dense()),
             Approx::MayApproximate { .. } => None,
-            Approx::Int8Dense | Approx::SolBlockSparse { .. } => {
+            // On this check branch only: the processor's reference computes every pair of a sparse attention, and in full.
+            Approx::SolBlockSparse { .. } => Some(PrecisionReq::exact_dense()),
+            Approx::Int8Dense => {
                 Some(PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8))
             }
         };

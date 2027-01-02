@@ -1,16 +1,22 @@
-name: cr-805-yard
+name: cr-805-sparse-steps
 # Lives on this check branch only: the maker's own code on everything around the Flagship's transformer.
 on:
   push:
-    branches: [check/cr-805-flagship-film]
+    branches: [check/cr-805-sparse-steps]
 permissions:
   contents: read
 jobs:
   yard:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: { attention: [full-before, full, sparse] }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { fetch-depth: 0 }
+      - if: matrix.attention == 'full-before'
+        run: cp crates/models/magi-2/examples/yard.rs /tmp/yard.rs && git checkout -q 86509214f8 -- crates && cp /tmp/yard.rs crates/models/magi-2/examples/yard.rs
       - run: |
           curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
           uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 torchvision --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy safetensors pydantic==2.12.2 einops diffusers==0.38.0 transformers==5.17.0 pillow "imageio[ffmpeg]==2.37.3" soundfile openai
@@ -20,16 +26,17 @@ jobs:
           curl -fsL -o /tmp/ear/pretrained_weight/ear_vae_44k.pyt https://huggingface.co/earlab/EAR_VAE/resolve/main/pretrained_weight/ear_vae_44k.pyt; curl -fsL -o /tmp/base/audio_latent_stats.safetensors https://huggingface.co/sand-ai/MAGI-2/resolve/main/audio_latent_stats.safetensors; ls -la /tmp/qwen /tmp/ear/pretrained_weight /tmp/base
       - run: /tmp/v/bin/python yard/yard.py /tmp/up /tmp/qwen /tmp/ear /tmp/base /tmp/yard; ls -la /tmp/yard /tmp/yard/ear
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: yard, path: "/tmp/yard/*.*" }
+        with: { name: "yard-${{ matrix.attention }}", path: "/tmp/yard/*.*" }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { cache-on-failure: true }
-      - name: tests
-        run: |
-          set -o pipefail; { cargo test -p magi-2 --lib; cargo test -p tensorfs-tools --lib magi; cargo test -p strassen --lib -- encode_text text_encode; } 2>&1 | grep -E '^error|^warning: unused|^test |panicked|result|left|right' -A9 | head -120
       - name: ours beside the maker's
         if: success() || failure()
         run: |
           cargo build --release -p magi-2 --example yard 2>&1 | grep -A14 -E '^error' | head -80; cargo build --release -p tensorfs-tools --bin tfs 2>&1 | grep -A14 -E '^error' | head
           MAGI2_FLAGSHIP_UPSTREAM=/tmp/up /tmp/v/bin/python yard/toy.py /tmp/t | tail -2; mkdir -p /tmp/m/transformer /tmp/m/audio_vae; cp /tmp/t/weights/model.safetensors /tmp/m/transformer/; cp /tmp/yard/ear/model.safetensors /tmp/m/audio_vae/; echo '{"_class_name": "Magi2Pipeline", "transformer": ["magi_2", "Transformer"], "audio_vae": ["magi_2", "AudioVAE"]}' > /tmp/m/model_index.json
           export HOME=/tmp/h; mkdir -p /tmp/h; target/release/tfs import /tmp/m --name local/toy 2>&1 | tail -6; target/release/tfs inspect local/toy 2>&1 | head -40
+          [ "${{ matrix.attention }}" = sparse ] && export SPARSE=1
           EXACT=1 target/release/examples/yard /tmp/yard /tmp/qwen "$(dirname "$(find /tmp/h -type d -name refs | head -1)")" local/toy /tmp/t/steps.safetensors
+          sha256sum /tmp/made.f32 /tmp/t/steps.safetensors
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: "made-${{ matrix.attention }}", path: /tmp/made.f32 }

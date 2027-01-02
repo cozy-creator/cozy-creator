@@ -128,6 +128,7 @@ fn main() {
         })
     })
     .unwrap();
+    std::fs::write("/tmp/made.f32", made.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
     let (picture, sound) = made.split_at(3 * 4 * 6 * 48);
     let columns = |rows: &[f32], width: usize| -> Vec<f32> { (0..width).flat_map(|c| rows[c..].iter().step_by(width).copied().collect::<Vec<_>>()).collect() };
     println!("STEPS all 16 in {:.0} s: picture {:.3} %, sound {:.3} % off", began.elapsed().as_secs_f32(), off(&columns(picture, 48), &maker["video"].1), off(sound, &maker["audio"].1));
