@@ -7,11 +7,12 @@ use cozy_plugin_spec::{
 use crate::shared::RATIO_4_EXTRA_JSON;
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "MAGI-2 Preview: a video of up to 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "generate", summary = "MAGI-2 Preview: a video of 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
     #[cozy(default)]
     pub prompt: PromptInput,
-    #[cozy(default = 5.0, range(1.0..=10.0), alias = "duration", hidden, inferable, extra_json = "{\"step\":1,\"unit\":\"s\"}")]
+    // "The only duration the model currently supports" (Sand.ai's README).
+    #[cozy(default = 10.0, range(10.0..=10.0), alias = "duration", hidden, extra_json = "{\"step\":1,\"unit\":\"s\"}")]
     pub duration_s: f64,
     #[cozy(extra_json = RATIO_4_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
@@ -57,7 +58,7 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
     parallel_degrees: &[1],
     canvas: None,
     prompting: PromptingSpec {
-        form: Some(PromptForm::Words),
+        form: Some(PromptForm::Json { keys: &["global_layer", "dynamic_layer"], with_media: &[] }),
         edit_first: false,
         capabilities: &["t2v"],
         styles: &["cinematic", "realistic"],
@@ -65,7 +66,7 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
         recommended: Some(RecommendedDefaultsSpec { cfg: None, steps: None, megapixels: None, aspect_ratios: &["16:9", "9:16", "1:1", "4:3"] }),
         native_rewriter: None,
     },
-    prompt_guide: None,
+    prompt_guide: Some(include_str!("../PROMPT_GUIDE.md")),
     recipes: &[],
     retired_fields: &[RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." }],
     capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,

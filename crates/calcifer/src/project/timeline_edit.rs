@@ -4257,13 +4257,14 @@ fn validate_shot_prompt_grammar(
     }
 }
 
+/// A name that stands in a model's own form: H3's, and the numbers of MAGI-2's captions.
 fn is_h3_reserved_tag(inner: &str) -> bool {
     let t = inner.trim();
     if t.eq_ignore_ascii_case("d") || t.eq_ignore_ascii_case("/d") {
         return true;
     }
     let lower = t.to_ascii_lowercase();
-    for prefix in ["picture ", "video ", "audio ", "subject "] {
+    for prefix in ["picture ", "video ", "audio ", "subject ", "object "] {
         if let Some(rest) = lower.strip_prefix(prefix)
             && !rest.is_empty()
             && rest.bytes().all(|b| b.is_ascii_digit())

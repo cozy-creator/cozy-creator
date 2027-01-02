@@ -1113,4 +1113,16 @@ mod tests {
         assert!(wrong.is_empty(), "these recipes need another fingerprint:\n{}", wrong.join("\n"));
         assert!(checked >= 20, "only {checked} recipes");
     }
+
+    /// Sand.ai: 10 seconds is "the only duration the model currently supports".
+    #[test]
+    fn magi_2_preview_takes_no_other_length() {
+        use crate::models::magi_2_preview::GenerateInput;
+        let asked = |input| GenerateInput::from_wire_value(input);
+        assert_eq!(asked(serde_json::json!({"prompt": "Rain."})).unwrap().duration_s, 10.0);
+        for seconds in [5.0, 15.0] {
+            let refused = asked(serde_json::json!({"prompt": "Rain.", "duration_s": seconds})).unwrap_err();
+            assert!(matches!(refused, SchemaError::OutOfRangeF64 { min: 10.0, max: 10.0, .. }), "{refused}");
+        }
+    }
 }

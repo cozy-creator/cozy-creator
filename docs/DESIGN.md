@@ -343,7 +343,7 @@ A model's `forward()` is recorded into an `OpGraph`, and everything after that w
 | `_/flux.3-klein` | `flux-3-klein` | Rectified-flow image, turbo and full, with LoRAs |
 | `_/ideogram-4-6` | `ideogram-4-6` | 12-step CFG-free single-stream image DiT with native 4×4 references (up to 16 MP) & Snapback editing |
 | `_/ltx-2.5` | `ltx-2-5` | Video with sound from text, up to 20 s, at 1080p 12 s: 8 steps at half the size, the latents doubled, 3 steps at full size; Gemma 4 reads the text |
-| `_/magi-2-preview` | `magi-2` | Sand.ai's MAGI-2 Preview (114B, 256 experts in each of 12 heads): video with sound from text, up to 10 s at 896 x 512 and 12.5 pictures a second, 100 steps with and without the prompt in one pass; experts in INT8 or W4A8, attention in INT8, the layers between in 16 bits; Qwen3.5 reads the text |
+| `_/magi-2-preview` | `magi-2` | Sand.ai's MAGI-2 Preview (114B, 256 experts in each of 12 heads): video with sound from text, 10 s at 896 x 512 and 12.5 pictures a second, 100 steps with and without the prompt in one pass; experts in INT8 or W4A8, attention in INT8, the layers between in 16 bits; Qwen3.5 reads the text, in Q8 with its inputs whole |
 | `_/qwen-image-2` | `qwen-image-2` | Qwen-VL conditioned image generation and multi-reference edit, Restore upscaling |
 | `_/minimax-h3`, companion `_/orbit` | `minimax-h3` | Joint video and stereo audio, upscale, 360° orbit around one source picture |
 | `_/minimax-h3-image` | `minimax-h3` | Still images from H3 |
