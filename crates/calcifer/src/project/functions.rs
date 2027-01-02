@@ -1340,7 +1340,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 }
 
 /// The full text of box `name` for its model, and whether it's sent as things stand.
-fn full_of(api: &Api, folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
+pub(super) fn full_of(api: &Api, folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
     let (doc, lock) = (format::Doc::load(folder)?, folder.lock()?);
     let Some(i) = doc.find(name) else { return Ok(None) };
     let holds = super::vlm_routes::sent(api, &doc, i, &doc.stand(&lock)).is_some();
