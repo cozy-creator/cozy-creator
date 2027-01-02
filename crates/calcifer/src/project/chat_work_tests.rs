@@ -2929,6 +2929,47 @@ fn a_plan_changes_only_the_clips_it_names() {
     });
 }
 
+/// A new film shows the shots it names, also those that are boxes already. One that a person took out of a film stays out until it's put in, and the answer
+/// says which shots a film without a clip lacks, and whose full text is new.
+#[test]
+fn a_new_film_takes_the_shots_that_are_there() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let names = |chat: &Chat| chat.field("Shop", "tracks")[0]["clips"].as_array().map_or(0, Vec::len);
+        const VIDEO: &str = "minimax-h3/generate";
+        for name in ["Door", "Case"] {
+            make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": "video", "tool": VIDEO, "fields": {"prompt": "A violin."}})).await;
+        }
+        let plan = |rest: Value| {
+            let mut plan = json!({"name": "Shop", "length_s": 20, "shots": [{"shot": "Door", "seconds": 10}, {"shot": "Case", "seconds": 10}]});
+            plan.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            ("plan_timeline", plan)
+        };
+        let did = chat.does("A film of them", &[plan(json!({}))]).await;
+        assert!(!did[0].failed && did[0].output.contains("\"length_s\":20.0") && did[0].said.contains("put in Door and Case"), "{did:?}");
+        assert_eq!(chat.field("Shop", "tracks")[0]["clips"], json!([{"video": "<Door>", "out": 240}, {"video": "<Case>", "out": 240}]));
+
+        // One whose length the call doesn't say is shown as long as it is.
+        chat.does("And one of the case first", &[("plan_timeline", json!({"name": "Window", "shots": [{"shot": "Case"}, {"shot": "Door", "seconds": 10}]}))]).await;
+        assert_eq!(chat.field("Window", "tracks")[0]["clips"], json!(["<Case>", {"video": "<Door>", "out": 240}]));
+
+        let out = |clip: &str| json!({"name": "Shop", "changes": [{"clip": clip, "do": "take_out"}]});
+        let did = chat.does("Without the case", &[("plan_timeline", out("Case")), plan(json!({}))]).await;
+        assert!(names(&chat) == 1 && did[1].output.contains("The film lasts 10.0 seconds and not 20: Door 10.0."), "{did:?}");
+        let did = chat.does("Without the door", &[("plan_timeline", out("Door")), plan(json!({}))]).await;
+        assert!(names(&chat) == 0 && did[1].output.contains("Shop has no clip in its own row, so none of these: Door, Case. put_in shows them.") && !did[1].output.contains("The film lasts"), "{did:?}");
+
+        let full = |words: &str| ("plan_timeline", json!({"name": "Shop", "shots": [{"shot": "Door", "expanded": words}]}));
+        let did = chat.does("In full", &[full("summary:\nA violin."), full("summary:\nA violin."), full("summary:\nAn old violin.")]).await;
+        assert_eq!(did.iter().map(|did| did.output.contains("\"changed\":[\"Door\"]")).collect::<Vec<_>>(), [true, false, true], "{did:?}");
+        // Out of date since the short words changed, the same text holds again.
+        chat.edits("Door", json!({"fields": {"prompt": "A cello."}})).await;
+        let did = chat.does("Still in full", &[full("summary:\nAn old violin.")]).await;
+        assert!(did[0].output.contains("\"changed\":[\"Door\"]"), "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// A plan is taken as it's meant: a shot called as the film gets a name of its own, what the person brought in is shown as it is, a clip's length is its
 /// shot's, longer than before too, and a new shot that `changes` doesn't name comes at its end.
 #[test]

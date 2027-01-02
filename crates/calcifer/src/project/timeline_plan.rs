@@ -698,7 +698,9 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     let shape = asked.aspect_ratio.clone().map(Value::from).or_else(|| held?.get("aspect_ratio").filter(|shape| !shape.is_null()).cloned());
     let (shots, changes, mut notes) = meant(api, folder, read, asked, &timeline);
     let mut new: Vec<String> = vec![];
-    for name in shots.iter().filter(|shot| held_as(written, &shot.shot).is_none()).map(|shot| as_name(&shot.shot)) {
+    // A new film takes every shot. From one that's there, somebody may have taken a shot out: that one comes back by put_in alone.
+    for (shot, there) in shots.iter().map(|shot| (shot, held_as(written, &shot.shot))).filter(|(_, there)| held.is_none() || there.is_none()) {
+        let name = there.map_or_else(|| as_name(&shot.shot), |held| held.name.clone());
         if !new.iter().any(|one| name_key(one) == name_key(&name)) { new.push(name) }
     }
     let places = arranged(written, &before, new, &changes, &mut notes);
@@ -854,8 +856,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     }
     let of_call = |name: &str| set.iter().find(|(held, _)| name_key(held) == name_key(name));
 
-    // A clip of a shot whose length this call says shows all of that, whatever it showed before.
-    let whole = |name: &str, frames: u64| Clip { clip: format!("<{name}>"), out: Some(frames), ..Clip::default() };
+    // A clip of a shot whose length this call says shows all of that, whatever it showed before. With no length said, it shows all of its shot.
+    let whole = |name: &str, out: Option<u64>| Clip { clip: format!("<{name}>"), out, ..Clip::default() };
     let stays = |clip: &Clip| match of_call(shows(clip)) {
         Some((_, Some(frames))) => Clip { out: Some(clip.first.unwrap_or_default() + frames), ..clip.clone() },
         _ => clip.clone(),
@@ -865,7 +867,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let Some((n, clip)) = place.asked else {
             return match place.was {
                 Some(was) => Some(stays(was)),
-                None => of_call(&place.name).and_then(|(name, frames)| Some(whole(name, (*frames)?))),
+                None => of_call(&place.name).map(|(name, frames)| whole(name, *frames)),
             };
         };
         let path = |key: &str| format!("changes[{n}].{key}");
@@ -927,7 +929,10 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     // Once they're made to fit, a second or two in a minute isn't worth another call.
     let near = |want: f64| if fit == 1.0 && asked.length_s.is_some() { NEAR_S } else { NEAR_S.max(want * 0.03) };
     let length = known.map(|frames| frames as f64 / fps);
-    if let (Some(want), Some(length)) = (asked.meant_s, length)
+    if after.is_empty() {
+        let out = set.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        notes.push(if out.is_empty() { format!("{timeline} has no clip in its own row.") } else { format!("{timeline} has no clip in its own row, so none of these: {out}. put_in shows them.") });
+    } else if let (Some(want), Some(length)) = (asked.meant_s, length)
         && (length - want).abs() > near(want)
     {
         // Models can't add up: nearly right, the shots of this call are made to fit, each by the same part.
@@ -1066,6 +1071,10 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     }
     let Draft { name, nodes, made, changed, put_in, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
+    let mut in_full: Vec<String> = vec![];
+    for (name, _, full) in &expanded {
+        if !functions::full_of(api, &project.folder, name)?.is_some_and(|(had, holds)| holds && had.trim() == full.trim()) { in_full.push(name_key(name)) }
+    }
     drop(read);
     let worked = apply::worked(api, project, &Apply { nodes, ..Apply::default() }).await?;
     let answer = &worked.answer;
@@ -1077,7 +1086,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     }
     // One that was named and is as it was isn't said to have changed.
     let same = |name: &String| answer.nodes.iter().any(|node| node.did == "unchanged" && name_key(&node.name) == name_key(name));
-    let changed: Vec<String> = changed.into_iter().filter(|name| !same(name)).collect();
+    let changed: Vec<String> = changed.into_iter().filter(|name| !same(name) || in_full.contains(&name_key(name))).collect();
     let mut notes: Vec<String> = [&answer.warnings, &answer.notes, &answer.kept].into_iter().flatten().map(|said| format!("{}: {}", said.path, said.message)).collect();
     notes.extend(told_too);
     let list = |names: &[String]| history::listing(&names.iter().map(String::as_str).collect::<Vec<_>>());
