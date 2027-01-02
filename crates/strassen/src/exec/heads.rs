@@ -30,8 +30,9 @@ pub(super) fn fewest_rows() -> usize {
     FEWEST_ROWS
 }
 
-/// A part of the rows has so many at least. For fewer, cuBLASLt may split a product in 16 bits along its inputs and add up what
-/// they make in 16 bits, which is off by far more than a last bit (3,584 rows, 3,072 numbers in and 24 out).
+/// A part of the rows has so many at least. On an RTX 5090 cuBLASLt computed a product in 16 bits (3,072 numbers in, 24 out) to the
+/// same bits for 57,344 rows and for 7,168, but for 3,584 it was off by far more than a last bit (cr-826). Another card may change
+/// over elsewhere.
 pub(super) fn fewest_in_a_part() -> usize {
     if fewest_rows() < FEWEST_ROWS { 1 } else { FEWEST_ROWS }
 }

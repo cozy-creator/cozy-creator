@@ -79,14 +79,15 @@ pub(crate) fn plans_that_fit(
     };
     let mut plans = compile(graph, None);
     let (by_heads, by_rows) = (has_groups(graph), by_rows && has_parts(graph));
-    // Where attention has groups, values that wait in RAM come after those.
-    let in_sequence = !by_heads && !by_rows && has_rows(graph);
+    // Only where there was no way before: without groups of heads, and once all that can leave the card has left.
+    let in_sequence = !by_heads && !by_rows && leaving.is_some() && has_rows(graph);
+    let with_leaving = room.saturating_add(leaving.unwrap_or(0));
     let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (Pieces::Heads, groups));
     let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (Pieces::Rows, parts));
     let of_sequence = [2, 4, 8].into_iter().filter(|_| in_sequence).map(|parts| (Pieces::Rows, parts));
     for (pieces, count) in groups.chain(parts).chain(of_sequence) {
         let Some(needs) = least(&plans) else { break };
-        if needs <= room {
+        if needs <= if in_sequence { with_leaving } else { room } {
             break;
         }
         let (cut, by) = match pieces {
@@ -107,12 +108,11 @@ pub(crate) fn plans_that_fit(
         }
     }
     if let Some(needs) = least(&plans).filter(|_| by_heads || by_rows || in_sequence) {
-        let with_leaving = room.saturating_add(leaving.unwrap_or(0));
         if needs <= room {
             right_for.from = needs;
         } else if by_heads && leaving.is_none() {
             right_for.ram_unasked = true;
-        } else if by_heads && needs <= with_leaving {
+        } else if (by_heads || in_sequence) && needs <= with_leaving {
             right_for = RightFor { from: needs, with_leaving: true, ..right_for };
         } else if by_heads
             && let Some(waits) = plans_with_values_in_ram(graph, with_leaving, |cut, any_room| compile(cut, Some(Pieces::InRam { any_room })).ok())

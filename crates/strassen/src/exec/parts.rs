@@ -85,12 +85,12 @@ pub fn in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
     // Small ones stay whole: they don't decide what the network needs.
     let size = |stretch: &Stretch| stretch.rows.keys().filter_map(|&value| old.desc(value).byte_len().ok()).max().unwrap_or(0);
     let largest = stretches.iter().map(size).max()?;
-    let cuts = stretches.into_iter().filter(|stretch| size(stretch) >= largest / 4).filter_map(|stretch| old.place(&stretch, parts).map(|place| (stretch, place)));
-    old.cut(cuts.collect(), parts)
+    let cuts = stretches.into_iter().filter(|stretch| size(stretch) >= largest / 4).filter_map(|stretch| old.place(&stretch, parts).map(|place| (stretch, place, parts)));
+    old.cut(cuts.collect())
 }
 
-/// `graph` with what goes by rows between attention, experts and the like in so many parts, or `None` if there's nothing that gains by it.
-/// Its inputs, outputs and states keep their numbers.
+/// `graph` with what goes by rows between attention, experts and the like in so many parts, or in as many as its rows allow, or `None` if
+/// nothing gains by it. Its inputs, outputs and states keep their numbers.
 pub fn rows_in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
     if parts < 2 || !goes_in_parts(graph) {
         return None;
@@ -101,7 +101,6 @@ pub fn rows_in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
     for last in (0..graph.nodes.len()).rev() {
         if !taken.contains(&last)
             && let Some((run, within)) = old.run(last, fewest_rows())
-            && run.rows[&graph.nodes[last].outputs[0]].rows >= parts * fewest_in_a_part()
         {
             taken.extend(run.nodes.iter().copied());
             runs.push((run, within));
@@ -109,11 +108,12 @@ pub fn rows_in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
     }
     // The widest decide what the step needs. The finer it goes, the more of the others count.
     let widest = runs.iter().map(|(_, within)| *within).max()?;
-    let cuts = runs.into_iter().filter(|(_, within)| *within >= widest / parts as u64).map(|(run, _)| {
+    let cuts = runs.into_iter().filter(|(_, within)| *within >= widest / parts as u64).filter_map(|(run, _)| {
+        let parts = parts.min(run.rows[&graph.nodes[run.last].outputs[0]].rows / fewest_in_a_part());
         let place = old.over(&run, parts).map_or(Place::Room, Place::Over);
-        (run, place)
+        (parts > 1).then_some((run, place, parts))
     });
-    old.cut(cuts.collect(), parts)
+    old.cut(cuts.collect())
 }
 
 /// Whether [`rows_in_parts`] can take anything of `graph` apart. Networks of convolutions have [`in_parts`].
@@ -165,21 +165,21 @@ impl<'g> Old<'g> {
         &self.graph.values[value.index()].desc
     }
 
-    /// The graph with these stretches in so many parts, each written to its place.
-    fn cut(&self, cuts: Vec<(Stretch, Place)>, parts: usize) -> Option<OpGraph> {
+    /// The graph with these stretches in so many parts each, written to their places.
+    fn cut(&self, cuts: Vec<(Stretch, Place, usize)>) -> Option<OpGraph> {
         let graph = self.graph;
-        let cuts: BTreeMap<usize, (Stretch, Place)> = cuts.into_iter().map(|cut| (cut.0.last, cut)).collect();
+        let cuts: BTreeMap<usize, (Stretch, Place, usize)> = cuts.into_iter().map(|cut| (cut.0.last, cut)).collect();
         if cuts.is_empty() {
             return None;
         }
 
-        let gone: BTreeSet<usize> = cuts.values().flat_map(|(stretch, _)| stretch.nodes.iter().copied()).collect();
+        let gone: BTreeSet<usize> = cuts.values().flat_map(|(stretch, ..)| stretch.nodes.iter().copied()).collect();
         let free = gone.iter().filter(|at| !cuts.contains_key(at)).flat_map(|&at| graph.nodes[at].outputs.iter().copied()).collect();
-        let mut new = New { values: graph.values.clone(), free, nodes: Vec::with_capacity(graph.nodes.len() * parts) };
+        let mut new = New { values: graph.values.clone(), free, nodes: Vec::with_capacity(2 * graph.nodes.len()) };
         let mut now_at = vec![0; graph.nodes.len()];
         for (at, node) in graph.nodes.iter().enumerate() {
-            if let Some((stretch, place)) = cuts.get(&at) {
-                self.emit(&mut new, stretch, place, parts)?;
+            if let Some((stretch, place, parts)) = cuts.get(&at) {
+                self.emit(&mut new, stretch, place, *parts)?;
             } else if !gone.contains(&at) {
                 now_at[at] = new.nodes.len();
                 new.nodes.push(node.clone());
@@ -331,7 +331,37 @@ impl<'g> Old<'g> {
             todo.extend(inputs.iter().filter_map(|(input, _)| self.makers.get(input)));
             rows_of.extend(inputs);
         }
-        (within > 0).then_some((Stretch { nodes, rows: rows_of, last }, within))
+        let run = Stretch { nodes, rows: rows_of, last };
+        (within > 0 && self.keeps_pairs(&run)).then_some((run, within))
+    }
+
+    /// Whether a card may launch the nodes `a` and then `b` as one, which rounds once instead of twice: a norm or a gate and a product
+    /// of quantized weights behind it, or such a product and its gate.
+    fn may_merge(&self, a: usize, b: usize) -> bool {
+        let Some([a, b]) = self.graph.nodes.get(a).zip(self.graph.nodes.get(b)).map(|(a, b)| [&a.op, &b.op]) else { return false };
+        let quantized = |op: &OpKind| matches!(op, OpKind::Linear { weight, .. } if !weight.encoding.is_dense());
+        let gate = |op: &OpKind| matches!(op, OpKind::SwiGluPacked { .. } | OpKind::SiluMul);
+        let norm = matches!(a, OpKind::RmsNorm { .. } | OpKind::LayerNorm { .. } | OpKind::Modulate { .. });
+        ((norm || gate(a)) && quantized(b)) || (quantized(a) && gate(b))
+    }
+
+    /// Whether the parts of `run` launch the same pairs as one that the whole does: none is cut in two at its ends, and none comes about
+    /// where the whole joins kinds of rows in between and a part has a single kind.
+    fn keeps_pairs(&self, run: &Stretch) -> bool {
+        let maker = |value: &ValId| self.makers.get(value).copied();
+        run.nodes.iter().all(|&at| {
+            let node = &self.graph.nodes[at];
+            let cut_in_two = self.readers[&node.outputs[0]].iter().any(|&reader| !run.nodes.contains(&reader) && self.may_merge(at, reader))
+                || node.inputs.iter().filter_map(maker).any(|made_by| !run.nodes.contains(&made_by) && self.may_merge(made_by, at));
+            let mut behind: Vec<usize> = node.inputs.iter().filter_map(maker).filter(|made_by| run.nodes.contains(made_by) && self.along_rows(run, *made_by)).collect();
+            let mut comes_about = false;
+            while let Some(joins) = behind.pop() {
+                for made_by in self.graph.nodes[joins].inputs.iter().filter_map(maker).filter(|made_by| run.nodes.contains(made_by)) {
+                    if self.along_rows(run, made_by) { behind.push(made_by) } else { comes_about |= self.may_merge(made_by, at) }
+                }
+            }
+            !cut_in_two && !comes_about
+        })
     }
 
     /// The value over whose rows those of the result can go: as large, read by nothing later, and by each part only where that part's
@@ -563,10 +593,10 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::author::net::{AuthorResult, BiasMode, Net, Value};
+    use crate::author::net::{AuthorResult, BiasMode, MemoryWeightResolver, Net, Value};
     use crate::author::weights::CheckpointWeightStore;
     use crate::exec::check::{AliasHazard, CheckError, verify_schedule};
-    use crate::exec::graph::{AttentionMask, AttentionParams, GateMode};
+    use crate::exec::graph::{AttentionMask, AttentionParams, GateMode, WeightEncoding};
     use crate::exec::heads::tests::{numbers, result};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{ArenaSlice, CompiledPlan, HardwareBudget, PlanSearchPolicy, ScheduleOp, compile_plan_ladder_prepared_with_policy};
@@ -855,9 +885,36 @@ pub(crate) mod tests {
             let wide = cut.values.iter().filter(|value| value.desc.shape.last() == Some(&UP)).map(|value| value.desc.shape[1]).max();
             assert!(wide <= Some(21usize.div_ceil(parts)), "{wide:?} rows of the widest values at once in {parts} parts");
         }
-        assert!(rows_in_parts(&graph, 22).is_none(), "a part has a row at least");
         crate::exec::heads::CUT_FROM.set(Some(22));
         assert!(!has_rows(&graph), "short sequences stay whole");
+        crate::exec::heads::CUT_FROM.set(None);
+    }
+
+    /// A norm is computed straight into the 8 bits that the product behind it reads, and a part has to do the same.
+    #[test]
+    fn what_a_card_launches_as_one_stays_together() {
+        crate::exec::heads::CUT_FROM.set(Some(6));
+        let mut weights = MemoryWeightResolver::new();
+        weights.insert_shaped("net", "up.weight", vec![16 * WIDTH, WIDTH], WeightEncoding::Int8).unwrap();
+        weights.insert_shaped("net", "down.weight", vec![WIDTH, 8 * WIDTH], WeightEncoding::Int8).unwrap();
+        let x = [("x", TensorDesc::contiguous(vec![1, 20, WIDTH], DType::Bf16))];
+        let graph = |norm_by_kind: bool, norm_read_twice: bool| {
+            Net::record_multi_with_slot("net", &x, &weights, |net, xs| {
+                let norm = |x| net.rms_norm("", x, 1e-6);
+                let n = if norm_by_kind { net.concat(&[norm(net.slice(xs[0], 1, 0, 12)?)?, norm(net.slice(xs[0], 1, 12, 8)?)?], 1)? } else { norm(xs[0])? };
+                let made = net.linear("down", net.swiglu_packed(net.linear("up", n, 16 * WIDTH)?, true)?, WIDTH)?;
+                Ok(if norm_read_twice { vec![made, net.silu(n)?] } else { vec![made] })
+            })
+            .unwrap()
+        };
+        let cut = rows_in_parts(&graph(false, false), 2).unwrap();
+        for norm in cut.nodes.iter().filter(|node| matches!(node.op, OpKind::RmsNorm { .. })) {
+            assert!(cut.nodes.iter().any(|node| node.name.contains("up") && node.inputs == norm.outputs), "{}", norm.name);
+        }
+        assert!(!has_rows(&graph(false, true)), "the norm stays whole for its other reader, and its product would lose it");
+        let cut = rows_in_parts(&graph(true, false), 2).unwrap();
+        let products = cut.nodes.iter().filter(|node| matches!(node.op, OpKind::Linear { .. })).count();
+        assert_eq!(products, 2, "a part of a single kind would merge its norm with the product, which the whole can't");
         crate::exec::heads::CUT_FROM.set(None);
     }
 
@@ -871,9 +928,9 @@ pub(crate) mod tests {
             let policy = PlanSearchPolicy { tight, over_operands: tight, ..PlanSearchPolicy::default() };
             compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0))
         };
-        let needs = |room: u64| {
-            let (ladder, right_for) = crate::exec::finer::plans_that_fit(&graph, room, None, false, |graph, pieces| plans(graph, pieces.is_some())).unwrap();
-            assert!(right_for.holds(room, None) && !right_for.holds(right_for.from.saturating_sub(1), None));
+        let needs = |(room, leaving): (u64, u64)| {
+            let (ladder, right_for) = crate::exec::finer::plans_that_fit(&graph, room, Some(leaving), false, |graph, pieces| plans(graph, pieces.is_some())).unwrap();
+            assert!(right_for.holds(room, Some(leaving)) && !right_for.holds(right_for.from - leaving - 1, Some(leaving)));
             ladder.least_bytes().unwrap()
         };
         let in_parts = [2, 4].map(|parts| {
@@ -884,7 +941,8 @@ pub(crate) mod tests {
         });
         let whole = plans(&graph, false).unwrap().least_bytes().unwrap();
         assert!(in_parts[0] < whole * 2 / 3 && in_parts[1] < in_parts[0], "{whole}, in 2 and 4 parts {in_parts:?}");
-        assert_eq!([whole, whole - 1, in_parts[0] - 1].map(needs), [whole, in_parts[0], in_parts[1]]);
+        // Its inputs leave the card before it goes in parts.
+        assert_eq!([(whole, 0), (whole - 9, 9), (whole - 9, 8), (in_parts[0] - 1, 0)].map(needs), [whole, whole, in_parts[0], in_parts[1]]);
         crate::exec::heads::CUT_FROM.set(None);
     }
 
