@@ -2114,6 +2114,11 @@ mod tests {
                 resolve_form(Some("ideogram-4-6/generate")),
             ),
             (
+                "magi-2",
+                include_str!("../../magi-2/PROMPT_GUIDE_FLAGSHIP.md"),
+                resolve_form(Some("magi-2/generate")),
+            ),
+            (
                 "magi-2-preview",
                 include_str!("../../magi-2/PROMPT_GUIDE.md"),
                 resolve_form(Some("magi-2-preview/generate")),

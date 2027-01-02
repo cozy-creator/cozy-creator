@@ -4,7 +4,7 @@
 //!
 //! The Flagship's weights get the same names. Its experts may come in 4 bits, as ComfyUI's `asym_w4a8_int8` in the maker's tensors.
 //!
-//! Its sound comes from Stable Audio Open, of which only the decoder is taken.
+//! The Preview's sound comes from Stable Audio Open, the Flagship's from EAR-VAE. Of both only the decoder is taken.
 
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use super::source::{Derive, SourceSet, Tensor};
 /// The format an import that did it names (`SourceFormat`).
 pub(crate) const FORMAT: &str = "sand-ai.magi-2";
 /// This rule's identity in the tables' digest: changed whenever what it writes is.
-pub(crate) const RULE: &str = "sand-ai.magi-2/2";
+pub(crate) const RULE: &str = "sand-ai.magi-2/3";
 
 /// A weight that only its transformer has, as it's written here.
 pub(crate) const MARK: &str = "block.layers.0.mhc_phi_fused_attn.weight";
@@ -38,6 +38,11 @@ pub(crate) fn split(set: &mut SourceSet) -> bool {
         if group.tensors.contains_key("pretransform.model.decoder.layers.1.layers.0.alpha") {
             let all = std::mem::take(&mut group.tensors).into_iter();
             group.tensors = all.filter_map(|(key, tensor)| Some((key.strip_prefix("pretransform.model.").filter(|key| key.starts_with("decoder."))?.to_owned(), tensor))).collect();
+            continue;
+        }
+        if group.tensors.contains_key("transformers.layers.0.pre_norm.gamma") {
+            // Its decoder begins with a small transformer. The norms' `beta` is always 0.
+            group.tensors = std::mem::take(&mut group.tensors).into_iter().filter(|(key, _)| !key.starts_with("encoder.") && !key.ends_with("_norm.beta") && !key.ends_with("inv_freq")).map(|(key, tensor)| (key.replace("_norm.gamma", "_norm.weight"), tensor)).collect();
             continue;
         }
         if group.tensors.contains_key(FLAGSHIP) {
@@ -240,6 +245,10 @@ mod tests {
         let mut beside = set(vec![sound(), transformer]);
         assert!(split(&mut beside));
         assert_eq!(keys(&beside.groups[0]), ["decoder.layers.1.layers.0.alpha"]);
+        let ear = group("audio_vae", &["decoder.layers.1.layers.0.alpha", "encoder.layers.0.bias", "transformers.layers.0.pre_norm.beta", "transformers.layers.0.pre_norm.gamma", "transformers.rotary_pos_emb.inv_freq"].map(|key| (key, &[1][..])));
+        let mut beside = set(vec![ear, group("transformer", &[(FLAGSHIP, &[72, 24])])]);
+        assert!(split(&mut beside));
+        assert_eq!(keys(&beside.groups[0]), ["decoder.layers.1.layers.0.alpha", "transformers.layers.0.pre_norm.weight"]);
         assert!(beside.groups[1].tensors.contains_key(MARK));
     }
 }

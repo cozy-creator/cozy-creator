@@ -646,6 +646,7 @@ mod tests {
             ("flux.3-klein/image", include_str!("../../models/flux-3-klein/PROMPT_GUIDE.md")),
             ("qwen-image-2", include_str!("../../models/qwen-image-2/PROMPT_GUIDE.md")),
             ("ideogram-4.6/image", include_str!("../../models/ideogram-4-6/PROMPT_GUIDE.md")),
+            ("magi-2", include_str!("../../models/magi-2/PROMPT_GUIDE_FLAGSHIP.md")),
             ("magi-2-preview", include_str!("../../models/magi-2/PROMPT_GUIDE.md")),
         ] {
             let rules = if own == h3 { format!("{IN_PLAIN_TEXT}{}", without_envelope(own.trim())) } else { own.trim().to_owned() };

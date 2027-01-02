@@ -16,6 +16,7 @@ use crate::model::{Branch, transformer};
 use crate::package::{AUDIO_VAE, Plan, TEXT_ENCODER, TRANSFORMER, VAE};
 use crate::picture::{self, DecoderConfig, FRAMES, PIXELS};
 use crate::positions::Rows;
+use crate::sound::Voice;
 use crate::{caption, sound};
 
 /// Pictures a second, twice: 25 for two seconds.
@@ -49,11 +50,11 @@ async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<V
     drop(words);
     req.stage("decoding");
     let (picture, sound) = made.split_at(clip.by_kind()[0] * picture::CHANNELS);
-    let sound = heard(req, clip, sound).await?;
+    let sound = heard(req, clip, turned(sound, sound::CHANNELS), sound::PREVIEW).await?;
     shown(req, clip, picture, &sound, seed).await
 }
 
-fn wrong(why: impl std::fmt::Display) -> AuthorError {
+pub(crate) fn wrong(why: impl std::fmt::Display) -> AuthorError {
     AuthorError::InvalidOp { op: "magi-2".into(), detail: why.to_string() }
 }
 
@@ -112,37 +113,37 @@ async fn denoised<'r>(req: &mut Request<'r>, clip: Rows, words: &[Tensor<'r>; 2]
 }
 
 /// Rows of numbers as columns.
-fn turned(rows: &[f32], width: usize) -> Vec<f32> {
+pub(crate) fn turned(rows: &[f32], width: usize) -> Vec<f32> {
     let count = rows.len() / width;
     (0..width).flat_map(|c| (0..count).map(move |r| rows[r * width + c])).collect()
 }
 
-/// Left and right at 44.1 kHz, as long as the picture.
-async fn heard(req: &mut Request<'_>, clip: Rows, rows: &[f32]) -> Result<[Vec<f32>; 2]> {
+/// Left and right at 44.1 kHz, as long as the picture, from 64 channels of numbers.
+pub(crate) async fn heard(req: &mut Request<'_>, clip: Rows, latents: Vec<f32>, voice: Voice) -> Result<[Vec<f32>; 2]> {
     let mut sides = [Vec::new(), Vec::new()];
     for from in (0..clip.sound).step_by(SOUNDS.0) {
         let to = (from + SOUNDS.0).min(clip.sound);
         let (first, last) = (from.saturating_sub(SOUNDS.1), (to + SOUNDS.1).min(clip.sound));
-        let part = turned(&rows[first * sound::CHANNELS..last * sound::CHANNELS], sound::CHANNELS);
+        let part: Vec<f32> = latents.chunks_exact(clip.sound).flat_map(|channel| &channel[first..last]).copied().collect();
         let part = req.import(HostTensor::from_f32(&part, [1, sound::CHANNELS, last - first])?).await?;
-        let made = req.compute(&part, |ops, x| sound::decode(&ops.slot(AUDIO_VAE)?, x)).await?;
+        let made = req.compute(&part, |ops, x| voice.decode(&ops.slot(AUDIO_VAE)?, x)).await?;
         let made = req.readback(&made).await?.to_f32()?;
         let each = made.len() / 2;
         for (side, all) in sides.iter_mut().enumerate() {
-            let at = side * each + (from - first) * sound::HOP;
-            all.extend_from_slice(&made[at..at + (to - from) * sound::HOP]);
+            let at = side * each + (from - first) * voice.hop();
+            all.extend_from_slice(&made[at..at + (to - from) * voice.hop()]);
         }
     }
     let length = clip.pictures() * SAMPLE_RATE as usize * FPS.1 as usize / FPS.0 as usize;
     let fitted = |side: &Vec<f32>| -> Result<Vec<f32>> {
-        let (mut made, _) = resample_waveform(side, 1, sound::RATE, SAMPLE_RATE, ResampleWindow::Kaiser { beta: KAISER_DEFAULT_BETA }).map_err(wrong)?;
+        let (mut made, _) = resample_waveform(side, 1, voice.rate, SAMPLE_RATE, ResampleWindow::Kaiser { beta: KAISER_DEFAULT_BETA }).map_err(wrong)?;
         made.resize(length, 0.0);
         Ok(made)
     };
     Ok([fitted(&sides[0])?, fitted(&sides[1])?])
 }
 
-async fn shown(req: &mut Request<'_>, clip: Rows, rows: &[f32], [left, right]: &[Vec<f32>; 2], seed: u64) -> Result<Video> {
+pub(crate) async fn shown(req: &mut Request<'_>, clip: Rows, rows: &[f32], [left, right]: &[Vec<f32>; 2], seed: u64) -> Result<Video> {
     let c: DecoderConfig = req.config(VAE)?;
     let [frames, lines, columns] = clip.picture;
     let mut latents = turned(rows, picture::CHANNELS);

@@ -140,6 +140,8 @@ pub struct TextEncode<'a> {
     pub alone: &'static [(char, char)],
     /// See [`with_inputs_whole`](Self::with_inputs_whole).
     pub inputs_whole: bool,
+    /// See [`with_before`](Self::with_before).
+    pub before: &'a [&'a str],
 }
 
 impl<'a> TextEncode<'a> {
@@ -164,6 +166,7 @@ impl<'a> TextEncode<'a> {
             overflow: Overflow::Truncate,
             alone: &[],
             inputs_whole: false,
+            before: &[],
         }
     }
 
@@ -185,6 +188,7 @@ impl<'a> TextEncode<'a> {
             overflow: Overflow::Truncate,
             alone: &[],
             inputs_whole: false,
+            before: &[],
         }
     }
 
@@ -253,6 +257,12 @@ impl<'a> TextEncode<'a> {
             rest = after;
             Some(piece)
         })
+    }
+
+    /// What is read before a raw text, each piece apart from the next and from the text. Only the text's own tokens give features.
+    pub fn with_before(mut self, pieces: &'a [&'a str]) -> Self {
+        self.before = pieces;
+        self
     }
 
     /// A checkpoint in one of ggml's formats multiplies without rounding what goes in: nearer to the model in 16 bits than ggml's own
@@ -349,6 +359,11 @@ impl<'a> TextEncode<'a> {
         h.update(&[self.overflow as u8]);
         if self.inputs_whole {
             h.update(b"inputs whole");
+        }
+        for piece in self.before {
+            h.update(b"before");
+            h.update(&(piece.len() as u64).to_le_bytes());
+            h.update(piece.as_bytes());
         }
         h.finish()
     }
