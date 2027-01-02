@@ -7,7 +7,7 @@ use super::heads::{has_groups, in_groups};
 #[cfg(any(test, feature = "test-hooks"))]
 use super::kernels::ExecTarget;
 use super::kernels::PlanError;
-use super::parts::{has_parts, in_parts};
+use super::parts::{has_parts, has_rows, in_parts, rows_in_parts};
 use super::waiting::plans_with_values_in_ram;
 use super::planner::PlanLadder;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -18,16 +18,17 @@ use super::planner::{HardwareBudget, PlanSearchPolicy, compile_plan_ladder_prepa
 pub(crate) enum Pieces {
     /// Its attention, by groups of heads (cr-619).
     Heads,
-    /// What lies between its norms, by parts of the picture's rows (cr-681).
+    /// What lies between its norms, by parts of the picture's rows (cr-681), or between attention and the like, by parts of the
+    /// sequence (cr-621).
     Rows,
     /// Its attention by groups of heads, whose results wait in RAM (cr-732). `any_room`: to see what lies in the way, however much
     /// it needs.
     InRam { any_room: bool },
 }
 
-/// Whether `graph` has pieces at all. Those by rows are the caller's to allow.
+/// Whether `graph` has pieces at all. Those by a picture's rows are the caller's to allow.
 pub(crate) fn has_pieces(graph: &OpGraph, by_rows: bool) -> bool {
-    has_groups(graph) || (by_rows && has_parts(graph))
+    has_groups(graph) || (by_rows && has_parts(graph)) || has_rows(graph)
 }
 
 /// The room for which plans are the right ones. With less a step goes finer, and with more coarser.
@@ -78,15 +79,19 @@ pub(crate) fn plans_that_fit(
     };
     let mut plans = compile(graph, None);
     let (by_heads, by_rows) = (has_groups(graph), by_rows && has_parts(graph));
+    // Where attention has groups, values that wait in RAM come after those.
+    let in_sequence = !by_heads && !by_rows && has_rows(graph);
     let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (Pieces::Heads, groups));
     let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (Pieces::Rows, parts));
-    for (pieces, count) in groups.chain(parts) {
+    let of_sequence = [2, 4, 8, 16].into_iter().filter(|_| in_sequence).map(|parts| (Pieces::Rows, parts));
+    for (pieces, count) in groups.chain(parts).chain(of_sequence) {
         let Some(needs) = least(&plans) else { break };
         if needs <= room {
             break;
         }
         let (cut, by) = match pieces {
             Pieces::Heads => (in_groups(graph, count), "groups of heads"),
+            Pieces::Rows if in_sequence => (rows_in_parts(graph, count), "parts of its rows"),
             Pieces::Rows => (in_parts(graph, count), "parts of the picture's rows"),
             Pieces::InRam { .. } => continue,
         };
@@ -98,7 +103,7 @@ pub(crate) fn plans_that_fit(
             (plans, right_for.below) = (cut, needs + block);
         }
     }
-    if let Some(needs) = least(&plans).filter(|_| by_heads || by_rows) {
+    if let Some(needs) = least(&plans).filter(|_| by_heads || by_rows || in_sequence) {
         let with_leaving = room.saturating_add(leaving.unwrap_or(0));
         if needs <= room {
             right_for.from = needs;
