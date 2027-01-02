@@ -28,7 +28,7 @@ const SAMPLE_RATE: u32 = 44_100;
 const MAX_WORDS: u32 = 7000;
 /// The maker reads the words after this block of Qwen3.5's 64, counted from 0, without the norm at its end (`skip_layer = 2`).
 const READ_AFTER: u32 = 61;
-const NOT_WANTED: &str = include_str!("../assets/not_wanted.txt");
+pub const NOT_WANTED: &str = include_str!("../assets/not_wanted.txt");
 
 /// The decoder's tiles: pixels along the side and how many of them two tiles share; latent frames that each adds and shares. With three
 /// shared, every picture is within 38 dB of the clip decoded at once; the maker's cut, seven with one more on each side, comes to 29.
@@ -57,9 +57,19 @@ fn wrong(why: impl std::fmt::Display) -> AuthorError {
     AuthorError::InvalidOp { op: "magi-2".into(), detail: why.to_string() }
 }
 
+fn asked(text: &str, taps: Taps) -> TextEncode<'_> {
+    TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_taps(taps).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail)
+}
+
+/// For examples/words.rs: after each of these blocks, one behind the other.
+pub async fn words(req: &mut Request<'_>, text: &str, after: &[u32]) -> Result<Vec<f32>> {
+    let read = req.encode_text(TEXT_ENCODER, &asked(text, Taps::layers(after.iter().copied(), LayerPack::Stack))).await?.hidden;
+    req.readback(&read).await?.to_f32()
+}
+
 /// `[1, words, 5120]`
 async fn read<'r>(req: &mut Request<'r>, text: &str) -> Result<Tensor<'r>> {
-    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_taps(Taps::layers([READ_AFTER], LayerPack::Concat)).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail);
+    let spec = asked(text, Taps::layers([READ_AFTER], LayerPack::Concat));
     Ok(req.encode_text(TEXT_ENCODER, &spec).await?.hidden)
 }
 
