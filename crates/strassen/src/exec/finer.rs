@@ -80,7 +80,7 @@ pub(crate) fn plans_that_fit(
     let mut plans = compile(graph, None);
     let (by_heads, by_rows) = (has_groups(graph), by_rows && has_parts(graph));
     // Only where there was no way before: without groups of heads, and once all that can leave the card has left.
-    let has_rows = !by_heads && !by_rows && has_rows(graph) && !AS_BEFORE.load(std::sync::atomic::Ordering::Relaxed);
+    let has_rows = !by_heads && !by_rows && has_rows(graph);
     let in_sequence = has_rows && leaving.is_some();
     let with_leaving = room.saturating_add(leaving.unwrap_or(0));
     let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (Pieces::Heads, groups));

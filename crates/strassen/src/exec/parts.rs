@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use super::graph::{DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, TensorDesc, ValId, ValueInfo};
+use super::graph::{DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, TensorDesc, ValId};
 use super::heads::{New, fewest_in_a_part, fewest_rows};
 
 /// Where a value holds the picture's rows: so many numbers around them, so many rows, so many numbers in each.
@@ -114,49 +114,6 @@ pub fn rows_in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
         (parts > 1).then_some((run, place, parts))
     });
     old.cut(cuts.collect())
-}
-
-/// Check branch only: the nodes that [`rows_in_parts`] computes in parts.
-pub fn nodes_in_parts(graph: &OpGraph, parts: usize) -> Vec<usize> {
-    let old = Old::new(graph);
-    let mut nodes = BTreeSet::new();
-    let mut runs = Vec::new();
-    for last in (0..graph.nodes.len()).rev() {
-        if !nodes.contains(&last) && let Some((run, within)) = old.run(last, fewest_rows()) {
-            nodes.extend(run.nodes.iter().copied());
-            runs.push((run, within));
-        }
-    }
-    let widest = runs.iter().map(|(_, within)| *within).max().unwrap_or(0);
-    runs.into_iter().filter(|(_, within)| *within >= widest / parts as u64).flat_map(|(run, _)| run.nodes).collect()
-}
-
-/// Check branch only: one node of `graph` alone, whole and with its rows in each of these numbers of parts.
-pub fn alone(graph: &OpGraph, at: usize, parts: &[usize]) -> Option<(OpGraph, Vec<OpGraph>)> {
-    let mut node = graph.nodes[at].clone();
-    (node.id, node.block) = (NodeId(0), None);
-    let (inputs, outputs) = (node.inputs.iter().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>(), node.outputs.clone());
-    // Only its own values, numbered anew: a plan packs every value there is.
-    let held: Vec<ValId> = inputs.iter().chain(&outputs).copied().collect();
-    let now = |value: &ValId| ValId(held.iter().position(|old| old == value).unwrap() as u32);
-    node.inputs = node.inputs.iter().map(now).collect();
-    node.outputs = node.outputs.iter().map(now).collect();
-    let values = held.iter().map(|old| ValueInfo { id: now(old), producer: outputs.contains(old).then_some(NodeId(0)), ..graph.values[old.index()].clone() }).collect();
-    let (inputs, outputs): (Vec<_>, Vec<_>) = (inputs.iter().map(now).collect(), outputs.iter().map(now).collect());
-    let mut one = OpGraph { nodes: vec![node], values, inputs, outputs: outputs.clone(), blocks: Vec::new(), fingerprint: GraphFingerprint([0; 4]), ..graph.clone() };
-    one.pinned_weights = one.nodes[0].op.weight_refs().into_iter().cloned().collect();
-    one.pinned_weight_bytes = one.pinned_weights.iter().map(|weight| weight.bytes).sum();
-    one.beside = 0;
-    one.in_place.clear();
-    one.is_stripeable = false;
-    one.fingerprint = one.compute_fingerprint();
-    let old = Old::new(&one);
-    let shape = &old.desc(outputs[0]).shape;
-    let rows = Rows::of_axis(shape, shape.iter().position(|&len| len >= fewest_rows())?);
-    let mut rows_of: BTreeMap<_, _> = old.by_rows(0, rows)?.into_iter().collect();
-    rows_of.insert(outputs[0], rows);
-    let cuts = parts.iter().map(|&parts| old.cut(vec![(Stretch { nodes: BTreeSet::from([0]), rows: rows_of.clone(), last: 0 }, Place::Room, parts)])).collect::<Option<Vec<_>>>()?;
-    Some((one.clone(), cuts))
 }
 
 /// Whether [`rows_in_parts`] can take anything of `graph` apart. Networks of convolutions have [`in_parts`].
