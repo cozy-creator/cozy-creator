@@ -3197,6 +3197,14 @@ fn a_shot_says_how_it_follows() {
         chat.edits("Trimmed", json!({"fields": {"tracks": tracks}})).await;
         let more = chat.does("One more shot", &[("plan_timeline", json!({"name": "Trimmed", "shots": [made("Ai", "A door.", json!({"seconds": 8, "follows": "new_place"}))]}))]).await;
         assert!(!more[0].failed && more[0].output.contains("\"length_s\":98.0") && !more[0].output.contains("The film lasts"), "{more:?}");
+        // Given the whole list from memory, what its person cut off comes back, and that's said; what the chat itself left out, or is new, isn't.
+        let list = |names: &[&str]| json!(names.iter().map(|name| json!({"clip": name})).collect::<Vec<_>>());
+        let back = chat.does("And another", &[("plan_timeline", json!({"name": "Trimmed", "film": list(&["Aa", "Ab", "Ac", "Ad", "Ae", "Af", "Ag", "Ah", "Ai", "Aj"]), "shots": [made("Aj", "A lamp.", json!({"seconds": 5}))]})), ("plan_timeline", json!({"name": "Trimmed", "film": list(&["Aa", "Ab", "Ac", "Ad", "Ae", "Af", "Ai", "Aj"])}))]).await;
+        assert!(back[0].output.contains("had taken out of the film by hand: Ag, Ah. If they didn't ask for that") && !back[1].output.contains("by hand"), "{back:?}");
+        let without = |name: &str| ["Aa", "Ab", "Ac", "Ad", "Ae", "Af", "Ai", "Aj"].into_iter().filter(|one| *one != name).collect::<Vec<_>>();
+        chat.does("Without Ab", &[("plan_timeline", json!({"name": "Trimmed", "film": list(&without("Ab"))}))]).await;
+        let again = chat.does("With Ab and Ag", &[("plan_timeline", json!({"name": "Trimmed", "film": list(&[without("").as_slice(), &["Ag"]].concat())}))]).await;
+        assert!(again[0].output.contains("by hand: Ag. If they"), "{again:?}");
         // Given in other words with its full text, a shot has both, and still begins where it did. Without one, that's said, as the old one is for other words.
         let gate = |words: &str, more: Value| ("plan_timeline", json!({"name": "Fifty", "shots": [made("Low", words, more)]}));
         let said = chat.does("In full", &[

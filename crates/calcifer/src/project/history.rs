@@ -481,6 +481,17 @@ pub(super) fn last_by(folder: &Folder, name: &str, field: Option<&str>) -> Optio
     entries.iter().filter(|entry| entry.changes.iter().any(touched)).map(when).max_by_key(|(at, _)| *at).map(|(_, by)| by)
 }
 
+/// Whether a person took out of `field` of box `name` what it `has` no more: no chat made the last edit that stands and put it in or took it out.
+pub(super) fn taken_out_by_hand(folder: &Folder, name: &str, field: &str, has: impl Fn(&Value) -> bool) -> bool {
+    let moved = |change: &Change| match change {
+        Change::Fields { name: of, fields, .. } if name_key(of) == name_key(name) => fields.get(field).map(|(was, is)| (has(was), has(is))).filter(|(was, is)| was != is),
+        _ => None,
+    };
+    let entries = book(folder).entries();
+    let last = entries.iter().rev().filter(|entry| entry.undone.is_none()).find_map(|entry| Some((entry, entry.changes.iter().rev().find_map(moved)?)));
+    last.is_some_and(|(entry, (_, is))| !is && !entry.is_chats())
+}
+
 /// Snapshot of one history entry scoped to a specific video node (used by `director_sync` for
 /// `cl-1842` user-edit & undo awareness without leaking `"canvas"` or other nodes' edits).
 #[derive(Clone, Debug)]

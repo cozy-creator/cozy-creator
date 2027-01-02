@@ -125,7 +125,7 @@ pub(super) fn parameters() -> Value {
             },
             "film": {
                 "type": "array",
-                "description": "All clips of the film in their order, without those in_other_rows, which stay as they are. Left out: they stay, and new shots go to the end",
+                "description": "Only to take clips out, to put in one that's there already, or to change their order: all clips of the film in their order, without those in_other_rows, which stay as they are. A new shot and a full text need no film. Left out: the clips stay, and new shots go to the end",
                 "items": {
                     "type": "object",
                     "required": ["clip"],
@@ -831,6 +831,15 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         }
     };
 
+    // Seeing that clips are gone, a model takes it for a mistake of its own and puts them back: who took them out is what it can't know.
+    if film.is_some() && held.is_some() {
+        let is_in = |clips: &[Clip], name: &str| clips.iter().any(|clip| name_key(shows(clip)) == name_key(name));
+        let by_hand = |name: &str| history::taken_out_by_hand(folder, &timeline, "tracks", |tracks| is_in(&tools::clips_of(tracks), name));
+        let back: BTreeSet<&str> = after.iter().map(shows).filter(|name| !is_in(&before, name) && by_hand(name)).collect();
+        if !back.is_empty() {
+            notes.push(format!("`film` puts back what the person had taken out of the film by hand: {}. If they didn't ask for that, give `film` again without them.", back.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+    }
     // A new shot that `film` doesn't name comes at its end.
     let left: Vec<Clip> = set.iter().filter(|(name, _)| made.contains(name) && !after.iter().any(|clip| name_key(shows(clip)) == name_key(name))).filter_map(|(name, frames)| Some(whole(name, (*frames)?))).collect();
     after.extend(left);
