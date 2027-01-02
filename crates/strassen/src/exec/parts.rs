@@ -144,6 +144,9 @@ pub fn alone(graph: &OpGraph, at: usize, parts: &[usize]) -> Option<(OpGraph, Ve
     let values = held.iter().map(|old| ValueInfo { id: now(old), producer: outputs.contains(old).then_some(NodeId(0)), ..graph.values[old.index()].clone() }).collect();
     let (inputs, outputs): (Vec<_>, Vec<_>) = (inputs.iter().map(now).collect(), outputs.iter().map(now).collect());
     let mut one = OpGraph { nodes: vec![node], values, inputs, outputs: outputs.clone(), blocks: Vec::new(), fingerprint: GraphFingerprint([0; 4]), ..graph.clone() };
+    one.pinned_weights = one.nodes[0].op.weight_refs().into_iter().cloned().collect();
+    one.pinned_weight_bytes = one.pinned_weights.iter().map(|weight| weight.bytes).sum();
+    one.beside = 0;
     one.in_place.clear();
     one.is_stripeable = false;
     one.fingerprint = one.compute_fingerprint();
