@@ -2936,6 +2936,7 @@ fn a_new_film_takes_the_shots_that_are_there() {
     deep(async {
         let mut chat = Chat::new().await;
         let names = |chat: &Chat| chat.field("Shop", "tracks")[0]["clips"].as_array().map_or(0, Vec::len);
+        const VIDEO: &str = "minimax-h3/generate";
         for name in ["Door", "Case"] {
             make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": "video", "tool": VIDEO, "fields": {"prompt": "A violin."}})).await;
         }
