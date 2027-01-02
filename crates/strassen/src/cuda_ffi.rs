@@ -104,10 +104,11 @@ impl LoraBakeDeltaArgs {
 #[derive(Debug, Clone, Copy)]
 pub struct BlockSparse {
     pub tau: f32,
-    /// So many queries in front see every key, and so many keys in front are seen by every query.
+    /// So many queries in front, or at the end, see every key, and so many keys there are seen by every query.
     pub sink_q_tokens: i32,
     pub sink_k_tokens: i32,
     pub extra_tokens: i32,
+    pub exact_at_end: bool,
 }
 
 /// What [`StrassenKernelOps::int8_attention`] takes: `heads` query heads over `kv_heads` key heads, and a bias for each key.
@@ -10290,7 +10291,7 @@ impl StrassenKernelOps {
                 func(
                     a.q as *const c_void, a.k as *const c_void, a.v as *const c_void, a.out as *mut c_void, a.workspace as *mut c_void, a.workspace_bytes,
                     a.batch, a.heads, a.kv_heads, a.seq_q, a.seq_k, a.head_dim, 0, sparse.sink_q_tokens, sparse.sink_k_tokens, q_row, kv_row, kv_row, q_row, a.scale,
-                    sparse.tau, sparse.extra_tokens, a.key_bias as *const f32, a.bias_strides.0, a.bias_strides.1, stream.raw(),
+                    sparse.tau, sparse.extra_tokens, i32::from(sparse.exact_at_end), a.key_bias as *const f32, a.bias_strides.0, a.bias_strides.1, stream.raw(),
                 )
             };
             check_cu("ck_block_sparse_attention_int8_mma", rc)?;

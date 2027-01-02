@@ -811,7 +811,10 @@ STRASSEN_EXPORT int ck_block_sparse_attention_workspace_bytes(
 //
 // With fewer key heads or a bias, the query heads of each key head run together, over keys that lie there once. `key_bias`, if
 // there is one, is added to the scores: FP32 `[batch, heads, seq_k]` by its two strides. Sol-Attn heeds it for exact keys only, so
-// every key with a bias has to be among the first `sink_k_tokens`.
+// every key with a bias has to be among the `sink_k_tokens`.
+//
+// With `exact_at_end` the `sink_q_tokens` queries and `sink_k_tokens` keys are the last ones instead of the first, and the rows
+// before them, queries and keys, end together.
 STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     const void* q,
     const void* k,
@@ -835,6 +838,7 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     float scale,
     float tau,
     int extra_tokens,
+    int exact_at_end,
     const float* key_bias,
     int64_t bias_batch_stride,
     int64_t bias_head_stride,
@@ -854,7 +858,10 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     // When `seq_q < seq_k` (e.g., cached KV prefix `[K_prefix, K_live]` attended by `Q_live`),
     // query row `0` corresponds to global key position `kv_prefix_len = seq_k - seq_q`.
     const int kv_prefix_len = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
-    const int q_key_offset = kv_prefix_len + eff_q_start;
+    const int q_key_offset = exact_at_end ? kv_prefix_len - (sink_k_tokens - sink_q_tokens) : kv_prefix_len + eff_q_start;
+    if (exact_at_end && (eff_q_start > 0 || q_key_offset < 0 || sink_q_tokens < 0 || sink_q_tokens > seq_q || sink_k_tokens < 0 || sink_k_tokens > seq_k)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     // `sol_exact_kernel` writes contiguous `[B, T, H, D]` output and `q_offset` must leave
     // queries within `[0, seq_k]` (for `eff_q_start > 0`, contiguous offset output requires `batch == 1`).
     const bool by_key_heads = kv_heads != heads || key_bias != nullptr;
@@ -886,6 +893,10 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
         const int rem_sink_q = (sink_q_tokens > eff_q_start) ? (sink_q_tokens - eff_q_start) : 0;
         const int raw_sink_q = (rem_sink_q > 0) ? ceil_div_i32(rem_sink_q, 64) : 0;
         const int sink_q_end = (raw_sink_q < num_q_blk) ? raw_sink_q : num_q_blk;
+        const int k_from = exact_at_end ? (seq_k - sink_k_tokens) / 64 : 0;
+        const int k_to = exact_at_end ? num_k_blk : sink_end;
+        const int q_from = exact_at_end ? (seq_q - sink_q_tokens) / 64 : 0;
+        const int q_to = exact_at_end ? num_q_blk : sink_q_end;
 
         const int64_t qs_b = static_cast<int64_t>(eff_seq_q) * q_seq_stride;
         const int64_t ks_b = static_cast<int64_t>(seq_k) * k_seq_stride;
@@ -898,7 +909,7 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
                 entries, eff_seq_q, seq_k, entry_heads, head_dim, /*elem=SOL_BF16*/ 0,
                 tau, scale, bias,
                 /*blen=*/nullptr, /*tail=*/1, /*route=*/1,
-                /*sink_start=*/0, sink_end, /*sink_q_start=*/0, sink_q_end, /*q_offset=*/q_key_offset,
+                k_from, k_to, q_from, q_to, /*q_offset=*/q_key_offset,
                 qs_entry, q_seq_stride, head_dim,
                 ks_entry, k_seq_stride, head_dim,
                 vs_entry, v_seq_stride, head_dim,

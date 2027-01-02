@@ -18,9 +18,10 @@ fn int(n: usize) -> Result<i32, Error> {
 /// Everything but the addresses.
 pub(super) fn attention(params: &AttentionParams, q: &TensorDesc, k: &TensorDesc) -> Result<Int8Attention, Error> {
     let sparse = match params.mask {
-        AttentionMask::SolBlockSparse { sink_tokens, sink_q_tokens, tau, extra_tokens, .. } => {
+        AttentionMask::SolBlockSparse { sink_tokens, sink_q_tokens, tau, extra_tokens, exact_at_end, .. } => {
+            let sink_q_tokens = sink_q_tokens.or(exact_at_end.then_some(sink_tokens));
             let (sink_q, sink_k) = sol_effective_sink_tokens(sink_tokens, sink_q_tokens, q.shape[1], k.shape[1]);
-            Some(BlockSparse { tau: tau.to_f32(), sink_q_tokens: int(sink_q)?, sink_k_tokens: int(sink_k)?, extra_tokens: int(extra_tokens)? })
+            Some(BlockSparse { tau: tau.to_f32(), sink_q_tokens: int(sink_q)?, sink_k_tokens: int(sink_k)?, extra_tokens: int(extra_tokens)?, exact_at_end })
         }
         _ => None,
     };

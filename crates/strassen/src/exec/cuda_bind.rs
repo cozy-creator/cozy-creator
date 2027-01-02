@@ -1081,7 +1081,7 @@ fn check_operands(
             }
             if p.needs_more_than_sol() {
                 ensure(sol_fits(p) && !node.sequence_parallel && !node.sequence_partitioned && node.ulysses_meta.is_none(), || {
-                    format!("{kernel_id} takes single keys in 64s up to 256 and shared key heads at head_dim 128, on one card, got {p:?}")
+                    format!("{kernel_id} takes single keys in 64s up to 256, shared key heads and exact rows at the end at head_dim 128, on one card, got {p:?}")
                 })?;
             }
             if node.sequence_parallel && ulysses_rank.is_distributed() {
@@ -2930,7 +2930,7 @@ mod tests {
         let kernel = |bias| kernel_for(AttentionMask::Dense, bias);
         // The sparse kernel takes the same, and single keys in 64s up to 256.
         for (extra_tokens, fits) in [(0, true), (64, true), (256, true), (100, false), (320, false)] {
-            let mask = AttentionMask::SolBlockSparse { block_size: 64, sink_tokens: 128, sink_q_tokens: Some(0), tau: CanonicalF32::new(1.0), extra_tokens };
+            let mask = AttentionMask::SolBlockSparse { block_size: 64, sink_tokens: 128, sink_q_tokens: Some(0), tau: CanonicalF32::new(1.0), extra_tokens, exact_at_end: extra_tokens == 64 };
             let (id, bound) = kernel_for(mask, f32_desc(&[1, 64, 1, 301]));
             assert_eq!(id, "cuda_backend::int8_block_sparse_attention_key_bias");
             assert_eq!(bound.is_ok(), fits, "{extra_tokens} single keys: {bound:?}");

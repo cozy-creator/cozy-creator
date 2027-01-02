@@ -408,12 +408,13 @@ pub enum Approx {
     /// Dense INT8 MMA attention (`attention_int8_mma`, BF16 activations/output).
     Int8Dense,
     /// NVIDIA Sol 64×64 dynamic block-sparse INT8 attention (`block_sparse_attention_int8_mma`). A [`Bias::Key`] counts only for keys
-    /// that are exact, so every key that has one belongs among the first `sink_tokens`.
+    /// that are exact, so every key that has one belongs among the `sink_tokens`.
     SolBlockSparse {
         sink_tokens: usize,
         sink_q_tokens: Option<usize>,
         tau_bits: u32,
         extra_tokens: usize,
+        exact_at_end: bool,
     },
 }
 
@@ -426,6 +427,7 @@ impl Approx {
             sink_q_tokens: None,
             tau_bits: tau.to_bits(),
             extra_tokens: 0,
+            exact_at_end: false,
         }
     }
 
@@ -443,6 +445,7 @@ impl Approx {
             sink_q_tokens: Some(sink_q_tokens),
             tau_bits: tau.to_bits(),
             extra_tokens: 0,
+            exact_at_end: false,
         }
     }
 
@@ -451,7 +454,20 @@ impl Approx {
     #[must_use]
     pub const fn with_extra_tokens(self, extra: usize) -> Self {
         match self {
-            Self::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, .. } => Self::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, extra_tokens: extra },
+            Self::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, exact_at_end, .. } => {
+                Self::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, extra_tokens: extra, exact_at_end }
+            }
+            other => other,
+        }
+    }
+
+    /// With the exact rows at the end instead of in front, for a model whose picture comes before its sound and words.
+    #[must_use]
+    pub const fn exact_at_end(self) -> Self {
+        match self {
+            Self::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, extra_tokens, .. } => {
+                Self::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, extra_tokens, exact_at_end: true }
+            }
             other => other,
         }
     }
@@ -1192,8 +1208,8 @@ impl<'g> Ops<'g> {
             bias_input,
         };
         let mask = match (p.causal, p.approx) {
-            (Causal::None, Approx::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, extra_tokens }) => {
-                AttentionMask::SolBlockSparse { block_size: 64, sink_tokens, sink_q_tokens, tau: CanonicalF32::from_bits(tau_bits), extra_tokens }
+            (Causal::None, Approx::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, extra_tokens, exact_at_end }) => {
+                AttentionMask::SolBlockSparse { block_size: 64, sink_tokens, sink_q_tokens, tau: CanonicalF32::from_bits(tau_bits), extra_tokens, exact_at_end }
             }
             (Causal::None, _) => AttentionMask::Dense,
             (Causal::BottomRight, _) => AttentionMask::Causal,
@@ -1234,19 +1250,22 @@ impl<'g> Ops<'g> {
     /// A sink becomes 128 empty keys in front, each with an equal share of it. One would do by the formula, but the kernels in 8 bits
     /// round the weights of 128 keys together, and a strong sink would take the precision from its neighbours.
     ///
-    /// With [`Approx::SolBlockSparse`] the empty keys are exact for every query, in front of the exact rows that `p` names.
+    /// With [`Approx::SolBlockSparse`] the empty keys are exact for every query and stand beside the exact rows that `p` names, outside.
     pub fn attention_with_sinks(&self, q: Value<'g>, (k, v): (Value<'g>, Value<'g>), sinks: Value<'g>, p: &Attn<'g>) -> AuthorResult<Value<'g>> {
         const PLACES: usize = 128;
         let rows = self.net.desc(k)?.shape.get(1).copied().unwrap_or(0);
         let share = -(PLACES as f32).ln();
         let each = self.add(sinks, self.clamp(sinks, share, share)?)?;
         let each = self.cast_if_needed(self.reshape(each, &[1, p.heads, 1, 1])?, DType::F32)?;
-        let bias = self.pad(self.expand(each, &[1, p.heads, 1, PLACES])?, &[(0, 0), (0, 0), (0, 0), (0, rows)])?;
-        let empty = [(0, 0), (PLACES, 0), (0, 0), (0, 0)];
+        let behind = matches!(p.approx, Approx::SolBlockSparse { exact_at_end: true, .. });
+        let (beside, of_places) = if behind { ((rows, 0), (0, PLACES)) } else { ((0, rows), (PLACES, 0)) };
+        let bias = self.pad(self.expand(each, &[1, p.heads, 1, PLACES])?, &[(0, 0), (0, 0), (0, 0), beside])?;
+        let empty = [(0, 0), of_places, (0, 0), (0, 0)];
         let kv = (self.pad(k, &empty)?, self.pad(v, &empty)?);
         let approx = match p.approx {
-            Approx::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, extra_tokens } => {
-                Approx::SolBlockSparse { sink_tokens: PLACES + sink_tokens, sink_q_tokens: Some(sink_q_tokens.unwrap_or(sink_tokens)), tau_bits, extra_tokens }
+            Approx::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, extra_tokens, exact_at_end } => {
+                let sink_q_tokens = Some(sink_q_tokens.unwrap_or(sink_tokens));
+                Approx::SolBlockSparse { sink_tokens: PLACES + sink_tokens, sink_q_tokens, tau_bits, extra_tokens, exact_at_end }
             }
             other => other,
         };
@@ -2644,19 +2663,22 @@ mod tests {
         let chosen = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
         assert!(chosen.iter().any(|k| k.kernel_id == "cuda_backend::int8_attention_key_bias"), "{chosen:?}");
 
-        // Sparse: the 128 empty keys come before the 300 exact rows, and the queries have none of them.
-        let graph = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| {
-            let approx = Approx::sol_block_sparse(300, 1.0).with_extra_tokens(256);
-            ops.attention_with_sinks(x[0], (x[1], x[2]), x[3], &Attn { approx, ..Attn::new(8, 2, 128) })
-        })
-        .unwrap();
-        let chosen = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
-        assert!(chosen.iter().any(|k| k.kernel_id == "cuda_backend::int8_block_sparse_attention_key_bias"), "{chosen:?}");
-        let mask = graph.nodes.iter().find_map(|node| if let OpKind::MaskedAttention { params, .. } = &node.op { Some(params.mask) } else { None });
-        let want = AttentionMask::SolBlockSparse { block_size: 64, sink_tokens: 428, sink_q_tokens: Some(300), tau: CanonicalF32::new(1.0), extra_tokens: 256 };
-        assert_eq!(mask, Some(want));
-        // A mask without single keys is written down as before there were any.
-        assert!(!serde_json::to_string(&AttentionMask::sol_block_sparse(300, 1.0)).unwrap().contains("extra"));
+        // Sparse: the 128 empty keys are exact beside the 300 exact rows, and the queries have none of them.
+        let sparse = Approx::sol_block_sparse(300, 1.0).with_extra_tokens(256);
+        for (approx, exact_at_end) in [(sparse, false), (sparse.exact_at_end(), true)] {
+            let graph = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| {
+                ops.attention_with_sinks(x[0], (x[1], x[2]), x[3], &Attn { approx, ..Attn::new(8, 2, 128) })
+            })
+            .unwrap();
+            let chosen = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
+            assert!(chosen.iter().any(|k| k.kernel_id == "cuda_backend::int8_block_sparse_attention_key_bias"), "{chosen:?}");
+            let mask = graph.nodes.iter().find_map(|node| if let OpKind::MaskedAttention { params, .. } = &node.op { Some(params.mask) } else { None });
+            let want = AttentionMask::SolBlockSparse { block_size: 64, sink_tokens: 428, sink_q_tokens: Some(300), tau: CanonicalF32::new(1.0), extra_tokens: 256, exact_at_end };
+            assert_eq!(mask, Some(want));
+        }
+        // A mask without single keys, and with its exact rows in front, is written down as before there was a choice.
+        let plain = serde_json::to_string(&AttentionMask::sol_block_sparse(300, 1.0)).unwrap();
+        assert!(!plain.contains("extra") && !plain.contains("end"), "{plain}");
     }
 
     /// Against the formula as MAGI-2's own code has it: the softmax's result, times the part of the weights that the sink leaves.

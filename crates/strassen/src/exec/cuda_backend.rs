@@ -33880,7 +33880,7 @@ mod cr444_runtime_safety_tests {
         const HEADS: usize = 16;
         const KEY_HEADS: usize = 2;
         const DIM: usize = 128;
-        const FRONT: usize = 200;
+        const EXACT_ROWS: usize = 200;
         let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
             eprintln!("[skip] sparse_attention_with_sinks_and_shared_keys_on_a_card: no CUDA GPU");
@@ -33944,26 +33944,32 @@ mod cr444_runtime_safety_tests {
             let without_sinks = run(None, Approx::Exact, &none, false);
             assert!(off(&without_sinks, &exact) > 0.05, "the sinks do nothing here");
 
-            // No block left out: the formula itself, so the sinks, the heads and their places are right.
-            let all = run(None, Approx::sol_block_sparse(FRONT, -1e6), &sinks, false);
-            assert!(off(&all, &exact) < 0.02, "{rows} rows, every pair: {} off", off(&all, &exact));
+            for at_end in [false, true] {
+                let placed = |approx: Approx| if at_end { approx.exact_at_end() } else { approx };
+                // No block left out: the formula itself, so the sinks, the heads and their places are right.
+                let all = run(None, placed(Approx::sol_block_sparse(EXACT_ROWS, -1e6)), &sinks, false);
+                assert!(off(&all, &exact) < 0.02, "{rows} rows, every pair: {} off", off(&all, &exact));
 
-            // Single keys beside the blocks bring it nearer.
-            let sparse = Approx::sol_block_sparse(FRONT, 1.0);
-            let blocks = run(None, sparse, &sinks, false);
-            let with_keys = run(None, sparse.with_extra_tokens(256), &sinks, false);
-            let (blocks_off, keys_off) = (off(&blocks, &exact), off(&with_keys, &exact));
-            eprintln!("{rows} rows: every pair {:.4}, blocks {blocks_off:.4}, with 256 single keys {keys_off:.4}", off(&all, &exact));
-            assert!(blocks != all && keys_off < blocks_off, "{rows} rows: {blocks_off} off by blocks, {keys_off} with single keys");
+                // Single keys beside the blocks bring it nearer.
+                let sparse = placed(Approx::sol_block_sparse(EXACT_ROWS, 1.0));
+                let blocks = run(None, sparse, &sinks, false);
+                let with_keys = run(None, sparse.with_extra_tokens(256), &sinks, false);
+                let exact_rows = if at_end { rows - EXACT_ROWS..rows } else { 0..EXACT_ROWS };
+                let of_exact = |x: &[f32]| x[exact_rows.start * HEADS * DIM..exact_rows.end * HEADS * DIM].to_vec();
+                assert!(off(&of_exact(&blocks), &of_exact(&exact)) < 0.02, "{rows} rows, exact rows at the end {at_end}");
+                let (blocks_off, keys_off) = (off(&blocks, &exact), off(&with_keys, &exact));
+                eprintln!("{rows} rows: every pair {:.4}, blocks {blocks_off:.4}, with 256 single keys {keys_off:.4}", off(&all, &exact));
+                assert!(blocks != all && keys_off < blocks_off, "{rows} rows: {blocks_off} off by blocks, {keys_off} with single keys");
 
-            // A key head's query heads make the same alone as beside the others, and played back from a CUDA graph.
-            for group in 0..KEY_HEADS {
-                let alone = run(Some(group), sparse.with_extra_tokens(256), &sinks, false);
-                let width = HEADS / KEY_HEADS * DIM;
-                let beside: Vec<f32> = with_keys.chunks_exact(HEADS * DIM).flat_map(|row| row[group * width..][..width].to_vec()).collect();
-                assert!(alone == beside, "{rows} rows, key head {group}");
+                // A key head's query heads make the same alone as beside the others, and played back from a CUDA graph.
+                for group in 0..KEY_HEADS {
+                    let alone = run(Some(group), sparse.with_extra_tokens(256), &sinks, false);
+                    let width = HEADS / KEY_HEADS * DIM;
+                    let beside: Vec<f32> = with_keys.chunks_exact(HEADS * DIM).flat_map(|row| row[group * width..][..width].to_vec()).collect();
+                    assert!(alone == beside, "{rows} rows, key head {group}");
+                }
+                assert!(run(None, sparse.with_extra_tokens(256), &sinks, true) == with_keys, "{rows} rows, captured");
             }
-            assert!(run(None, sparse.with_extra_tokens(256), &sinks, true) == with_keys, "{rows} rows, captured");
         }
     }
 

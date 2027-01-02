@@ -1265,6 +1265,9 @@ pub enum AttentionMask {
         /// So many single keys outside the chosen blocks are exact as well for each block of queries: a multiple of 64 up to 256.
         #[serde(default, skip_serializing_if = "is_zero")]
         extra_tokens: usize,
+        /// The exact rows are the last ones instead of the first. The rows before them, queries and keys, end together.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact_at_end: bool,
     },
     RowBias,
 }
@@ -1280,6 +1283,7 @@ impl AttentionMask {
             sink_q_tokens: None,
             tau: CanonicalF32::new(tau),
             extra_tokens: 0,
+            exact_at_end: false,
         }
     }
 
@@ -1299,6 +1303,7 @@ impl AttentionMask {
             sink_q_tokens: Some(sink_q_tokens),
             tau: CanonicalF32::new(tau),
             extra_tokens: 0,
+            exact_at_end: false,
         }
     }
 
@@ -1314,9 +1319,9 @@ impl AttentionMask {
 }
 
 impl AttentionParams {
-    /// Whether the sparse kernel has to share key heads or to choose single keys too.
+    /// Whether the sparse kernel has to share key heads, to choose single keys too, or has its exact rows at the end.
     pub(crate) fn needs_more_than_sol(&self) -> bool {
-        matches!(self.mask, AttentionMask::SolBlockSparse { extra_tokens, .. } if extra_tokens > 0 || self.kv_heads != self.heads)
+        matches!(self.mask, AttentionMask::SolBlockSparse { extra_tokens, exact_at_end, .. } if extra_tokens > 0 || exact_at_end || self.kv_heads != self.heads)
     }
 }
 
@@ -3104,6 +3109,7 @@ impl CanonicalHasher {
                         sink_q_tokens,
                         tau,
                         extra_tokens,
+                        exact_at_end,
                     } => {
                         self.write_u8(5);
                         self.write_usize(block_size);
@@ -3120,6 +3126,9 @@ impl CanonicalHasher {
                         if extra_tokens > 0 {
                             self.write_u8(6);
                             self.write_usize(extra_tokens);
+                        }
+                        if exact_at_end {
+                            self.write_u8(7);
                         }
                     }
                 }
@@ -3149,6 +3158,7 @@ impl CanonicalHasher {
                         sink_q_tokens,
                         tau,
                         extra_tokens,
+                        exact_at_end,
                     } => {
                         self.write_u8(5);
                         self.write_usize(block_size);
@@ -3165,6 +3175,9 @@ impl CanonicalHasher {
                         if extra_tokens > 0 {
                             self.write_u8(6);
                             self.write_usize(extra_tokens);
+                        }
+                        if exact_at_end {
+                            self.write_u8(7);
                         }
                     }
                 }
@@ -3739,6 +3752,7 @@ impl CanonicalHasher {
                         sink_q_tokens,
                         tau,
                         extra_tokens,
+                        exact_at_end,
                     } => {
                         self.write_u8(5);
                         self.write_usize(*block_size);
@@ -3755,6 +3769,9 @@ impl CanonicalHasher {
                         if *extra_tokens > 0 {
                             self.write_u8(6);
                             self.write_usize(*extra_tokens);
+                        }
+                        if *exact_at_end {
+                            self.write_u8(7);
                         }
                     }
                 }
