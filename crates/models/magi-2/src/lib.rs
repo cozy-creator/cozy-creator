@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod caption;
-mod config;
+pub mod config;
 mod generate;
 pub mod model;
 mod package;

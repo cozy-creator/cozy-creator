@@ -420,7 +420,12 @@ where
         },
     );
     let graph = match graph_res {
-        Ok(g) => g,
+        Ok(mut g) => {
+            if spec.inputs_whole {
+                g.keep_inputs_whole();
+            }
+            g
+        }
         Err(e) => {
             if let Some(em) = encoded_media {
                 em.release_all(host);

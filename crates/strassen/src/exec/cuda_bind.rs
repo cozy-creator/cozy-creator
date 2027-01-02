@@ -11,7 +11,7 @@ use crate::exec::graph::{
     AttentionMask, DType, ElementwiseOp, FramesBefore, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
     OpTag, TensorDesc, ValId, WeightEncoding, WeightRef, causal_conv3d_shapes,
 };
-use crate::exec::kernels::ggml_kernel;
+use crate::exec::kernels::{ggml_kernel, whole_linear_kernel};
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
 use crate::exec::schedule_opt::{act_quant_layout, shares_quantized_input};
 use crate::exec::ulysses::{UlyssesRankConfig, UlyssesShardPlan};
@@ -29,6 +29,9 @@ const ANY: &[DType] = &[];
 /// backend implements (`strassen_kernels_abi.h` names, cuBLASLt, or `cuda_backend::` lowerings). Every other
 /// id (block-sparse attention) is refused.
 fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType])> {
+    if whole_linear_kernel(kernel_id).is_some() {
+        return Some((OpTag::Linear, BF16_F32));
+    }
     if let Some((_, op)) = ggml_kernel(kernel_id) {
         return Some((op, if op == OpTag::Embedding { ANY } else { DENSE }));
     }
@@ -770,6 +773,11 @@ fn check_operands(
                     )
                 },
             )?;
+            if let Some(enc) = whole_linear_kernel(kernel_id) {
+                check_ggml_weight(kernel_id, enc, weight, *out_features, *in_features)?;
+                ensure(rows > 0 && has_workspace, || format!("{kernel_id} needs rows and a workspace for the unpacked weights"))?;
+                return check_weights(&[bias.as_ref()], x.dtype, *out_features);
+            }
             if let Some((enc, _)) = ggml_kernel(kernel_id) {
                 ensure(rows > 0, || format!("{kernel_id} requires rows > 0"))?;
                 check_ggml_weight(kernel_id, enc, weight, *out_features, *in_features)?;

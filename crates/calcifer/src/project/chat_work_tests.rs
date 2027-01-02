@@ -3184,6 +3184,19 @@ fn a_shot_says_how_it_follows() {
         }
         let more = chat.does("One more", &[("plan_timeline", json!({"name": "Fifty", "length_s": 50, "shots": [made("Sea", "The sea.", json!({"seconds": 4}))]}))]).await;
         assert!(!more[0].failed && more[0].output.contains("\"length_s\":50.0") && lasts(&chat) == [15.0, 16.0, 15.0], "{more:?}");
+        // The length asked for holds for all calls of one message: a later one that says nothing of it is told when the film moves away from it.
+        let sea = |seconds: u32| ("plan_timeline", json!({"name": "Fifty", "shots": [{"shot": "Sea", "seconds": seconds}]}));
+        let old = chat.does("Fifty seconds, in full", &[("plan_timeline", json!({"name": "Fifty", "length_s": 50, "shots": [{"shot": "Sea", "seconds": 4}]})), sea(12), sea(4)]).await;
+        assert!(!old[0].output.contains("The film lasts") && old[1].output.contains("The film lasts 58.0 seconds and not 50") && !old[2].output.contains("The film lasts"), "{old:?}");
+        // What its person changes afterwards, by hand or in words, isn't argued with.
+        let eight = ["Aa", "Ab", "Ac", "Ad", "Ae", "Af", "Ag", "Ah"].map(|name| made(name, "A lamp.", json!({"seconds": 15, "follows": "new_place"})));
+        let two = chat.does("Two minutes", &[("plan_timeline", json!({"name": "Trimmed", "length_s": 120, "shots": eight}))]).await;
+        assert!(!two[0].failed && two[0].output.contains("\"length_s\":120.0"), "{two:?}");
+        let mut tracks = chat.field("Trimmed", "tracks");
+        tracks[0]["clips"].as_array_mut().unwrap().truncate(6);
+        chat.edits("Trimmed", json!({"fields": {"tracks": tracks}})).await;
+        let more = chat.does("One more shot", &[("plan_timeline", json!({"name": "Trimmed", "shots": [made("Ai", "A door.", json!({"seconds": 8, "follows": "new_place"}))]}))]).await;
+        assert!(!more[0].failed && more[0].output.contains("\"length_s\":98.0") && !more[0].output.contains("The film lasts"), "{more:?}");
         // Given in other words with its full text, a shot has both, and still begins where it did. Without one, that's said, as the old one is for other words.
         let gate = |words: &str, more: Value| ("plan_timeline", json!({"name": "Fifty", "shots": [made("Low", words, more)]}));
         let said = chat.does("In full", &[

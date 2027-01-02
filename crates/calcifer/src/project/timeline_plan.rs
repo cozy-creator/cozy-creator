@@ -89,6 +89,8 @@ struct ClipAsked {
 struct Asked {
     name: String,
     length_s: Option<f64>,
+    /// How long the film is to be, said in this call or in one before it for the same message.
+    meant_s: Option<f64>,
     aspect_ratio: Option<String>,
     shots: Vec<ShotAsked>,
     film: Option<Vec<ClipAsked>>,
@@ -146,6 +148,11 @@ fn items<T: DeserializeOwned>(given: &Map<String, Value>, key: &str, wrongs: &mu
     Some(read.collect())
 }
 
+/// The Timeline that a call named, with the length it gave.
+pub(super) fn asked_length(given: &Value) -> Option<(String, f64)> {
+    Some((name_key(&as_name(given.get("name")?.as_str()?)), given.get("length_s")?.as_f64().filter(|length| *length > 0.0)?))
+}
+
 /// `given`, held to `parameters` but for what's in its lists, or all that's wrong with those.
 fn parse(given: &Map<String, Value>) -> Result<Asked, Vec<Wrong>> {
     let mut wrongs = vec![];
@@ -153,6 +160,7 @@ fn parse(given: &Map<String, Value>) -> Result<Asked, Vec<Wrong>> {
     let asked = Asked {
         name: words("name").unwrap_or_default(),
         length_s: given.get("length_s").and_then(Value::as_f64),
+        meant_s: None,
         aspect_ratio: words("aspect_ratio"),
         shots: items(given, "shots", &mut wrongs).unwrap_or_default(),
         film: items(given, "film", &mut wrongs),
@@ -842,14 +850,14 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     }
     let known = film_frames(&after, |clip| frames_of(clip, fps, written, lock, lasts));
     // Once they're made to fit, a second or two in a minute isn't worth another call.
-    let near = |want: f64| if fit == 1.0 { NEAR_S } else { NEAR_S.max(want * 0.03) };
+    let near = |want: f64| if fit == 1.0 && asked.length_s.is_some() { NEAR_S } else { NEAR_S.max(want * 0.03) };
     let length = known.map(|frames| frames as f64 / fps);
-    if let (Some(want), Some(length)) = (asked.length_s, length)
+    if let (Some(want), Some(length)) = (asked.meant_s, length)
         && (length - want).abs() > near(want)
     {
         // Models can't add up: nearly right, the shots of this call are made to fit, each by the same part.
         let ours: f64 = after.iter().filter_map(|clip| of_call(shows(clip))?.1).sum::<u64>() as f64 / fps;
-        if fit == 1.0 && wrongs.is_empty() && ours > 0.0 && (length - want).abs() <= ours * FITS {
+        if asked.length_s.is_some() && fit == 1.0 && wrongs.is_empty() && ours > 0.0 && (length - want).abs() <= ours * FITS {
             // One that's as long as its model makes stays so, and the others take its part.
             let (mut fit, mut last) = ((ours + want - length) / ours, None);
             for _ in 0..6 {
@@ -969,9 +977,11 @@ pub(super) struct Work {
     expanded: Vec<(String, String, String)>,
 }
 
-pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>) -> Result<Work, Error> {
+pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>, lengths: &[(String, f64)]) -> Result<Work, Error> {
     let read = project.folder.node_snapshot()?;
     let mut asked = parse(given).map_err(|wrongs| told(&wrongs))?;
+    let of = name_key(&as_name(&asked.name));
+    asked.meant_s = asked.length_s.or_else(|| lengths.iter().find(|(name, _)| *name == of).map(|(_, length)| *length));
     let new: Vec<String> = asked.shots.iter().map(|shot| name_key(&as_name(&shot.shot))).collect();
     let is_box = |name: &str| read.written.get(name).is_some() || new.contains(&name_key(name));
     for words in asked.shots.iter_mut().flat_map(|shot| [&mut shot.prompt, &mut shot.expanded]).flatten() {
