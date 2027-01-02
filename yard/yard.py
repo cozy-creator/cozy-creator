@@ -1,7 +1,8 @@
 """On the check branch only. yard.py <MAGI-2 checkout> <Qwen3.5-27B's small files> <ear_vae folder> <base folder> <out>: what the maker's own code gives for
 everything around the transformer: tokens, lengths, schedules, noise, places, Euler's steps, the sound, the captions' Markdown."""
 import sys, types, json, pathlib, hashlib, math, torch, torch.nn.functional as F
-fake = types.ModuleType("flash_attn")
+import importlib.machinery
+fake = types.ModuleType("flash_attn"); fake.__spec__ = importlib.machinery.ModuleSpec("flash_attn", None)
 fake.flash_attn_func = lambda q, k, v, **_: F.scaled_dot_product_attention(*(t.transpose(1, 2).float() for t in (q, k, v))).transpose(1, 2).to(q.dtype)
 fake.__version__ = "2.7.4"; sys.modules["flash_attn"] = fake
 up, qwen, ear, base, out = map(pathlib.Path, sys.argv[1:6]); sys.path.insert(0, str(up)); out.mkdir(parents=True, exist_ok=True); here = pathlib.Path(__file__).parent
