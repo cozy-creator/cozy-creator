@@ -27,6 +27,11 @@ tensorfs = { workspace = true, default-features = false }
 
 [dev-dependencies]
 strassen = { path = "../../strassen", features = ["test-hooks"] }
+tracing-subscriber = { workspace = true }
+
+[[example]]
+name = "parts_card"
+required-features = ["cuda"]
 
 [lints]
 workspace = true

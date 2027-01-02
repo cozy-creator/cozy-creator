@@ -1,7 +1,7 @@
 //! On the check branch only: rows in parts on a card, by the marks in cr-805.
 //! parts_card alone|steps|size <store> <local/name> [<film>...]. `alone`: each kind of operation that goes in parts, by itself, whole twice and in parts.
 //! `steps`: each film's first step whole, whole again, in PARTS, and whole with the last bit of the streams changed after the first layer in SHARE of the numbers.
-//! `size`: single steps of the Flagship at 171,665 rows, in PARTS, from made-up inputs. ROOM_GIB, STEADY, GRAPHS, OPS.
+//! `size`: single steps of the Flagship at 171,665 rows, in PARTS, from made-up inputs. ROOM_GIB, STEADY, GRAPHS.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -140,13 +140,6 @@ impl Card {
                 Err(e) => { println!("FAILED {what}: {e:?}"); return None; }
             }
             took.push(begun.elapsed().as_secs_f64());
-        }
-        if std::env::var_os("OPS").is_some() && graph.nodes.len() > 100 {
-            strassen::exec::cuda_backend::op_clock::next(None);
-            let mut ops: Vec<_> = strassen::exec::cuda_backend::op_clock::take().into_iter().collect();
-            ops.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
-            println!("OPS {what}: {:.0} ms in all runs", ops.iter().map(|op| op.1.1).sum::<f64>());
-            for (op, (times, ms)) in ops.iter().take(40) { println!("OPS {ms:9.1} ms {times:6} x  {op}"); }
         }
         Some((made?, took))
     }
