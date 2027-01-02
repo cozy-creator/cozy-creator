@@ -904,7 +904,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sequence_that_does_not_fit_goes_in_the_fewest_parts() {
         crate::exec::heads::CUT_FROM.set(Some(6));
-        let (graph, _) = sequence_graph(DType::Bf16, [1600, 300, 100]);
+        let (graph, _) = sequence_graph(DType::Bf16, [64_000, 12_000, 4_000]);
         let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
         let plans = |graph: &OpGraph, tight| {
             let policy = PlanSearchPolicy { tight, over_operands: tight, ..PlanSearchPolicy::default() };
