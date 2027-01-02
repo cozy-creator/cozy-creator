@@ -40,8 +40,6 @@ const USUAL_S: f64 = 10.0;
 const FOLLOWING: [&str; 2] = ["pickup", "first_frame"];
 /// What a shot that goes on from another carries in of it, of the longest that its model makes.
 const CARRIED_S: f64 = 1.0;
-/// What a chat reads of a film under this name: the clips that its person took out by hand.
-const TAKEN_OUT: &str = "taken_out_by_the_person";
 
 /// What's wrong with a call, for the model to mend.
 #[derive(Clone, Debug, PartialEq)]
@@ -268,13 +266,6 @@ pub(super) fn films_of(written: &Written, name: &str) -> Vec<(String, Vec<String
     films.map(|(film, clips)| (film, by_row(clips).0.iter().map(|clip| bare(&clip.clip).to_owned()).collect())).collect()
 }
 
-/// The clips that their person took out of Timeline `name` by hand, without those it has `shown` again. Seeing the gap alone, a model takes it for a mistake of its own and puts them back.
-fn taken_out(folder: &Folder, written: &Written, name: &str, shown: &[String]) -> Vec<String> {
-    let names = |clips: Vec<Clip>| clips.iter().map(|clip| shows(clip).to_owned()).collect::<Vec<_>>();
-    let gone = history::taken_out_by_hand(folder, name, "tracks", |tracks| names(tools::clips_of(tracks)));
-    gone.into_iter().filter(|one| written.get(one).is_some() && !shown.contains(one)).collect()
-}
-
 /// The film on Timeline `name` as a chat reads it, and below that the words of each of its shots. None: the box is no Timeline.
 pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, Value>, String)>, Error> {
     let NodeSnapshot { written, lock, walk, .. } = folder.node_snapshot()?;
@@ -302,10 +293,6 @@ pub(super) fn state(folder: &Folder, name: &str) -> Result<Option<(Map<String, V
     let mut read = Map::from_iter([("length_s".to_owned(), json!(lasts.map(at))), ("film".to_owned(), own.iter().map(say).collect())]);
     if !others.is_empty() {
         read.insert("in_other_rows".to_owned(), others.iter().map(say).collect());
-    }
-    let gone = taken_out(folder, &written, name, &clips.iter().map(|clip| shows(clip).to_owned()).collect::<Vec<_>>());
-    if !gone.is_empty() {
-        read.insert(TAKEN_OUT.to_owned(), json!(gone));
     }
     read.extend([("chain".to_owned(), chain.into()), ("shots".to_owned(), shots.into())]);
     Ok(Some((read, words.join("\n\n"))))
@@ -515,8 +502,6 @@ struct Draft {
     nodes: Map<String, Value>,
     made: Vec<String>,
     changed: Vec<String>,
-    /// What its person took out of the film by hand.
-    gone: Vec<String>,
     /// What there is to know of it.
     notes: Vec<String>,
     /// What hangs together in the film (`chain`).
@@ -967,7 +952,6 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         return Err(wrongs);
     }
     let played: Vec<String> = after.iter().map(|clip| shows(clip).to_owned()).collect();
-    let gone = taken_out(folder, written, &timeline, &played);
     let mut block = Map::from_iter([("timeline".to_owned(), json!(Timeline { tracks: tools::tracks_of(after.into_iter().chain(others).collect()) }))]);
     if let Some(shape) = &asked.aspect_ratio {
         block.insert("aspect_ratio".into(), json!(shape));
@@ -1032,7 +1016,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     if fit != 1.0 && asked.length_s.zip(length).is_some_and(|(want, length)| (length - want).abs() <= near(want)) {
         notes.push(format!("The shots didn't add up to {} seconds, so each was made {}, by the same part or as far as its model goes.", asked.length_s.unwrap_or_default(), if fit > 1.0 { "longer" } else { "shorter" }));
     }
-    Ok(Draft { name: timeline, nodes, made, changed, notes, gone, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
+    Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
 
 /// What a call comes to, nothing of it written yet.
@@ -1055,7 +1039,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     for words in asked.shots.iter_mut().flat_map(|shot| [&mut shot.prompt, &mut shot.expanded]).flatten() {
         *words = functions::spelled(words, &is_box);
     }
-    let Draft { name, nodes, made, changed, notes: told_too, gone, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
+    let Draft { name, nodes, made, changed, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
     drop(read);
     let worked = apply::worked(api, project, &Apply { nodes, ..Apply::default() }).await?;
@@ -1075,11 +1059,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     let did = [("made", &made), ("changed", &changed)].into_iter().filter(|(_, names)| !names.is_empty()).map(|(did, names)| format!("{did} {}", list(names)));
     let did = did.collect::<Vec<_>>().join(", ");
     let said = format!("{} {name}{}{did}", if new { "Made" } else { "Changed" }, if did.is_empty() { "" } else { ": " });
-    let mut output = json!({ "timeline": name, "length_s": length_s, "made": made, "changed": changed, "chain": chain, "notes": notes });
-    if !gone.is_empty() {
-        output[TAKEN_OUT] = json!(gone);
-    }
-    let output = output.to_string();
+    let output = json!({ "timeline": name, "length_s": length_s, "made": made, "changed": changed, "chain": chain, "notes": notes }).to_string();
     Ok(Work { worked, name, output, said, expanded })
 }
 

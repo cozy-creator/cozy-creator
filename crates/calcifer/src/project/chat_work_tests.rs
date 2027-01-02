@@ -2903,19 +2903,15 @@ fn a_plan_changes_only_the_clips_it_names() {
         chat.edits("Storm", json!({"fields": {"tracks": tracks}})).await;
 
         let did = chat.does("One more", &[plan(json!({"shots": [shot("Ae", "Wind.", 6.0)], "changes": [{"clip": "Ae", "do": "put_in", "after": "Aa"}]}))]).await;
-        assert!(!did[0].failed && names(&chat) == "Aa Ae Ab" && did[0].output.contains(r#""taken_out_by_the_person":["Ac","Ad"]"#), "{did:?}");
+        assert!(!did[0].failed && names(&chat) == "Aa Ae Ab", "{did:?}");
         let did = chat.does("Ac back at the beginning", &[change(json!({"clip": "Ac", "do": "put_in", "after": "start"})), change(json!({"clip": "Ad", "do": "move", "after": "Aa"}))]).await;
         assert!(names(&chat) == "Ac Aa Ae Ab" && did[1].output.contains("Ad isn't in the film."), "{did:?}");
-        assert!(did[1].output.contains(r#""taken_out_by_the_person":["Ad"]"#), "{did:?}");
         // Put in once more, it's moved and no copy. Behind one that isn't there, it stays where it was.
         let did = chat.does("Move", &[change(json!({"clip": "Ac", "do": "put_in", "after": "Ab"})), change(json!({"clip": "Ae", "do": "move", "after": "Ad"}))]).await;
         assert!(names(&chat) == "Aa Ae Ab Ac" && did[1].output.contains("no clip Ad that Ae could come after"), "{did:?}");
         chat.does("Aa again at the end, without its first use", &[change(json!({"clip": "Aa", "do": "put_in", "nth": 2, "from_s": 2, "to_s": 4}))]).await;
         assert_eq!(names(&chat), "Aa Ae Ab Ac Aa");
         chat.does("Only the last one, shorter", &[change(json!({"clip": "Aa", "do": "change", "nth": 2, "to_s": 1})), change(json!({"clip": "Aa", "do": "take_out"})), change(json!({"clip": "Ae", "do": "take_out"}))]).await;
-        let did = chat.does("How does it stand?", &[("read_box", json!({"name": "Storm"}))]).await;
-        let read: Value = serde_json::from_str(did[0].output.split("\n---\n").next().unwrap()).unwrap();
-        assert_eq!(read["taken_out_by_the_person"], json!(["Ad"]), "what the chat took out itself isn't among them: {read}");
         assert_eq!(chat.field("Storm", "tracks")[0]["clips"], json!([{"video": "<Ab>", "out": 144, "framing": "fit"}, "<Ac>", {"video": "<Aa>", "out": 24}]));
         chat.api.down().await.unwrap();
     });
