@@ -1645,7 +1645,16 @@ impl CheckpointWeightStore {
         self.insert_entry(slot.into(), key.into(), meta, bytes)
     }
 
+    /// Check branch only: as [`Self::insert_bytes`], with bytes that other keys hold too.
+    pub fn insert_shared(&self, slot: &str, key: &str, shape: Vec<usize>, encoding: WeightEncoding, bytes: &Arc<Vec<u8>>) -> AuthorResult<&Self> {
+        self.insert_arc(slot.into(), key.into(), WeightMeta::new(bytes.len() as u64, encoding).with_shape(shape), Arc::clone(bytes))
+    }
+
     fn insert_entry(&self, slot: String, key: String, meta: WeightMeta, bytes: Vec<u8>) -> AuthorResult<&Self> {
+        self.insert_arc(slot, key, meta, Arc::new(bytes))
+    }
+
+    fn insert_arc(&self, slot: String, key: String, meta: WeightMeta, bytes: Arc<Vec<u8>>) -> AuthorResult<&Self> {
         let (affects_adapters, cache) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.slots.insert(slot.clone());
@@ -1653,7 +1662,7 @@ impl CheckpointWeightStore {
                 (slot.clone(), key.clone()),
                 WeightEntry {
                     meta,
-                    source: EntrySource::Inline(Arc::new(bytes)),
+                    source: EntrySource::Inline(bytes),
                     encoded_meta: None,
                 },
             );

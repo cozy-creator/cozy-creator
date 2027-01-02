@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use magi_2::model::{Branch, transformer};
-use magi_2::{TransformerConfig, config::Make, positions::Rows};
+use magi_2::{Experts, TransformerConfig, config::Make, positions::Rows};
 
 use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, RequestSpec};
 use strassen::engine::EngineConfig;
 use strassen::exec::cuda_backend::CHANGE;
-use strassen::exec::graph::{OpGraph, OpKind, ValId};
+use strassen::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver};
+use strassen::exec::graph::{OpGraph, OpKind, ValId, WeightEncoding};
 use strassen::exec::{ExecInput, ExecOutputBinding};
 use strassen::prelude::*;
 use strassen::{Engine, HardwareBudget};
@@ -82,7 +83,7 @@ impl Chance {
 }
 
 /// The step's graph from inputs of these rows.
-fn step(c: &TransformerConfig, weights: &CheckpointWeightStore, clips: &[Rows]) -> (OpGraph, Vec<[HostTensor; 2]>) {
+fn step(c: &TransformerConfig, weights: &dyn WeightResolver, clips: &[Rows]) -> (OpGraph, Vec<[HostTensor; 2]>) {
     let f32s = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
     let mut inputs = vec![("picture's noise".to_owned(), f32s(&[1])), ("sound's noise".to_owned(), f32s(&[1]))];
     let mut tables = Vec::new();
@@ -108,6 +109,193 @@ fn step(c: &TransformerConfig, weights: &CheckpointWeightStore, clips: &[Rows]) 
 fn distance(ours: &[f32], theirs: &[f32]) -> f64 {
     let (off, all) = ours.iter().zip(theirs).fold((0.0, 0.0), |(off, all), (a, b)| (off + f64::from(a - b).powi(2), all + f64::from(*b).powi(2)));
     (off / all).sqrt() * 100.0
+}
+
+struct ByName(TransformerConfig, WeightEncoding);
+
+impl WeightResolver for ByName {
+    fn resolve(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+        let c = &self.0;
+        let (w, s, h, d, k, e) = (c.width, 4 * c.width, c.heads(), c.head_dim, c.kv_heads, &c.experts);
+        let (slice, all) = (c.experts_width() / e.heads, c.experts_width());
+        let flagship = c.make == Make::Flagship;
+        let plain = key.replace(".video", "").replace(".audio", "").replace(".text", "");
+        let channel = |key: &str| c.channels[if key.contains("video") { 0 } else if key.contains("audio") { 1 } else { 2 }];
+        let (half, f32s, int8) = (WeightEncoding::Bf16, WeightEncoding::F32, self.1);
+        let ends = |end: &str| plain.ends_with(end);
+        let (shape, encoding) = if key.starts_with("pre_adapter.") {
+            if key.ends_with("bias") { (vec![s], f32s) } else { (vec![s, channel(key)], f32s) }
+        } else if key.starts_with("post_adapter.final_linear") {
+            (vec![channel(key), s], f32s)
+        } else if key.starts_with("post_adapter.final_norm") {
+            (vec![s], f32s)
+        } else if key.starts_with("block.heads.") {
+            if ends("gate.weight") { (vec![e.count, slice], half) } else if ends("expert_bias") { (vec![e.count], f32s) } else if ends("down_proj.weight") { (vec![e.count, slice, e.hidden], int8) } else if ends("gate_proj.weight") || ends("up_proj.weight") { (vec![e.count, e.hidden, slice], int8) } else { return Err(AuthorError::MissingWeight { slot: slot.into(), key: key.into() }) }
+        } else if ends("merge_linear.weight") { (vec![w, all], half) }
+        else if ends("split_linear.weight") { (vec![all, w], half) }
+        else if plain.contains("mhc_phi_fused") { (vec![24, s], half) }
+        else if ends("mhc_norm.weight") && !flagship { (vec![s], f32s) }
+        else if plain.contains("mhc_alpha") && !flagship { (vec![1], f32s) }
+        else if plain.contains("mhc_bias_res") { (vec![4, 4], f32s) }
+        else if plain.contains("mhc_bias") { (vec![4], f32s) }
+        else if ends("sinks") { (vec![1, h], f32s) }
+        else if ends("q_norm.weight") || ends("k_norm.weight") { (vec![d], f32s) }
+        else if ends("pre_norm.weight") { (vec![w], f32s) }
+        else if ends("linear_qkv.weight") { (vec![(h + 2 * k) * d, w], half) }
+        else if ends("linear_g.weight") { (vec![h, w], half) }
+        else if ends("linear_proj.weight") { (vec![w, h * d], half) }
+        else if ends("up_gate_proj.weight") { (vec![2 * c.dense_hidden, w], half) }
+        else if ends("mlp.down_proj.weight") { (vec![w, c.dense_hidden], half) }
+        else if ends("expert_fc1.weight") { (vec![2 * e.shared_hidden, w], half) }
+        else if ends("expert_fc2.weight") { (vec![w, e.shared_hidden], half) }
+        else { return Err(AuthorError::MissingWeight { slot: slot.into(), key: key.into() }) };
+        WeightMeta::from_shape(shape, encoding)
+    }
+}
+
+/// The Flagship's sizes with made-up numbers: weights of one form share their bytes, so that 281 GB take about 2 of RAM.
+fn made_up(c: &TransformerConfig, graph_of: &dyn Fn(&dyn WeightResolver) -> OpGraph) -> CheckpointWeightStore {
+    struct Noted(ByName, std::cell::RefCell<BTreeMap<String, WeightMeta>>);
+    impl WeightResolver for Noted {
+        fn resolve(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+            let meta = self.0.resolve(slot, key)?;
+            self.1.borrow_mut().insert(key.into(), meta.clone());
+            Ok(meta)
+        }
+    }
+    let noted = Noted(ByName(c.clone(), WeightEncoding::W4a8), std::cell::RefCell::default());
+    graph_of(&noted);
+    let (store, chance) = (CheckpointWeightStore::new(), Chance::new());
+    let mut shared: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
+    let mut all = 0u64;
+    for (key, meta) in noted.1.borrow().iter() {
+        let shape = meta.shape.clone().unwrap();
+        let wide = *shape.last().unwrap() as f32;
+        let size = if shape.len() > 1 && !key.contains("bias") { wide.sqrt().recip() } else if key.contains("norm") { -1.0 } else { 0.01 };
+        let bytes = shared.entry(format!("{shape:?} {:?} {size}", meta.encoding)).or_insert_with(|| {
+            let count: usize = shape.iter().product();
+            Arc::new(match meta.encoding {
+                WeightEncoding::F32 if size < 0.0 => bytes(&vec![1.0; count]),
+                WeightEncoding::F32 => bytes(&floats(&chance.fill(count, DType::F32, 7)).iter().map(|n| n * size).collect::<Vec<_>>()),
+                WeightEncoding::Bf16 => floats(&chance.fill(count, DType::F32, 9)).iter().flat_map(|n| strassen::toolkit::diffusion::f32_to_bf16_bits(n * size).to_le_bytes()).collect(),
+                _ => {
+                    let mut all: Vec<u8> = (0..meta.bytes).map(|i| (mixed(i) >> 56) as u8).collect();
+                    for part in meta.encoding.quant_layout(&shape).unwrap().parts() {
+                        let at = part.offset as usize..(part.offset + part.bytes) as usize;
+                        match part.role {
+                            "scale" => all[at].copy_from_slice(&bytes(&vec![size / 4.0; part.bytes as usize / 4])),
+                            "codebook" => all[at].copy_from_slice(&bytes(&(0..16).map(|i| i as f32 - 8.0).collect::<Vec<_>>())),
+                            "group_scale" => all[at].fill(16),
+                            _ => {}
+                        }
+                    }
+                    all
+                }
+            })
+        });
+        all += bytes.len() as u64;
+        store.insert_shared("model", key, shape, meta.encoding, bytes).unwrap();
+    }
+    println!("MADE UP: {} weights, {:.1} GB, held in {:.1}", noted.1.borrow().len(), all as f64 / 1e9, shared.values().map(|b| b.len()).sum::<usize>() as f64 / 1e9);
+    store
+}
+
+fn main() {
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
+    let args: Vec<String> = std::env::args().collect();
+    let of = |name: &str| std::env::var(name).ok();
+    let sized = args[1] == "made-up";
+    let (c, weights) = if sized {
+        let c = TransformerConfig {
+            make: Make::Flagship, layers: 40, width: 6144, head_dim: 128, query_heads: Some(64), kv_heads: 8, channels: [48, 64, 5120], outer: 2, dense_hidden: 16384,
+            experts: Experts { heads: 16, count: 256, top_k: 8, hidden: 2048, shared_hidden: 2048, scale: 5.16, width: Some(8192) }, time_channels: 64,
+        };
+        let weights = Arc::new(made_up(&c, &|weights| step(&c, weights, &[Rows { picture: [2, 2, 2], sound: 4, text: 4 }]).0));
+        (c, weights)
+    } else {
+
+        (c, weights)
+    };
+    let flagship = c.make == Make::Flagship;
+        let plain = key.replace(".video", "").replace(".audio", "").replace(".text", "");
+        let channel = |key: &str| c.channels[if key.contains("video") { 0 } else if key.contains("audio") { 1 } else { 2 }];
+        let (half, f32s, int8) = (WeightEncoding::Bf16, WeightEncoding::F32, self.1);
+        let ends = |end: &str| plain.ends_with(end);
+        let (shape, encoding) = if key.starts_with("pre_adapter.") {
+            if key.ends_with("bias") { (vec![s], f32s) } else { (vec![s, channel(key)], f32s) }
+        } else if key.starts_with("post_adapter.final_linear") {
+            (vec![channel(key), s], f32s)
+        } else if key.starts_with("post_adapter.final_norm") {
+            (vec![s], f32s)
+        } else if key.starts_with("block.heads.") {
+            if ends("gate.weight") { (vec![e.count, slice], half) } else if ends("expert_bias") { (vec![e.count], f32s) } else if ends("down_proj.weight") { (vec![e.count, slice, e.hidden], int8) } else if ends("gate_proj.weight") || ends("up_proj.weight") { (vec![e.count, e.hidden, slice], int8) } else { return Err(AuthorError::MissingWeight { slot: slot.into(), key: key.into() }) }
+        } else if ends("merge_linear.weight") { (vec![w, all], half) }
+        else if ends("split_linear.weight") { (vec![all, w], half) }
+        else if plain.contains("mhc_phi_fused") { (vec![24, s], half) }
+        else if ends("mhc_norm.weight") && !flagship { (vec![s], f32s) }
+        else if plain.contains("mhc_alpha") && !flagship { (vec![1], f32s) }
+        else if plain.contains("mhc_bias_res") { (vec![4, 4], f32s) }
+        else if plain.contains("mhc_bias") { (vec![4], f32s) }
+        else if ends("sinks") { (vec![1, h], f32s) }
+        else if ends("q_norm.weight") || ends("k_norm.weight") { (vec![d], f32s) }
+        else if ends("pre_norm.weight") { (vec![w], f32s) }
+        else if ends("linear_qkv.weight") { (vec![(h + 2 * k) * d, w], half) }
+        else if ends("linear_g.weight") { (vec![h, w], half) }
+        else if ends("linear_proj.weight") { (vec![w, h * d], half) }
+        else if ends("up_gate_proj.weight") { (vec![2 * c.dense_hidden, w], half) }
+        else if ends("mlp.down_proj.weight") { (vec![w, c.dense_hidden], half) }
+        else if ends("expert_fc1.weight") { (vec![2 * e.shared_hidden, w], half) }
+        else if ends("expert_fc2.weight") { (vec![w, e.shared_hidden], half) }
+        else { return Err(AuthorError::MissingWeight { slot: slot.into(), key: key.into() }) };
+        WeightMeta::from_shape(shape, encoding)
+    }
+}
+
+/// The Flagship's sizes with made-up numbers: weights of one form share their bytes, so that 281 GB take about 2 of RAM.
+fn made_up(c: &TransformerConfig, graph_of: &dyn Fn(&dyn WeightResolver) -> OpGraph) -> CheckpointWeightStore {
+    struct Noted(ByName, std::cell::RefCell<BTreeMap<String, WeightMeta>>);
+    impl WeightResolver for Noted {
+        fn resolve(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+            let meta = self.0.resolve(slot, key)?;
+            self.1.borrow_mut().insert(key.into(), meta.clone());
+            Ok(meta)
+        }
+    }
+    let noted = Noted(ByName(c.clone(), WeightEncoding::W4a8), std::cell::RefCell::default());
+    graph_of(&noted);
+    let (store, chance) = (CheckpointWeightStore::new(), Chance::new());
+    let mut shared: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
+    let mut all = 0u64;
+    for (key, meta) in noted.1.borrow().iter() {
+        let shape = meta.shape.clone().unwrap();
+        let wide = *shape.last().unwrap() as f32;
+        let size = if shape.len() > 1 && !key.contains("bias") { wide.sqrt().recip() } else if key.contains("norm") { -1.0 } else { 0.01 };
+        let bytes = shared.entry(format!("{shape:?} {:?} {size}", meta.encoding)).or_insert_with(|| {
+            let count: usize = shape.iter().product();
+            Arc::new(match meta.encoding {
+                WeightEncoding::F32 if size < 0.0 => bytes(&vec![1.0; count]),
+                WeightEncoding::F32 => bytes(&floats(&chance.fill(count, DType::F32, 7)).iter().map(|n| n * size).collect::<Vec<_>>()),
+                WeightEncoding::Bf16 => floats(&chance.fill(count, DType::F32, 9)).iter().flat_map(|n| strassen::toolkit::diffusion::f32_to_bf16_bits(n * size).to_le_bytes()).collect(),
+                _ => {
+                    let mut all: Vec<u8> = (0..meta.bytes).map(|i| (mixed(i) >> 56) as u8).collect();
+                    for part in meta.encoding.quant_layout(&shape).unwrap().parts() {
+                        let at = part.offset as usize..(part.offset + part.bytes) as usize;
+                        match part.role {
+                            "scale" => all[at].copy_from_slice(&bytes(&vec![size / 4.0; part.bytes as usize / 4])),
+                            "codebook" => all[at].copy_from_slice(&bytes(&(0..16).map(|i| i as f32 - 8.0).collect::<Vec<_>>())),
+                            "group_scale" => all[at].fill(16),
+                            _ => {}
+                        }
+                    }
+                    all
+                }
+            })
+        });
+        all += bytes.len() as u64;
+        store.insert_shared("model", key, shape, meta.encoding, bytes).unwrap();
+    }
+    println!("MADE UP: {} weights, {:.1} GB, held in {:.1}", noted.1.borrow().len(), all as f64 / 1e9, shared.values().map(|b| b.len()).sum::<usize>() as f64 / 1e9);
+    store
 }
 
 fn main() {
@@ -140,7 +328,7 @@ fn main() {
         }
         None => (if flagship { vec![Rows { picture: [95, 32, 56], sound: 1293, text: 132 }] } else { vec![Rows { picture: [32, 32, 56], sound: 250, text: 1079 }, Rows { picture: [32, 32, 56], sound: 250, text: 429 }] }, Vec::new()),
     };
-    let (graph, tables) = step(&c, &weights, &clips);
+    let (graph, tables) = step(&c, weights.as_ref(), &clips);
     if feed.is_empty() {
         let chance = Chance::new();
         feed = graph.inputs.iter().map(|input| chance.fill(graph.value_desc(*input).unwrap().numel().unwrap(), DType::F32, u64::from(input.0))).collect();
