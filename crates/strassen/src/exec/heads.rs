@@ -23,7 +23,7 @@ thread_local! {
 }
 
 pub(super) fn fewest_rows() -> usize {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(rows) = CUT_FROM.get() {
         return rows;
     }
