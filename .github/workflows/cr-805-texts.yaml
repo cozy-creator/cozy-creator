@@ -13,6 +13,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { cache-on-failure: true }
-      - run: set -e; cargo build --release -p magi-2 -p strassen-kernels --features magi-2/cuda,strassen-kernels/dev-unpinned-kernels --example words --example real; cargo build --release -p tensorfs-tools --bin tfs; mkdir -p out; cp target/release/examples/{words,real} target/release/tfs out/
+      - run: set -e; cargo build --release -p tensorfs-tools --features import --bin tfs --example join; mkdir -p out; cp target/release/examples/join out/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: texts, path: out }
+        with: { name: join, path: out }
