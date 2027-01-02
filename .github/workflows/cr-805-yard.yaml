@@ -23,18 +23,13 @@ jobs:
         with: { name: yard, path: "/tmp/yard/*.*" }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { cache-on-failure: true }
-      - name: the generated files
-        run: |
-          sh scripts/codegen.sh --write 2>&1 | tail -30; git diff > /tmp/generated.patch; wc -l /tmp/generated.patch
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: generated, path: /tmp/generated.patch }
       - name: tests
         run: |
-          set -o pipefail; cargo test -p magi-2 -p tensorfs-tools --lib magi 2>&1 | grep -E '^error|^warning: unused|^test |panicked|result|left|right' -A9 | head -120
+          set -o pipefail; { cargo test -p magi-2 --lib; cargo test -p tensorfs-tools --lib magi; cargo test -p strassen --lib -- encode_text text_encode; } 2>&1 | grep -E '^error|^warning: unused|^test |panicked|result|left|right' -A9 | head -120
       - name: ours beside the maker's
         if: success() || failure()
         run: |
           cargo build --release -p magi-2 --example yard 2>&1 | grep -A14 -E '^error' | head -80; cargo build --release -p tensorfs-tools --bin tfs 2>&1 | grep -A14 -E '^error' | head
-          MAGI2_FLAGSHIP_UPSTREAM=/tmp/up /tmp/v/bin/python yard/toy.py /tmp/t | tail -2; mkdir -p /tmp/m/transformer /tmp/m/audio_vae; cp /tmp/t/weights/model.safetensors /tmp/m/transformer/; cp /tmp/yard/ear/model.safetensors /tmp/m/audio_vae/
+          MAGI2_FLAGSHIP_UPSTREAM=/tmp/up /tmp/v/bin/python yard/toy.py /tmp/t | tail -2; mkdir -p /tmp/m/transformer /tmp/m/audio_vae; cp /tmp/t/weights/model.safetensors /tmp/m/transformer/; cp /tmp/yard/ear/model.safetensors /tmp/m/audio_vae/; echo '{"_class_name": "Magi2Pipeline", "transformer": ["magi_2", "Transformer"], "audio_vae": ["magi_2", "AudioVAE"]}' > /tmp/m/model_index.json
           export HOME=/tmp/h; mkdir -p /tmp/h; target/release/tfs import /tmp/m --name local/toy 2>&1 | tail -6; target/release/tfs inspect local/toy 2>&1 | head -40
-          target/release/examples/yard /tmp/yard /tmp/qwen "$(dirname "$(find /tmp/h -type d -name refs | head -1)")" local/toy
+          target/release/examples/yard /tmp/yard /tmp/qwen "$(dirname "$(find /tmp/h -type d -name refs | head -1)")" local/toy /tmp/t/steps.safetensors

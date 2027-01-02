@@ -13,5 +13,5 @@ pub mod positions;
 pub mod sound;
 
 pub use config::{Experts, TransformerConfig};
-pub use flagship::BEFORE;
+pub use flagship::{BEFORE, denoised};
 pub use package::{of_flagship, package};

@@ -73,3 +73,12 @@ save_file({"video_latent": lat, "audio_latent": aud, "prompt_embeds": txt.float(
 save_file({"cond_video": v.float().contiguous(), "cond_audio": au.float().contiguous()}, str(a.out / "original.safetensors"))
 save_file(inside, str(a.out / "inside.safetensors"))
 print("video std", v.std().item(), "audio std", au.std().item(), "MB", sum(x.nbytes for x in sd.values()) >> 20); print([k for k in sd if "layers.1." in k or "layers" not in k])
+
+# All steps by the maker's own loop, from a seed's noise.
+if not IN32:
+    from inference.pipeline.pipeline import denoise, sample_noise
+    grid, audio = (3, 4, 6), 16
+    seq = Sequence(DataProxyConfig(**cfg["evaluation_config"]["data_proxy_config"]), grid=grid, fps=12.5, stride=4, audio_len=audio, text=txt, refs=References(), device=torch.device("cpu"))
+    v, s = sample_noise((1, 48, *grid), seed=42, stream="base_video", device="cpu")[0], sample_noise((1, audio, 64), seed=42, stream="base_audio", device="cpu")[0]
+    with torch.no_grad(): v, s = denoise(m, seq, video=v, audio=s, first_frame=None, steps=16, video_shift=7.0, audio_shift=3.0)
+    save_file({"text": txt.float().contiguous(), "video": v.float().contiguous(), "audio": s.float().contiguous()}, str(a.out / "steps.safetensors")); print("all steps, spread", v.std().item(), s.std().item())

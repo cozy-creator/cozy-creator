@@ -64,7 +64,7 @@ pub(crate) fn noise(seed: u64, stream: &str, count: usize) -> Vec<f32> {
 }
 
 /// Picture, then sound, row after row.
-async fn denoised<'r>(req: &mut Request<'r>, clip: Rows, words: Tensor<'r>, seed: u64) -> Result<Vec<f32>> {
+pub async fn denoised<'r>(req: &mut Request<'r>, clip: Rows, words: Tensor<'r>, seed: u64) -> Result<Vec<f32>> {
     let c: TransformerConfig = req.config(TRANSFORMER)?;
     let [pictures, sounds, _] = clip.by_kind();
     let (of_picture, of_sound) = (pictures * c.channels[0], sounds * c.channels[1]);

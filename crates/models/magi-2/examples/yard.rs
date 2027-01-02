@@ -2,8 +2,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use std::future::{Future, IntoFuture};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
 use magi_2::{positions::Rows, sound};
-use strassen::author::CheckpointWeightStore;
+use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, RequestSpec};
 use strassen::exec::kernels::ExecTarget;
 use strassen::exec::planner::compile_plan_ladder;
 use strassen::exec::{LiveExecBackend, execute_plan};
@@ -21,6 +26,16 @@ fn read(path: &std::path::Path) -> Held {
         let at = part(&v["data_offsets"]);
         (k.clone(), (part(&v["shape"]), all[8 + n + at[0]..8 + n + at[1]].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()))
     }).collect()
+}
+
+fn block_on<F: IntoFuture>(future: F) -> F::Output {
+    let mut future = pin!(future.into_future());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return value;
+        }
+        std::thread::yield_now();
+    }
 }
 
 fn off(a: &[f32], b: &[f32]) -> f64 {
@@ -92,4 +107,28 @@ fn main() {
     let columns: Vec<f32> = (0..64).flat_map(|c| (0..count).map(move |r| (r, c))).map(|(r, c)| before[r * 64 + c]).collect();
     let graph = Ops::record_multi(&[("latents", f32s(&[1, 64, count]))], weights.as_ref(), |ops, x| Ok(vec![sound::FLAGSHIP.decode(ops, x[0])?])).unwrap();
     println!("SOUND itself: {:.4} % off", off(&run(graph, vec![columns]), &yard["sound"].1));
+
+    // All sixteen steps as the package takes them, and the sound behind them as the package hears it, beside the maker's own loop.
+    let Some(steps) = args.get(5) else { return };
+    let maker = read(std::path::Path::new(steps));
+    let component = checkpoint.component("transformer").unwrap();
+    let transformer = Arc::new(CheckpointWeightStore::from_checkpoint("transformer", Arc::clone(&checkpoint), "transformer").unwrap());
+    let budget = HardwareBudget { usable_vram_bytes: 1 << 34, vram_cap_bytes: None, steps: 16 };
+    let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), RequestSpec::new(1, OperationId::new("magi-2", "steps"), budget));
+    session.rebind_weights(Arc::clone(&transformer));
+    let config = serde_json::to_value(&component.config).unwrap();
+    let mut host = SessionRequestHost::new(&mut session).with_resolver(transformer.as_ref()).with_slot_config_json("transformer", config);
+    let text = &maker["text"];
+    let clip = Rows { picture: [3, 4, 6], sound: 16, text: 0 };
+    let began = std::time::Instant::now();
+    let made = with_request(&mut host, |req| {
+        block_on(async {
+            let words = req.import(HostTensor::from_f32_as(&text.1, vec![1, text.0[0], text.0[1]], DType::Bf16)?).await?;
+            magi_2::denoised(req, clip, words, 42).await
+        })
+    })
+    .unwrap();
+    let (picture, sound) = made.split_at(3 * 4 * 6 * 48);
+    let columns = |rows: &[f32], width: usize| -> Vec<f32> { (0..width).flat_map(|c| rows[c..].iter().step_by(width).copied().collect::<Vec<_>>()).collect() };
+    println!("STEPS all 16 in {:.0} s: picture {:.3} %, sound {:.3} % off", began.elapsed().as_secs_f32(), off(&columns(picture, 48), &maker["video"].1), off(sound, &maker["audio"].1));
 }
