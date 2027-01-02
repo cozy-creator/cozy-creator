@@ -698,7 +698,9 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     let shape = asked.aspect_ratio.clone().map(Value::from).or_else(|| held?.get("aspect_ratio").filter(|shape| !shape.is_null()).cloned());
     let (shots, changes, mut notes) = meant(api, folder, read, asked, &timeline);
     let mut new: Vec<String> = vec![];
-    for name in shots.iter().filter(|shot| held_as(written, &shot.shot).is_none()).map(|shot| as_name(&shot.shot)) {
+    // A new film takes every shot. From one that's there, somebody may have taken a shot out: that one comes back by put_in alone.
+    for (shot, there) in shots.iter().map(|shot| (shot, held_as(written, &shot.shot))).filter(|(_, there)| held.is_none() || there.is_none()) {
+        let name = there.map_or_else(|| as_name(&shot.shot), |held| held.name.clone());
         if !new.iter().any(|one| name_key(one) == name_key(&name)) { new.push(name) }
     }
     let places = arranged(written, &before, new, &changes, &mut notes);
@@ -927,7 +929,10 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     // Once they're made to fit, a second or two in a minute isn't worth another call.
     let near = |want: f64| if fit == 1.0 && asked.length_s.is_some() { NEAR_S } else { NEAR_S.max(want * 0.03) };
     let length = known.map(|frames| frames as f64 / fps);
-    if let (Some(want), Some(length)) = (asked.meant_s, length)
+    if after.is_empty() {
+        let out = set.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        notes.push(if out.is_empty() { format!("{timeline} shows no clip.") } else { format!("{timeline} shows no clip, so none of these: {out}. put_in shows them.") });
+    } else if let (Some(want), Some(length)) = (asked.meant_s, length)
         && (length - want).abs() > near(want)
     {
         // Models can't add up: nearly right, the shots of this call are made to fit, each by the same part.
@@ -1066,6 +1071,8 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     }
     let Draft { name, nodes, made, changed, put_in, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
+    let has = |name: &str, full: &str| read.written.get(name).and_then(|held| held.get(format::ENHANCED)?.as_object()).is_some_and(|all| all.values().any(|held| held.get("prompt").and_then(Value::as_str) == Some(full.trim())));
+    let in_full: Vec<String> = expanded.iter().filter(|(name, _, full)| !has(name, full)).map(|(name, ..)| name_key(name)).collect();
     drop(read);
     let worked = apply::worked(api, project, &Apply { nodes, ..Apply::default() }).await?;
     let answer = &worked.answer;
@@ -1077,7 +1084,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     }
     // One that was named and is as it was isn't said to have changed.
     let same = |name: &String| answer.nodes.iter().any(|node| node.did == "unchanged" && name_key(&node.name) == name_key(name));
-    let changed: Vec<String> = changed.into_iter().filter(|name| !same(name)).collect();
+    let changed: Vec<String> = changed.into_iter().filter(|name| !same(name) || in_full.contains(&name_key(name))).collect();
     let mut notes: Vec<String> = [&answer.warnings, &answer.notes, &answer.kept].into_iter().flatten().map(|said| format!("{}: {}", said.path, said.message)).collect();
     notes.extend(told_too);
     let list = |names: &[String]| history::listing(&names.iter().map(String::as_str).collect::<Vec<_>>());
