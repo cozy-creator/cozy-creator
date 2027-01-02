@@ -542,6 +542,14 @@ const fn ggml_linear(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
     KernelRow { effects, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend(kernel_id, OpTag::Linear, EncodingMatch::Exact(w)) }
 }
 
+/// The same product with its inputs as they are ([`OpGraph::keep_inputs_whole`](super::graph::OpGraph::keep_inputs_whole)): the weights are unpacked first.
+/// It comes after ggml's own, so only a node that forbids rounding takes it.
+#[rustfmt::skip]
+const fn whole_linear(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
+    let effects = PrecisionEffects { weight_fidelity: w.fidelity(), ..EXACT };
+    KernelRow { activation: BF16_F32, effects, workspace: WorkspaceRule::Prepared { query: "whole_linear_workspace_bytes" }, priority: 20, ..backend(kernel_id, OpTag::Linear, EncodingMatch::Exact(w)) }
+}
+
 #[rustfmt::skip]
 const fn ggml_moe(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
     let effects = quant_linear(OperandQuant::Int8, w.fidelity(), Accumulation::F32);
@@ -580,7 +588,12 @@ pub(crate) fn ggml_kernel(kernel_id: &str) -> Option<(WeightEncoding, OpTag)> {
     Some((*encoding, op))
 }
 
-/// Whether `kernel_id` is a CUDA linear over a ggml weight.
+/// The encoding of a linear over a ggml weight that leaves its inputs as they are.
+pub(crate) fn whole_linear_kernel(kernel_id: &str) -> Option<WeightEncoding> {
+    ggml_kernel(kernel_id.strip_suffix("_whole")?).map(|(encoding, _)| encoding)
+}
+
+/// Whether `kernel_id` is a CUDA linear over a ggml weight that rounds its inputs to 8 bits.
 pub(crate) fn is_cuda_ggml_linear_kernel(kernel_id: &str) -> bool {
     matches!(ggml_kernel(kernel_id), Some((_, OpTag::Linear)))
 }
@@ -615,6 +628,14 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     ggml_linear("cuda_backend::ggml_q4k_linear", WeightEncoding::GgmlQ4K),
     ggml_linear("cuda_backend::ggml_q5k_linear", WeightEncoding::GgmlQ5K),
     ggml_linear("cuda_backend::ggml_q6k_linear", WeightEncoding::GgmlQ6K),
+    whole_linear("cuda_backend::ggml_q8_0_linear_whole", WeightEncoding::GgmlQ8_0),
+    whole_linear("cuda_backend::ggml_q4_0_linear_whole", WeightEncoding::GgmlQ4_0),
+    whole_linear("cuda_backend::ggml_q4_1_linear_whole", WeightEncoding::GgmlQ4_1),
+    whole_linear("cuda_backend::ggml_q5_0_linear_whole", WeightEncoding::GgmlQ5_0),
+    whole_linear("cuda_backend::ggml_q5_1_linear_whole", WeightEncoding::GgmlQ5_1),
+    whole_linear("cuda_backend::ggml_q4k_linear_whole", WeightEncoding::GgmlQ4K),
+    whole_linear("cuda_backend::ggml_q5k_linear_whole", WeightEncoding::GgmlQ5K),
+    whole_linear("cuda_backend::ggml_q6k_linear_whole", WeightEncoding::GgmlQ6K),
     // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
     // The CUDA backend launches the FA2 kernels at head_dim 128 only (MHA); other head dims <= 256
     // and native GQA (`heads % kv_heads == 0`) route to cuDNN; single-head `head_dim > 256`
@@ -1307,6 +1328,9 @@ mod tests {
                     found.remove(at.unwrap_or_else(|| panic!("no row {name}")));
                 }
             }
+            let whole = format!("cuda_backend::{encoding}_linear_whole");
+            assert_eq!((ggml_kernel(&whole), whole_linear_kernel(&whole)), (None, Some(encoding)));
+            found.retain(|row| *row != (whole.as_str(), OpTag::Linear));
             assert!(found.is_empty(), "{found:?}");
         }
         assert_eq!(ggml_kernel("cuda_backend::modulate_linear"), None);
