@@ -3682,6 +3682,14 @@ mod tests {
         let (prompt, lost) = told(&format!("subject_definitions:\n<Subject 1> is the gardener in <Plate>.\n<Subject 2> is <Alice>.\n<Subject 3> is <Bob>.\n\n{scene}"));
         assert_eq!(prompt.split_once("\n\n").unwrap().0, format!("subject_definitions:\n{}\n{}\n<Subject 1> is the gardener in <Plate>.", sheets(2, alice), sheets(3, bob)));
         assert!(!lost);
+        // Whom it names nowhere gets a line of their own, as every picture does, and the text goes as it's written.
+        let yard = "summary:\n[reference generation] <Subject 1> lies empty.\n\ndetailed_description:\n[Shot 1] Wind in <Subject 1>.";
+        let (prompt, lost) = told(&format!("subject_definitions:\n<Subject 1> is the yard in <Plate>.\n\n{yard}"));
+        assert_eq!(prompt, format!("subject_definitions:\n{}\n{}\n<Subject 1> is the yard in <Plate>.\n\n{yard}", sheets(2, alice), sheets(3, bob)));
+        assert!(!lost);
+        let (prompt, lost) = told(&format!("subject_definitions:\n<Subject 1> is <Bob>.\n\n{yard}"));
+        assert_eq!(prompt, format!("subject_definitions:\n{}\n{}\n\n{yard}", sheets(1, bob), sheets(2, alice)));
+        assert!(!lost);
         // Where it isn't clear who is who, the person's own words are sent, and that's said.
         for unclear in ["Two people in a park", "subject_definitions:\n<Subject 1> is <Alice> beside <Bob>.\n\nsummary:\n<Subject 1> waves in a park.", "subject_definitions:\n<Subject 1> is <Alice>.\n<Subject 1> is <Bob>.\n\nsummary:\n<Subject 1> waves in a park."] {
             let (prompt, lost) = told(unclear);

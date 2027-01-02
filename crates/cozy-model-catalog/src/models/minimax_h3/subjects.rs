@@ -71,7 +71,33 @@ fn of_something_else<'a>(line: &str, mut pictures: impl Iterator<Item = &'a Stri
 /// The number a rewrite's own `subject_definitions:` give each person, told by the pictures (`people[i]`) its line names. The scene is
 /// told with these numbers, in whatever order the rewriter chose. `None` unless everybody has one of their own.
 pub fn numbers(text: &str, people: &[Vec<String>]) -> Option<Vec<usize>> {
-    let (definitions, _) = split_first_section(text.trim().strip_prefix("subject_definitions:")?);
+    defined(split_first_section(text.trim().strip_prefix("subject_definitions:")?).0, people)?.0.into_iter().collect()
+}
+
+/// As `numbers`, and whoever a text in sections names nowhere gets the next free one. `None` where it speaks of a subject that it
+/// doesn't say who it is: that may be them.
+pub fn numbers_for_all(text: &str, people: &[Vec<String>]) -> Option<Vec<usize>> {
+    let text = text.trim();
+    let definitions = match text.strip_prefix("subject_definitions:") {
+        Some(body) => split_first_section(body).0,
+        None => SECTION_HEADERS.iter().any(|header| text.starts_with(header)).then_some("")?,
+    };
+    let (mut numbers, others) = defined(definitions, people)?;
+    let unclear = people.iter().zip(&numbers).any(|(pictures, n)| n.is_none() && pictures.iter().any(|picture| text.contains(picture.as_str())))
+        || subjects_in(text).any(|n| !numbers.contains(&Some(n)) && !others.contains(&n));
+    if unclear && numbers.contains(&None) {
+        return None;
+    }
+    let mut last = subjects_in(text).max().unwrap_or_default();
+    for n in numbers.iter_mut().filter(|n| n.is_none()) {
+        last += 1;
+        *n = Some(last);
+    }
+    numbers.into_iter().collect()
+}
+
+/// The number that `definitions` give each person, if any, and those of others who have a picture. `None` if it isn't clear who is who.
+fn defined(definitions: &str, people: &[Vec<String>]) -> Option<(Vec<Option<usize>>, Vec<usize>)> {
     let mut numbers = vec![None; people.len()];
     let mut others = Vec::new();
     for line in definitions.lines().map(unmarked).filter(|line| !of_something_else(line, people.iter().flatten())) {
@@ -92,9 +118,8 @@ pub fn numbers(text: &str, people: &[Vec<String>]) -> Option<Vec<usize>> {
         }
         numbers[person] = Some(n);
     }
-    let numbers = numbers.into_iter().collect::<Option<Vec<_>>>()?;
-    let own = numbers.iter().enumerate().all(|(i, n)| !numbers[..i].contains(n) && !others.contains(n));
-    own.then_some(numbers)
+    let own = numbers.iter().enumerate().all(|(i, n)| n.is_none_or(|own| !numbers[..i].contains(n) && !others.contains(&own)));
+    own.then_some((numbers, others))
 }
 
 pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
@@ -141,15 +166,7 @@ pub fn render_with_pictures(
             }
         }
         suffix
-    } else if [
-        "summary:",
-        "retention_analysis:",
-        "detailed_description:",
-        "integrated_multimodal_description:",
-    ]
-    .iter()
-    .any(|h| text.starts_with(h))
-    {
+    } else if SECTION_HEADERS.iter().any(|h| text.starts_with(h)) {
         format!("\n\n{text}")
     } else {
         let keep = definitions
@@ -237,6 +254,23 @@ mod tests {
             assert_eq!(told(unclear), None, "{unclear}");
         }
         assert_eq!(numbers("Two people in a park", &people), None);
+    }
+
+    #[test]
+    fn whoever_a_text_names_nowhere_gets_the_next_number() {
+        let people = [vec!["<Picture 1>".to_owned(), "<Picture 2>".to_owned()], vec!["<Picture 3>".to_owned()]];
+        let told = |text: &str| numbers_for_all(text, &people);
+        assert_eq!(told("subject_definitions:\n<Subject 1> is the yard in <Yard>.\n<Subject 3> from <Picture 3>\n\nsummary:\n<Subject 3> waves in <Subject 1>."), Some(vec![4, 3]));
+        assert_eq!(told("summary:\nAn empty yard."), Some(vec![1, 2]));
+        for unclear in [
+            "Two people in a park",
+            "subject_definitions:\n<Subject 1> is a woman in a red coat.\n<Subject 2> from <Picture 3>\n\nsummary:\nWave.",
+            "subject_definitions:\n<Subject 2> from <Picture 3>\n\nsummary:\n<Subject 1> waves.",
+            "subject_definitions:\n<Subject 1> from <Picture 3>\n\nsummary:\nThe woman in <Picture 1> waves.",
+            "subject_definitions:\n<Subject 1> from <Picture 1> and <Picture 3>\n\nsummary:\nWave.",
+        ] {
+            assert_eq!(told(unclear), None, "{unclear}");
+        }
     }
 
     #[test]

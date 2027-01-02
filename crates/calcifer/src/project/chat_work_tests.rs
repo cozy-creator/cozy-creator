@@ -3337,11 +3337,11 @@ fn a_shot_says_how_it_follows() {
         let on = |words: &str| ("plan_timeline", json!({"name": "Early", "shots": [made("Onward", words, json!({"follows": "goes_on", "after": "Gate", "picture": "shot_2"}))]}));
         chat.does("Onward", &[on("She walks on."), on("<pickup:Gate> She walks on, slowly.")]).await;
         assert_eq!(chat.field("Onward", "prompt"), "<last-frame:shot_2> <pickup:Gate> She walks on, slowly.");
-        // Its picture given again leaves no hole where the words name it, and whom only the short words name is said.
+        // Its picture given again leaves no hole where the words name it. A full text needn't name all that the short words do: its model gets those too.
         let gate = |more: Value| ("plan_timeline", json!({"name": "Early", "shots": [made("Arch", "She walks through <shot_2>, slowly.", more)]}));
         let twice = chat.does("Through the arch", &[gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_2"})), gate(json!({"picture": "shot_1", "expanded": "summary:\n[video continuation] She walks."}))]).await;
         assert_eq!(chat.field("Arch", "prompt"), "<first-frame:shot_1> She walks through <shot_2>, slowly.");
-        assert!(twice[2].output.contains("Arch's `expanded` doesn't name <shot_2>") && twice[2].output.contains("Arch begins on shot_1, but its `expanded` says that the take goes on"), "{twice:?}");
+        assert!(!twice[2].output.contains("doesn't name") && twice[2].output.contains("Arch begins on shot_1, but its `expanded` says that the take goes on"), "{twice:?}");
         assert!(met[1].output.contains("Back: begins on <shot_2>, where a shot before ends"), "{met:?}");
         assert_eq!(full(&chat, "Back").as_deref(), Some("summary:\nShe turns away."));
         chat.edits("shot_2", json!({"fields": {"prompt": "A table without glasses."}})).await;
