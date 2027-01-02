@@ -20,7 +20,7 @@ const MAX_WORDS: u32 = 16_384;
 const READ_AFTER: u32 = 61;
 /// What stands before the prompt in the message to Qwen3.5, word for word: another text or a translation gives other features. The tokenizer
 /// reads the line break apart.
-const BEFORE: [&str; 2] = [
+pub const BEFORE: [&str; 2] = [
     "<|im_start|>user\n以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\naudio_N 是各模态内的槽位编号。同一行两个编号指同一个参考槽位。\n请结合参考素材理解后面的 User Prompt。\n\nUser Prompt:",
     "\n",
 ];
