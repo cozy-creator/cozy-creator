@@ -47,6 +47,9 @@ async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<V
     req.stage("denoising");
     let made = denoised(req, clip, &words, seed).await?;
     drop(words);
+    // On the check branch only: the latents, picture then sound, as rows.
+    let name = (0..).map(|n| std::env::temp_dir().join(format!("magi-2-latents-{n}.f32"))).find(|name| !name.exists()).unwrap();
+    std::fs::write(name, made.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(wrong)?;
     req.stage("decoding");
     let (picture, sound) = made.split_at(clip.by_kind()[0] * picture::CHANNELS);
     let sound = heard(req, clip, sound).await?;
