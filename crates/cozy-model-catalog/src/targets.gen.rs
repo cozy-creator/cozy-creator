@@ -29,6 +29,8 @@ pub const ALL_TARGETS: &[&str] = &[
     "ideogram-4-6/image",
     "ideogram-4-6/quantize",
     "ltx-2.5/generate",
+    "magi-2-preview/generate",
+    "magi-2/generate",
     "minimax-h3-image/generate",
     "minimax-h3-image/quantize",
     "minimax-h3/edit",
@@ -165,6 +167,18 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
     TargetSpec {
         target: "ltx-2.5/generate",
         package: "ltx-2.5",
+        function: "generate",
+        internal: false,
+    },
+    TargetSpec {
+        target: "magi-2-preview/generate",
+        package: "magi-2-preview",
+        function: "generate",
+        internal: false,
+    },
+    TargetSpec {
+        target: "magi-2/generate",
+        package: "magi-2",
         function: "generate",
         internal: false,
     },
@@ -456,6 +470,18 @@ pub mod ideogram_4_6 {
 pub mod ltx_2_5 {
     pub const PACKAGE: &str = "ltx-2.5";
     pub const GENERATE: &str = "ltx-2.5/generate";
+}
+
+/// Canonical endpoint targets for `_/magi-2`.
+pub mod magi_2 {
+    pub const PACKAGE: &str = "magi-2";
+    pub const GENERATE: &str = "magi-2/generate";
+}
+
+/// Canonical endpoint targets for `_/magi-2-preview`.
+pub mod magi_2_preview {
+    pub const PACKAGE: &str = "magi-2-preview";
+    pub const GENERATE: &str = "magi-2-preview/generate";
 }
 
 /// Canonical endpoint targets for `_/minimax-h3`.

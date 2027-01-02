@@ -156,6 +156,8 @@ const OURS: &[(&str, Option<&str>, ModelKind)] = &[
     ("qwen/qwen-image-2.1@0.1.0", Some("qwen-image-2"), ModelKind::Base),
     ("qwen/qwen3-vl-8b-instruct@0.1.1", Some("qwen3-vl-8b"), ModelKind::Base),
     ("qwen/qwen3.5-9b@0.2.2", None, ModelKind::Base),
+    ("sand-ai/magi-2@0.1.0", Some("magi-2"), ModelKind::Base),
+    ("sand-ai/magi-2-preview@0.1.0", Some("magi-2-preview"), ModelKind::Base),
     ("zhengpeng7/birefnet@0.1.0", Some("birefnet"), ModelKind::Base),
 ];
 

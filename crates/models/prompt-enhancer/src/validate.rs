@@ -350,7 +350,8 @@ fn is_tag_like(raw_inner: &str) -> bool {
     !raw_inner.contains([';', ',', '?', '!', '"', '\''])
 }
 
-fn is_h3_subject_tag(inner: &str) -> bool {
+/// `what` and a number, as H3's `<Subject 1>` and MAGI-2's `<object 1>`.
+fn is_numbered(inner: &str, what: &str) -> bool {
     let mut parts = inner.split_ascii_whitespace();
     let Some(head) = parts.next() else {
         return false;
@@ -359,7 +360,7 @@ fn is_h3_subject_tag(inner: &str) -> bool {
         return false;
     };
     parts.next().is_none()
-        && head.eq_ignore_ascii_case("subject")
+        && head.eq_ignore_ascii_case(what)
         && !num.is_empty()
         && num.bytes().all(|b| b.is_ascii_digit())
         && num.parse::<usize>().is_ok_and(|n| n >= 1)
@@ -477,7 +478,9 @@ pub fn validate_semantic_tags_and_slots(
         .split('/')
         .next()
         .unwrap_or("");
-    let allow_subject_tag = form == PromptForm::H3Sections
+    // MAGI-2's captions number whom and what they name.
+    let of_captions = matches!(form, PromptForm::Json { keys: ["global_layer", ..], .. });
+    let allow_subject_tag = form == PromptForm::H3Sections || of_captions
         || matches!(short_pkg, "minimax-h3" | "minimax-h3-image");
     let allow_dialogue_tag = form == PromptForm::H3Sections || short_pkg == "minimax-h3";
 
@@ -514,7 +517,8 @@ pub fn validate_semantic_tags_and_slots(
                 continue;
             }
             if (allow_dialogue_tag && is_h3_dialogue_tag(raw_inner))
-                || (allow_subject_tag && is_h3_subject_tag(raw_inner))
+                || (allow_subject_tag && is_numbered(raw_inner, "subject"))
+                || (of_captions && is_numbered(raw_inner, "object"))
             {
                 continue;
             }

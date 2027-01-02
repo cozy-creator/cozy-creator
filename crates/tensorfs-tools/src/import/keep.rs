@@ -1,6 +1,7 @@
 //! An import decides each plain F32 tensor's width per component, from that component's own stored weights:
 //! - A component whose weights are mostly BF16 stores its stray F32 tensors as BF16, unless the class it loads into
 //!   keeps them at F32 by its own published rule.
+//! - MAGI-2's transformer keeps its F32 as stored, as its maker's code loads each weight in the width that the file has (`magi_2`).
 //! - Any other component keeps its F32 as stored: a component stored in F32 is one its authors load in F32, and
 //!   narrowing F32 to F16 can overflow.
 //!
@@ -143,6 +144,7 @@ pub(crate) fn narrow(planned: &mut [Planned], components: &[Folder]) -> Option<S
         return None;
     }
     let classes: BTreeMap<&str, &ClassRef> = components.iter().map(|c| (c.name.as_str(), &c.class)).collect();
+    let magi_2: Vec<String> = planned.iter().filter(|p| [super::magi_2::MARK, super::magi_2::FLAGSHIP_MARK].contains(&p.key.as_str())).map(|p| p.component.clone()).collect();
     let mut done: BTreeMap<String, Done> = BTreeMap::new();
     for p in planned.iter_mut().filter(|p| p.dtype == Dtype::F32 && p.encoding.is_none()) {
         let entry = done.entry(p.component.clone()).or_default();
@@ -151,7 +153,7 @@ pub(crate) fn narrow(planned: &mut [Planned], components: &[Folder]) -> Option<S
             continue;
         }
         let bytes = 4 * p.shape.iter().product::<u64>();
-        match classes.get(p.component.as_str()).and_then(|c| kept(c, &p.key)) {
+        match classes.get(p.component.as_str()).and_then(|c| if magi_2.contains(&p.component) { Some(true) } else { kept(c, &p.key) }) {
             None => entry.unknown += 1,
             Some(true) => entry.ruled += 1,
             Some(false) if p.narrow(&Dtype::BF16) => {
@@ -195,6 +197,30 @@ mod tests {
 
     fn cls(library: &str, name: &str) -> ClassRef {
         ClassRef::new(library, "", name)
+    }
+
+    #[test]
+    fn magi_2_keeps_the_width_its_maker_stored() {
+        use super::super::engine::{PlannedPart, Reading, Runs};
+        let plan = |key: &str, dtype: Dtype, numel: u64| Planned {
+            component: "transformer".into(),
+            key: key.into(),
+            dtype: dtype.clone(),
+            shape: vec![numel],
+            encoding: None,
+            parts: vec![PlannedPart {
+                role: String::new(),
+                dtype: dtype.clone(),
+                shape: vec![numel],
+                read: Reading { file: 0, start: 0, len: 4 * numel, unit: 4, runs: Runs::contiguous(numel), source: dtype, cast: None, inline: None, derive: None },
+            }],
+        };
+        let folder = Folder { name: "transformer".into(), class: cls("diffusers", "Transformer"), ..Folder::default() };
+        for (mark, width) in [(super::super::magi_2::MARK, Dtype::F32), ("something.else", Dtype::BF16)] {
+            let mut planned = [plan("block.layers.0.attention.linear_qkv.video.weight", Dtype::BF16, 64), plan("pre_adapter.video_embedder.weight", Dtype::F32, 8), plan(mark, Dtype::F32, 8)];
+            narrow(&mut planned, std::slice::from_ref(&folder));
+            assert_eq!(planned[1].dtype, width, "{mark}");
+        }
     }
 
     #[test]

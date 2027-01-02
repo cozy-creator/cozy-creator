@@ -33,6 +33,8 @@ pub const ALL_TARGETS: &[&str] = &[
     "ideogram-4-6/image",
     "ideogram-4-6/quantize",
     "ltx-2.5/generate",
+    "magi-2-preview/generate",
+    "magi-2/generate",
     "minimax-h3-image/generate",
     "minimax-h3-image/quantize",
     "minimax-h3/edit",
@@ -111,6 +113,16 @@ pub mod targets {
     pub mod ltx_2_5 {
         pub const PACKAGE: &str = "ltx-2.5";
         pub const GENERATE: &str = "ltx-2.5/generate";
+    }
+    /// Canonical endpoint targets for `_/magi-2`.
+    pub mod magi_2 {
+        pub const PACKAGE: &str = "magi-2";
+        pub const GENERATE: &str = "magi-2/generate";
+    }
+    /// Canonical endpoint targets for `_/magi-2-preview`.
+    pub mod magi_2_preview {
+        pub const PACKAGE: &str = "magi-2-preview";
+        pub const GENERATE: &str = "magi-2-preview/generate";
     }
     /// Canonical endpoint targets for `_/minimax-h3`.
     pub mod minimax_h3 {
@@ -592,6 +604,40 @@ pub struct Ltx25GenerateRequest {
 
 impl ModelRequest for Ltx25GenerateRequest {
     const TARGET: &'static str = "ltx-2.5/generate";
+}
+
+/// Request payload for `magi-2/generate`: MAGI-2: a video of up to 30 seconds with its sound, in one take, from text, at 896 x 512 and 12.5 pictures a second. It takes 16 steps with the largest model there is here, so it's slow.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Magi2GenerateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
+
+impl ModelRequest for Magi2GenerateRequest {
+    const TARGET: &'static str = "magi-2/generate";
+}
+
+/// Request payload for `magi-2-preview/generate`: MAGI-2 Preview: a video of 10 seconds with its sound, from text, at 896 x 512 and 12.5 pictures a second. It takes 100 steps, so it's slow.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Magi2PreviewGenerateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
+
+impl ModelRequest for Magi2PreviewGenerateRequest {
+    const TARGET: &'static str = "magi-2-preview/generate";
 }
 
 /// Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture.
@@ -2095,6 +2141,16 @@ impl<'a> CozyModels<'a> {
         Ltx25Models { ctx: self.ctx }
     }
 
+    /// Typed entrypoints for `_/magi-2`.
+    pub fn magi_2(&self) -> Magi2Models<'a> {
+        Magi2Models { ctx: self.ctx }
+    }
+
+    /// Typed entrypoints for `_/magi-2-preview`.
+    pub fn magi_2_preview(&self) -> Magi2PreviewModels<'a> {
+        Magi2PreviewModels { ctx: self.ctx }
+    }
+
     /// Typed entrypoints for `_/minimax-h3`.
     pub fn minimax_h3(&self) -> MinimaxH3Models<'a> {
         MinimaxH3Models { ctx: self.ctx }
@@ -2341,6 +2397,42 @@ impl<'a> Ltx25Models<'a> {
 
     /// Build a [`CallSpec`] for `ltx-2.5/generate` (for `CozyCtx::join_all` or memoized calls).
     pub fn generate_spec(&self, req: &Ltx25GenerateRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/magi-2`.
+#[derive(Clone, Copy)]
+pub struct Magi2Models<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> Magi2Models<'a> {
+    /// Invoke `magi-2/generate`.
+    pub async fn generate(&self, req: Magi2GenerateRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `magi-2/generate` (for `CozyCtx::join_all` or memoized calls).
+    pub fn generate_spec(&self, req: &Magi2GenerateRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/magi-2-preview`.
+#[derive(Clone, Copy)]
+pub struct Magi2PreviewModels<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> Magi2PreviewModels<'a> {
+    /// Invoke `magi-2-preview/generate`.
+    pub async fn generate(&self, req: Magi2PreviewGenerateRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `magi-2-preview/generate` (for `CozyCtx::join_all` or memoized calls).
+    pub fn generate_spec(&self, req: &Magi2PreviewGenerateRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

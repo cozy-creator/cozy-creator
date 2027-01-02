@@ -36,7 +36,7 @@ use strassen_model::{
 };
 use tensorfs::format::{
     COZY_ARCH_BIREFNET, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_IDEOGRAM_4_6_DIT,
-    COZY_ARCH_LTX_2_5_DIT, COZY_ARCH_MINIMAX_H3_DIT, COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT,
+    COZY_ARCH_LTX_2_5_DIT, COZY_ARCH_MAGI_2_DIT, COZY_ARCH_MAGI_2_PREVIEW_DIT, COZY_ARCH_MINIMAX_H3_DIT, COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT,
     COZY_ARCH_QWEN_IMAGE_2_DIT, COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SAM3, COZY_ARCH_SEEDVR2_DIT, Component, Header,
     V2_REQUIRED_ERROR,
 };
@@ -133,6 +133,10 @@ impl PluginRegistry {
             .expect("built-in ideogram_4_6 EntrypointPackage registration must never collide");
         reg.register_package(ltx_2_5::package())
             .expect("built-in ltx_2_5 EntrypointPackage registration must never collide");
+        reg.register_package(magi_2::of_flagship())
+            .expect("built-in magi_2 EntrypointPackage registration must never collide");
+        reg.register_package(magi_2::package())
+            .expect("built-in magi_2 EntrypointPackage registration must never collide");
         reg.register_package(qwen_image_2::package())
             .expect("built-in qwen_image_2 EntrypointPackage registration must never collide");
         reg.register_package(minimax_h3::video_package())
@@ -574,6 +578,10 @@ fn expected_v2_dit_arch(spec: &ModelSpec) -> Option<&'static str> {
         Some(COZY_ARCH_IDEOGRAM_4_6_DIT)
     } else if spec.id == models::ltx_2_5::SPEC.id {
         Some(COZY_ARCH_LTX_2_5_DIT)
+    } else if spec.id == models::magi_2::SPEC.id {
+        Some(COZY_ARCH_MAGI_2_DIT)
+    } else if spec.id == models::magi_2_preview::SPEC.id {
+        Some(COZY_ARCH_MAGI_2_PREVIEW_DIT)
     } else if spec.id == models::qwen_image_2::SPEC.id {
         Some(COZY_ARCH_QWEN_IMAGE_2_DIT)
     } else if spec.id == models::minimax_h3::SPEC.id {
@@ -605,6 +613,8 @@ fn resolve_v2_component(header: &Header, comp: &Component) -> Result<Option<Reso
             ltx_2_5::TransformerConfig::from_json(&config).map_err(Error::Config)?;
             ResolvedCheckpoint::new("ltx-2.5", "ltx-2.5", comp.name.clone())
         }
+        COZY_ARCH_MAGI_2_DIT => ResolvedCheckpoint::new("magi-2", "magi-2", comp.name.clone()),
+        COZY_ARCH_MAGI_2_PREVIEW_DIT => ResolvedCheckpoint::new("magi-2-preview", "magi-2-preview", comp.name.clone()),
         COZY_ARCH_QWEN_IMAGE_2_DIT => {
             let cfg = qwen_image_2::QwenImage2Config::from_config(comp)
                 .map_err(|e| Error::Config(e.to_string()))?;

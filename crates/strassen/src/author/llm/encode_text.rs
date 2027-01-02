@@ -112,6 +112,9 @@ where
             detail: "TextEncode.taps.ordered must be non-empty".into(),
         });
     }
+    if !spec.before.is_empty() && !(matches!(spec.template, Template::Raw) && spec.media.is_empty()) {
+        return Err(AuthorError::InvalidOp { op: "Request::encode_text".into(), detail: "only a raw text without media has something before it".into() });
+    }
     let tok = host.slot_tokenizer(role)?;
     let cfg_json = host.slot_config_json(role).ok();
 
@@ -121,8 +124,10 @@ where
             build_raw_tokens_with_media(role, spec.model, &tok, cfg_json.as_ref(), spec)?
         }
         Template::Raw => {
-            let mut raw_ids =
-                tok.encode_with_special_parsing(spec.text, spec.special.parse_special);
+            let read = |piece: &str| tok.encode_with_special_parsing(piece, spec.special.parse_special);
+            let mut raw_ids: Vec<u32> = spec.before.iter().flat_map(|piece| read(piece)).collect();
+            let before = raw_ids.len();
+            raw_ids.extend(spec.pieces().flat_map(read));
             if spec.special.add_special {
                 let sp = tok.special_tokens();
                 if sp.add_bos_default
@@ -153,7 +158,7 @@ where
                 None,
                 String::new(),
                 spec.text.to_owned(),
-                0,
+                before,
             )
         }
         Template::Chat {

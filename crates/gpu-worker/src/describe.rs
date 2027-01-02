@@ -369,6 +369,8 @@ mod tests {
             ("_/birefnet", &["remove_background"][..]),
             ("_/ideogram-4-6", &["generate", "image"][..]),
             ("_/ltx-2.5", &["generate"][..]),
+            ("_/magi-2", &["generate"][..]),
+            ("_/magi-2-preview", &["generate"][..]),
             ("_/qwen-image-2", &["generate", "generate_turbo", "image", "upscale"][..]),
             ("_/sam3", &["segment"][..]),
             ("_/qwen3.5", &["ask", "caption", "write"][..]),
@@ -465,7 +467,7 @@ mod tests {
         let reg_ids: Vec<&str> = reg_a.packages.iter().map(|e| e.package.as_str()).collect();
         let expected_ids: Vec<&str> = registry.packages().into_iter().map(|s| s.id).collect();
         assert_eq!(reg_ids, expected_ids);
-        assert_eq!(reg_ids.len(), 17);
+        assert_eq!(reg_ids.len(), 19);
         for entry in &reg_a.packages {
             assert_eq!(entry.source, api::registry::Source::Builtin { digest: digest.clone() });
             for (pkg_id, op, hash) in entry.schema_hashes() {

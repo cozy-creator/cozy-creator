@@ -24,6 +24,10 @@ packages! {
     ideogram_4_6,
     #[path = "../packages/ltx_2_5.rs"]
     ltx_2_5,
+    #[path = "../packages/magi_2.rs"]
+    magi_2,
+    #[path = "../packages/magi_2_preview.rs"]
+    magi_2_preview,
     minimax_h3,
     minimax_h3_image,
     orbit,
