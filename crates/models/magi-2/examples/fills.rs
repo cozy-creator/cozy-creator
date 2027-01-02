@@ -32,7 +32,7 @@ impl WeightResolver for ByName {
             if ends("gate.weight") { (vec![e.count, slice], half) } else if ends("expert_bias") { (vec![e.count], f32s) } else if ends("down_proj.weight") { (vec![e.count, slice, e.hidden], int8) } else if ends("gate_proj.weight") || ends("up_proj.weight") { (vec![e.count, e.hidden, slice], int8) } else { return Err(AuthorError::MissingWeight { slot: slot.into(), key: key.into() }) }
         } else if ends("merge_linear.weight") { (vec![w, all], half) }
         else if ends("split_linear.weight") { (vec![all, w], half) }
-        else if plain.contains("mhc_phi_fused") { (vec![24, s], half) }
+        else if plain.contains("mhc_phi_fused") { (vec![24, s], f32s) }
         else if ends("mhc_norm.weight") && !flagship { (vec![s], f32s) }
         else if plain.contains("mhc_alpha") && !flagship { (vec![1], f32s) }
         else if plain.contains("mhc_bias_res") { (vec![4, 4], f32s) }
@@ -41,7 +41,7 @@ impl WeightResolver for ByName {
         else if ends("q_norm.weight") || ends("k_norm.weight") { (vec![d], f32s) }
         else if ends("pre_norm.weight") { (vec![w], f32s) }
         else if ends("linear_qkv.weight") { (vec![(h + 2 * k) * d, w], half) }
-        else if ends("linear_g.weight") { (vec![h, w], half) }
+        else if ends("linear_g.weight") { (vec![h, w], if flagship { f32s } else { half }) }
         else if ends("linear_proj.weight") { (vec![w, h * d], half) }
         else if ends("up_gate_proj.weight") { (vec![2 * c.dense_hidden, w], half) }
         else if ends("mlp.down_proj.weight") { (vec![w, c.dense_hidden], half) }

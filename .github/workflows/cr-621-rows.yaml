@@ -7,28 +7,14 @@ permissions:
   contents: read
 jobs:
   rows:
-    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { cache-on-failure: true }
-      - name: does it compile
-        id: compiles
-        run: cargo check --release -p strassen -p magi-2 -p flux-3-klein -p qwen-image-2 -p minimax-h3 -p ltx-2-5 -p ideogram-4-6 --lib --tests --examples 2>&1 | grep -E "^error|parts.rs|finer.rs" -A14 | tee errors.txt | head -150; ! grep -q "^error" errors.txt
-      - name: the tests of parts, groups and waiting
-        run: |
-          set -o pipefail; cargo test -p strassen --lib -- exec::parts exec::heads exec::finer exec::waiting author::session 2>&1 | tail -60
-      - name: small MAGI-2s on the processor
-        if: always() && steps.compiles.outcome == 'success'
-        run: cargo build --release -p magi-2 --examples 2>&1 | grep -E "^error" -A14 | head -120; RUST_BACKTRACE=1 target/release/examples/rows_toy
       - name: MAGI-2's listing
-        if: always() && steps.compiles.outcome == 'success'
-        run: RUST_BACKTRACE=1 target/release/examples/fills
-      - name: the others' plans
-        if: always() && steps.compiles.outcome == 'success'
-        run: cargo test --release -p flux-3-klein -p qwen-image-2 -p minimax-h3 -p ltx-2-5 -p ideogram-4-6 --lib --test card -- plans_at_cards --nocapture --test-threads 1 2>&1 | grep -vE "Compiling|Download|warning" | grep -E 'CARD|WAYS|^error|test result|panicked'
+        run: cargo build --release -p magi-2 --example fills 2>&1 | grep -E "^error" -A14 | head -60; RUST_BACKTRACE=1 target/release/examples/fills
   program:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
