@@ -2905,7 +2905,7 @@ fn a_plan_changes_only_the_clips_it_names() {
         let did = chat.does("One more", &[plan(json!({"shots": [shot("Ae", "Wind.", 6.0)], "changes": [{"clip": "Ae", "do": "put_in", "after": "Aa"}]}))]).await;
         assert!(!did[0].failed && names(&chat) == "Aa Ae Ab", "{did:?}");
         let did = chat.does("Ac back at the beginning", &[change(json!({"clip": "Ac", "do": "put_in", "after": "start"})), change(json!({"clip": "Ad", "do": "move", "after": "Aa"}))]).await;
-        assert!(names(&chat) == "Ac Aa Ae Ab" && did[1].output.contains("Ad isn't in the film."), "{did:?}");
+        assert!(names(&chat) == "Ac Aa Ae Ab" && did[0].said == "Changed Storm: put in Ac" && did[1].output.contains("Ad isn't in the film."), "{did:?}");
         // Put in once more, it's moved and no copy. Behind one that isn't there, it stays where it was.
         let did = chat.does("Move", &[change(json!({"clip": "Ac", "do": "put_in", "after": "Ab"})), change(json!({"clip": "Ae", "do": "move", "after": "Ad"}))]).await;
         assert!(names(&chat) == "Aa Ae Ab Ac" && did[1].output.contains("no clip Ad that Ae could come after"), "{did:?}");

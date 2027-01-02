@@ -502,6 +502,8 @@ struct Draft {
     nodes: Map<String, Value>,
     made: Vec<String>,
     changed: Vec<String>,
+    /// Clips of boxes that were there already and that the film didn't show.
+    put_in: Vec<String>,
     /// What there is to know of it.
     notes: Vec<String>,
     /// What hangs together in the film (`chain`).
@@ -952,6 +954,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         return Err(wrongs);
     }
     let played: Vec<String> = after.iter().map(|clip| shows(clip).to_owned()).collect();
+    let mut put_in: Vec<String> = played.iter().filter(|name| !lies_in(&before, name) && written.get(name).is_some()).cloned().collect();
+    put_in.dedup();
     let mut block = Map::from_iter([("timeline".to_owned(), json!(Timeline { tracks: tools::tracks_of(after.into_iter().chain(others).collect()) }))]);
     if let Some(shape) = &asked.aspect_ratio {
         block.insert("aspect_ratio".into(), json!(shape));
@@ -1016,7 +1020,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     if fit != 1.0 && asked.length_s.zip(length).is_some_and(|(want, length)| (length - want).abs() <= near(want)) {
         notes.push(format!("The shots didn't add up to {} seconds, so each was made {}, by the same part or as far as its model goes.", asked.length_s.unwrap_or_default(), if fit > 1.0 { "longer" } else { "shorter" }));
     }
-    Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
+    Ok(Draft { name: timeline, nodes, made, changed, put_in, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
 
 /// What a call comes to, nothing of it written yet.
@@ -1039,7 +1043,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     for words in asked.shots.iter_mut().flat_map(|shot| [&mut shot.prompt, &mut shot.expanded]).flatten() {
         *words = functions::spelled(words, &is_box);
     }
-    let Draft { name, nodes, made, changed, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
+    let Draft { name, nodes, made, changed, put_in, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
     drop(read);
     let worked = apply::worked(api, project, &Apply { nodes, ..Apply::default() }).await?;
@@ -1056,7 +1060,7 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     let mut notes: Vec<String> = [&answer.warnings, &answer.notes, &answer.kept].into_iter().flatten().map(|said| format!("{}: {}", said.path, said.message)).collect();
     notes.extend(told_too);
     let list = |names: &[String]| history::listing(&names.iter().map(String::as_str).collect::<Vec<_>>());
-    let did = [("made", &made), ("changed", &changed)].into_iter().filter(|(_, names)| !names.is_empty()).map(|(did, names)| format!("{did} {}", list(names)));
+    let did = [("made", &made), ("changed", &changed), ("put in", &put_in)].into_iter().filter(|(_, names)| !names.is_empty()).map(|(did, names)| format!("{did} {}", list(names)));
     let did = did.collect::<Vec<_>>().join(", ");
     let said = format!("{} {name}{}{did}", if new { "Made" } else { "Changed" }, if did.is_empty() { "" } else { ": " });
     let output = json!({ "timeline": name, "length_s": length_s, "made": made, "changed": changed, "chain": chain, "notes": notes }).to_string();

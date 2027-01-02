@@ -73,8 +73,6 @@ Each shot is read alone, so nothing in either text says "as before". H3's number
 
 To change a shot that's there, use edit, and give its `expanded` anew with it.
 
-## Before you say it's done
-
-Read the Timeline with read_box. Is it as long as asked for? Does its `chain` hang together as the story does? Go through your list: make what isn't there yet, and offer to change the rest. Then tell the person in a few sentences what the film shows.
+When the film is planned, tell the person in a few sentences what it shows.
 
 What a shot needs beyond its length, such as keyframes or no sound at all, is set with write_box and `fields`: the settings below say what there is.
