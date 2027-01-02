@@ -239,6 +239,10 @@ impl WeightSpan {
     }
 }
 
+/// Check branch only: what is done to the results of the nodes of these names, right after each.
+#[allow(clippy::type_complexity)]
+pub static CHANGE: std::sync::Mutex<Option<(Vec<String>, Box<dyn Fn(&mut [u8]) + Send>)>> = std::sync::Mutex::new(None);
+
 /// Optional host-byte provider bound to [`LiveExecBackend`] (e.g., TensorFS checkpoint reader or
 /// shared in-memory weight store) so weights need not be duplicated per backend instance.
 pub trait WeightByteSource: Send + Sync {
@@ -10661,7 +10665,7 @@ impl ExecBackend for LiveExecBackend {
 
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            return self.execute_node_cuda(
+            self.execute_node_cuda(
                 node,
                 kernel_id,
                 input_descs,
@@ -10670,7 +10674,15 @@ impl ExecBackend for LiveExecBackend {
                 output_slices,
                 workspace_slice,
                 weight_slot,
-            );
+            )?;
+            // Check branch only.
+            let change = CHANGE.lock().unwrap();
+            if let Some((names, with)) = change.as_ref() && names.contains(&node.name) {
+                let mut bytes = self.read_output(&output_slices[0].1)?;
+                with(&mut bytes);
+                self.write_input(&output_slices[0].1, &bytes)?;
+            }
+            return Ok(());
         }
 
         let _ = (kernel_id, workspace_slice);

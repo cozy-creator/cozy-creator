@@ -116,6 +116,45 @@ pub fn rows_in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
     old.cut(cuts.collect(), parts)
 }
 
+/// Check branch only: the nodes that [`rows_in_parts`] computes in parts.
+pub fn nodes_in_parts(graph: &OpGraph, parts: usize) -> Vec<usize> {
+    let old = Old::new(graph);
+    let mut nodes = BTreeSet::new();
+    let mut runs = Vec::new();
+    for last in (0..graph.nodes.len()).rev() {
+        if !nodes.contains(&last) && let Some((run, within)) = old.run(last, fewest_rows()) {
+            nodes.extend(run.nodes.iter().copied());
+            runs.push((run, within));
+        }
+    }
+    let widest = runs.iter().map(|(_, within)| *within).max().unwrap_or(0);
+    runs.into_iter().filter(|(_, within)| *within >= widest / parts as u64).flat_map(|(run, _)| run.nodes).collect()
+}
+
+/// Check branch only: one node of `graph` alone, whole and with its rows in each of these numbers of parts.
+pub fn alone(graph: &OpGraph, at: usize, parts: &[usize]) -> Option<(OpGraph, Vec<OpGraph>)> {
+    let mut node = graph.nodes[at].clone();
+    (node.id, node.block) = (NodeId(0), None);
+    let (inputs, outputs) = (node.inputs.iter().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>(), node.outputs.clone());
+    let mut one = OpGraph { nodes: vec![node], inputs: inputs.clone(), outputs: outputs.clone(), blocks: Vec::new(), fingerprint: GraphFingerprint([0; 4]), ..graph.clone() };
+    for value in &mut one.values {
+        value.producer = outputs.contains(&value.id).then_some(NodeId(0));
+        if !inputs.contains(&value.id) && !outputs.contains(&value.id) {
+            value.desc = TensorDesc::contiguous(vec![1], DType::F32);
+        }
+    }
+    one.in_place.clear();
+    one.is_stripeable = false;
+    one.fingerprint = one.compute_fingerprint();
+    let old = Old::new(&one);
+    let shape = &old.desc(outputs[0]).shape;
+    let rows = Rows::of_axis(shape, shape.iter().position(|&len| len >= fewest_rows())?);
+    let mut rows_of: BTreeMap<_, _> = old.by_rows(0, rows)?.into_iter().collect();
+    rows_of.insert(outputs[0], rows);
+    let cuts = parts.iter().map(|&parts| old.cut(vec![(Stretch { nodes: BTreeSet::from([0]), rows: rows_of.clone(), last: 0 }, Place::Room)], parts)).collect::<Option<Vec<_>>>()?;
+    Some((one.clone(), cuts))
+}
+
 /// Whether [`rows_in_parts`] can take anything of `graph` apart. Networks of convolutions have [`in_parts`].
 pub fn has_rows(graph: &OpGraph) -> bool {
     goes_in_parts(graph) && {

@@ -110,7 +110,7 @@ fn main() {
         let graph = Ops::record_multi(&named, &noted, |ops, v| {
             let branches: Vec<Branch<'_>> = clips.iter().enumerate().map(|(i, rows)| { let v = &v[2 + 5 * i..]; Branch { given: [v[0], v[1], v[2]], turns: [v[3], v[4]], rows: *rows } }).collect();
             let heads = Attn { approx: Approx::Exact, ..Attn::new(c.heads(), c.kv_heads, c.head_dim) };
-            Ok(transformer(ops, &c, &branches, [v[0], v[1]], |b, q, kv, _| b.attention(q, kv, &heads))?.into_iter().flatten().collect())
+            Ok(transformer(ops, &c, &branches, [v[0], v[1]], |b, q, kv, _| { let shape = b.shape(q)?; b.reshape(b.attention(q, &[kv], &heads)?, shape.as_slice()) })?.into_iter().flatten().collect())
         }).unwrap();
         let store = Arc::new(CheckpointWeightStore::new());
         for (seed, (key, meta)) in noted.1.borrow().iter().enumerate() {
