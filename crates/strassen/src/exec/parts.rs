@@ -984,6 +984,8 @@ pub(crate) mod tests {
         });
         let whole = plans(&graph, false).unwrap().least_bytes().unwrap();
         assert!(in_parts[0] < whole * 2 / 3 && in_parts[1] < in_parts[0], "{whole}, in 2 and 4 parts {in_parts:?}");
+        let (_, unasked) = crate::exec::finer::plans_that_fit(&graph, whole - 1, None, false, |graph, pieces| plans(graph, pieces.is_some())).unwrap();
+        assert!(unasked.holds(whole - 1, None) && !unasked.holds(whole - 1, Some(0)), "asked again once it's known what can leave");
         // Its inputs leave the card before it goes in parts.
         assert_eq!([(whole, 0), (whole - 9, 9), (whole - 9, 8), (in_parts[0] - 1, 0)].map(needs), [whole, whole, in_parts[0], in_parts[1]]);
         crate::exec::heads::CUT_FROM.set(None);
