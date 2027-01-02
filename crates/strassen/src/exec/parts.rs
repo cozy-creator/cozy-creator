@@ -971,9 +971,9 @@ pub(crate) mod tests {
             let policy = PlanSearchPolicy { tight, over_operands: tight, ..PlanSearchPolicy::default() };
             compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0))
         };
-        let needs = |room: u64| {
-            let (ladder, right_for) = crate::exec::finer::plans_that_fit(&graph, room, None, false, |graph, pieces| plans(graph, pieces.is_some())).unwrap();
-            assert!(right_for.holds(room, None) && !right_for.holds(right_for.from.saturating_sub(1), None));
+        let needs = |(room, leaving): (u64, u64)| {
+            let (ladder, right_for) = crate::exec::finer::plans_that_fit(&graph, room, Some(leaving), false, |graph, pieces| plans(graph, pieces.is_some())).unwrap();
+            assert!(right_for.holds(room, Some(leaving)) && !right_for.holds(right_for.from - leaving - 1, Some(leaving)));
             ladder.least_bytes().unwrap()
         };
         let in_parts = [2, 4].map(|parts| {
@@ -984,7 +984,8 @@ pub(crate) mod tests {
         });
         let whole = plans(&graph, false).unwrap().least_bytes().unwrap();
         assert!(in_parts[0] < whole * 2 / 3 && in_parts[1] < in_parts[0], "{whole}, in 2 and 4 parts {in_parts:?}");
-        assert_eq!([whole, whole - 1, in_parts[0] - 1].map(needs), [whole, in_parts[0], in_parts[1]]);
+        // Its inputs leave the card before it goes in parts.
+        assert_eq!([(whole, 0), (whole - 9, 9), (whole - 9, 8), (in_parts[0] - 1, 0)].map(needs), [whole, whole, in_parts[0], in_parts[1]]);
         crate::exec::heads::CUT_FROM.set(None);
     }
 
