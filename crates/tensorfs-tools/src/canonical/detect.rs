@@ -199,6 +199,15 @@ fn by_keys(
     has_substr: &dyn Fn(&str) -> bool,
 ) -> Option<&'static str> {
     let all = |keys: &[&str]| keys.iter().all(|k| has(k));
+    if all(&["block.layers.0.mhc_phi_fused_attn.weight", "block.layers.0.mhc_norm.video.weight"]) && has_prefix("block.heads.") {
+        return Some(COZY_ARCH_MAGI_2_PREVIEW_DIT);
+    }
+    if all(&["decoder.conv_in.conv.weight", "decoder.mid_block.resnets.0.conv1.conv.weight", "decoder.up_blocks.0.upsamplers.0.resample.1.weight"]) {
+        return Some("cozy.magi_2.video_decoder/1");
+    }
+    if has("decoder.layers.1.layers.0.alpha") && (has("decoder.layers.0.weight_v") || has("decoder.layers.0.weight")) {
+        return Some("cozy.stable_audio_open.decoder/1");
+    }
     if has_prefix("mode_blocks.image.0.") && has_prefix("txt_mode_blocks.0.") && has_prefix("single_transformer_blocks.0.") {
         return Some(COZY_ARCH_FLUX3_KLEIN_DIT);
     }

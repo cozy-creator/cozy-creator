@@ -366,6 +366,51 @@ fn ideogram_i2i_schema() -> Value {
     })
 }
 
+/// MAGI-2's caption: the parts of its maker's form that its text encoder is told.
+fn magi_2_schema() -> Value {
+    let words = |least: u32| json!({ "type": "string", "minLength": least, "maxLength": MAX_DESC_LEN });
+    let object = |parts: &[(&str, Value)]| {
+        let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
+        let properties: Map<String, Value> = parts.iter().map(|(name, part)| ((*name).to_owned(), part.clone())).collect();
+        json!({ "type": "object", "required": names, "additionalProperties": false, "properties": properties })
+    };
+    let list = |least: u32, most: u32, of: Value| json!({ "type": "array", "minItems": least, "maxItems": most, "items": of });
+    let person = object(&[
+        ("subject_id", words(1)),
+        ("description", words(1)),
+        ("position", words(1)),
+        ("orientation", words(0)),
+        ("visual_attributes", object(&["gender", "age_group", "ethnicity", "clothing", "appearance_details"].map(|part| (part, words(0))))),
+    ]);
+    let thing = object(&["object_id", "description", "shape_and_color", "position"].map(|part| (part, words(1))));
+    let shot = object(&[
+        ("segment_basic_info", object(&["timestamp_range", "segment_description"].map(|part| (part, words(1))))),
+        ("alive_subjects", list(0, 10, object(&[
+            ("subject_id", words(1)),
+            ("action", object(&[("primary_action", words(1)), ("interaction", words(0)), ("facial_expression", words(0))])),
+        ]))),
+        ("objects", list(0, 10, object(&[
+            ("object_id", words(1)),
+            ("dynamic_state", object(&[("state_change", words(1)), ("motion_detail", words(0))])),
+        ]))),
+        ("audio", object(&[("dialogue_lines", list(0, 12, object(&["timestamp", "speaker", "text"].map(|part| (part, words(1))))))])),
+    ]);
+    object(&[
+        ("global_layer", object(&[
+            ("context", words(1)),
+            ("description", words(1)),
+            ("aesthetics", object(&["style", "mood_atmosphere", "color_scheme"].map(|part| (part, words(1))))),
+            ("audio_baseline", object(&[
+                ("ambience", words(0)),
+                ("dialogue", object(&[("language", words(0)), ("speaker_tags", list(0, 10, words(1)))])),
+            ])),
+            ("alive_subjects_static", list(0, 10, person)),
+            ("objects_static", list(0, 10, thing)),
+        ])),
+        ("dynamic_layer", object(&[("timeline_segments", list(1, 6, shot))])),
+    ])
+}
+
 fn prompt_text() -> Value {
     json!({ "type": "string", "minLength": 1, "maxLength": MAX_PROMPT_TEXT_LEN })
 }
@@ -391,9 +436,9 @@ fn build_prompt_schema(bundle: &PromptBundle, form: PromptForm) -> Value {
         PromptForm::H3Sections if bundle.has_edit() || bundle.has_locked_selectable_ref() || needs_reference(bundle) => sections(&REF2VA_SECTIONS),
         PromptForm::H3Sections if bundle.selectable_asset_ids().is_empty() => sections(&BASE_SECTIONS),
         PromptForm::H3Sections => json!({ "anyOf": [sections(&REF2VA_SECTIONS), sections(&BASE_SECTIONS)] }),
+        PromptForm::Json { keys: ["global_layer", "dynamic_layer"], .. } => magi_2_schema(),
         PromptForm::Json { .. } => {
-            // Ideogram 4.6 is currently the sole `PromptForm::Json` model; extend with a per-shape
-            // match here if future JSON-form models declare distinct `keys` / `with_media` schemas.
+            // Ideogram 4.6's.
             let has_selectable = !bundle.selectable_asset_ids().is_empty();
             if !has_selectable {
                 ideogram_t2i_schema()
@@ -421,6 +466,7 @@ mod tests {
 
     use super::*;
 
+    const MAGI_2_FORM: PromptForm = PromptForm::Json { keys: &["global_layer", "dynamic_layer"], with_media: &[] };
     const IDEOGRAM_FORM: PromptForm = PromptForm::Json {
         keys: &["high_level_description", "compositional_deconstruction"],
         with_media: &["instruction_caption"],
@@ -560,6 +606,7 @@ mod tests {
             ("ideogram_t2i", IDEOGRAM_FORM, base_bundle(vec![], sample_inferable())),
             ("ideogram_i2i_optional", IDEOGRAM_FORM, base_bundle(sample_assets(false), sample_inferable())),
             ("ideogram_i2i_locked", IDEOGRAM_FORM, base_bundle(sample_assets(true), sample_inferable())),
+            ("magi_2", MAGI_2_FORM, base_bundle(vec![], sample_inferable())),
         ];
 
         for (label, form, bundle) in cases {
@@ -580,6 +627,7 @@ mod tests {
 
             let form_of = |schema: &Value| schema["required"].as_array().map(Vec::len);
             match label {
+                "magi_2" => assert_eq!(schema["properties"]["prompt"]["required"], json!(["global_layer", "dynamic_layer"])),
                 "h3_t2v" => assert_eq!(form_of(&schema["properties"]["prompt"]), Some(3)),
                 "h3_ref2v" => assert_eq!(schema["properties"]["prompt"]["anyOf"].as_array().unwrap().iter().map(form_of).collect::<Vec<_>>(), [Some(6), Some(3)]),
                 _ => {}

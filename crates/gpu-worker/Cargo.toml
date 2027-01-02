@@ -29,6 +29,7 @@ cuda = [
     "gemma-lm/cuda",
     "ideogram-4-6/cuda",
     "ltx-2-5/cuda",
+    "magi-2/cuda",
     "minimax-h3/cuda",
     "qwen-image-2/cuda",
     "qwen-lm/cuda",
@@ -63,6 +64,7 @@ flux-3-klein = { path = "../models/flux-3-klein" }
 gemma-lm = { path = "../models/gemma-lm" }
 ideogram-4-6 = { path = "../models/ideogram-4-6" }
 ltx-2-5 = { path = "../models/ltx-2.5" }
+magi-2 = { path = "../models/magi-2" }
 minimax-h3 = { path = "../models/minimax-h3" }
 prompt-enhancer = { path = "../models/prompt-enhancer" }
 qwen-image-2 = { path = "../models/qwen-image-2" }

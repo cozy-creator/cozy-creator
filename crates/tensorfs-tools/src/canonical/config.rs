@@ -24,6 +24,7 @@ pub(crate) fn synthesize_config_for_arch(
         COZY_ARCH_MINIMAX_H3_VAE_ENCODER => Ok(synth_h3_vae_encoder_config(comp)),
         COZY_ARCH_MINIMAX_H3_AUDIO_VAE => Ok(synth_h3_audio_vae_config(comp)),
         COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER => Ok(synth_h3_latent_upscaler_config(comp)),
+        COZY_ARCH_MAGI_2_PREVIEW_DIT => synth_magi_2_preview_config(comp),
         COZY_ARCH_BIREFNET => Ok(synth_birefnet_config(comp)),
         COZY_ARCH_RELAYVSR_WAN => synth_relayvsr_wan_config(comp, effective_cfg),
         COZY_ARCH_RELAYVSR_FLASH => synth_relayvsr_flash_config(comp, effective_cfg),
@@ -617,6 +618,41 @@ pub(super) fn synth_h3_audio_vae_config(comp: &Component) -> Config {
     out.entry("activation_kernel_size")
         .or_insert_with(|| json!(12));
     out
+}
+
+/// What `models/magi-2` reads. The maker's checkpoint has no config beside it: the shapes say all but what its
+/// `configs/magi2_preview.json` states for every Preview.
+fn synth_magi_2_preview_config(comp: &Component) -> Result<Config> {
+    let shapes = shape_map(comp);
+    let at = |key: &str, axis: usize| {
+        let shape = shapes.get(key).ok_or_else(|| bad(format!("MAGI-2's {key} is missing")))?;
+        shape.get(axis).copied().ok_or_else(|| bad(format!("MAGI-2's {key} is {shape:?}")))
+    };
+    let (layers, width) = (count_indexed(&shapes, "block.layers.").unwrap_or(0), at("block.layers.0.attention.linear_qkv.video.weight", 1)?);
+    let first = shapes.keys().filter_map(|k| k.strip_prefix("block.heads.")?.split('.').next()?.parse::<u64>().ok()).min().unwrap_or(0);
+    let heads = width / at(&format!("block.heads.{first}.gate.weight"), 1)?;
+    let head_dim = at("block.layers.0.attention.q_norm.video.weight", 0)?;
+    let outer = first / heads;
+    let config = json!({
+        "layers": layers,
+        "width": width,
+        "head_dim": head_dim,
+        "kv_heads": (at("block.layers.0.attention.linear_qkv.video.weight", 0)? - width) / (2 * head_dim),
+        "channels": [at("pre_adapter.video_embedder.weight", 1)?, at("pre_adapter.audio_embedder.weight", 1)?, at("pre_adapter.text_embedder.weight", 1)?],
+        "outer": outer,
+        "dense_hidden": at("block.layers.0.mlp.down_proj.video.weight", 1)?,
+        "experts": {
+            "heads": heads,
+            "count": at(&format!("block.heads.{first}.gate.weight"), 0)?,
+            "top_k": 6,
+            "hidden": at(&format!("block.heads.{first}.gate_proj.weight"), 1)?,
+            "shared_hidden": at(&format!("block.layers.{outer}.mlp.shared_expert_fc2.weight"), 1)?,
+            "scale": 4.9,
+        },
+        "time_channels": 64,
+    });
+    let Json::Object(config) = config else { unreachable!("an object") };
+    Ok(config.into_iter().collect())
 }
 
 pub(super) fn synth_birefnet_config(comp: &Component) -> Config {
