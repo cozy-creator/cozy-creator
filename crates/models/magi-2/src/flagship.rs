@@ -58,7 +58,7 @@ fn by_picture(left: &[f32], sound_left: &[f32]) -> Vec<f32> {
 
 /// The maker draws picture and sound from streams of their own, each from a seed made of the request's.
 pub(crate) fn noise(seed: u64, stream: &str, count: usize) -> Vec<f32> {
-    let digest = tensorfs::sha256(format!("{seed}:{stream}").as_bytes());
+    let digest = tensorfs::sha256::digest(format!("{seed}:{stream}").as_bytes());
     let first = u64::from_le_bytes(digest[..8].try_into().expect("32 bytes"));
     TorchCpuRng::manual_seed(first & ((1 << 63) - 1)).randn_f32(count)
 }

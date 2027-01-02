@@ -133,7 +133,7 @@ impl PluginRegistry {
             .expect("built-in ideogram_4_6 EntrypointPackage registration must never collide");
         reg.register_package(ltx_2_5::package())
             .expect("built-in ltx_2_5 EntrypointPackage registration must never collide");
-        reg.register_package(magi_2::flagship())
+        reg.register_package(magi_2::of_flagship())
             .expect("built-in magi_2 EntrypointPackage registration must never collide");
         reg.register_package(magi_2::package())
             .expect("built-in magi_2 EntrypointPackage registration must never collide");

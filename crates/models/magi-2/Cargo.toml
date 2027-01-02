@@ -17,6 +17,7 @@ cuda = ["strassen/cuda", "strassen-model/cuda", "qwen-lm/cuda"]
 
 [dependencies]
 cozy-model-catalog.workspace = true
+cozy-plugin-spec.workspace = true
 qwen-lm = { path = "../qwen-lm" }
 serde.workspace = true
 serde_json.workspace = true
