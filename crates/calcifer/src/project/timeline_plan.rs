@@ -544,6 +544,7 @@ fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timelin
         *name = free.clone();
     }
     let (own, others) = by_row(written.get(timeline).map(clips_of).unwrap_or_default());
+    let fps = written.get(timeline).map_or(EDIT_FPS as f64, fps_of);
     let lies_in = |clips: &[Clip], name: &str| clips.iter().any(|clip| name_key(shows(clip)) == name_key(name));
     changes.retain(|change| {
         let name = boxed(written, &change.clip).map_or_else(|| named_in(bare(&change.clip)), |held| held.name.clone());
@@ -586,7 +587,15 @@ fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timelin
         let Some(seconds) = clip.seconds.filter(|seconds| *seconds > 0.0) else { continue };
         let version = graph::mention(bare(&clip.clip)).and_then(|read| read.version);
         let there = boxed(written, &clip.clip);
-        let from = clip.from_s.unwrap_or_default();
+        let uses: Vec<Option<&Clip>> = own.iter().filter(|held| name_key(shows(held)) == name_key(&there.map_or_else(|| named_in(bare(&clip.clip)), |held| held.name.clone()))).map(Some).collect();
+        let lies = meant_use(clip, &uses);
+        let from = clip.from_s.or_else(|| Some(uses[lies?]?.first? as f64 / fps)).unwrap_or_default();
+        // A shot that the film shows elsewhere too keeps its length, where it's long enough: only this clip gets shorter.
+        let called = shots.iter().find(|shot| same(&shot.shot, &clip.clip)).and_then(|shot| shot.seconds);
+        if uses.len() > usize::from(lies.is_some()) && version.is_none() && called.or_else(|| planned_s(api, there?)).is_some_and(|all| from + seconds <= all + 0.05) {
+            (clip.from_s, clip.to_s, clip.seconds) = (Some(from), Some(from + seconds), None);
+            continue;
+        }
         match (shots.iter().position(|shot| version.is_none() && same(&shot.shot, &clip.clip)), there, there.and_then(|held| made_of(held, version, lock))) {
             (Some(at), ..) => shots[at].seconds = Some(seconds),
             // A picture stands as long as it's told to.
@@ -596,13 +605,29 @@ fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timelin
                 if from + seconds > most + 0.05 {
                     notes.push(format!("{} ends after {most:.1} s, as long as it is.", held.name));
                 }
-                clip.to_s = Some((from + seconds).min(most));
+                (clip.from_s, clip.to_s) = (Some(from), Some((from + seconds).min(most)));
             }
             _ => continue,
         }
         clip.seconds = None;
     }
     (shots, changes, notes)
+}
+
+/// Which of `uses` of one box a change means: the one that's counted, or the one with the take that's named, else the first. None: none of them.
+fn meant_use(change: &ChangeAsked, uses: &[Option<&Clip>]) -> Option<usize> {
+    let take = |inner: &str| graph::mention(bare(inner)).and_then(|read| read.version);
+    match change.nth {
+        Some(nth) => Some(nth.saturating_sub(1)).filter(|at| *at < uses.len()),
+        None => uses.iter().position(|was| was.is_some_and(|was| take(&was.clip) == take(&change.clip))).or((!uses.is_empty()).then_some(0)),
+    }
+}
+
+/// How long a shot is that isn't made yet, as it's planned.
+fn planned_s(api: &Api, held: &Boxed) -> Option<f64> {
+    let tool = toolbox::installed_tool(api, held.get("tool")?.as_str()?)?;
+    let field = length_of(&tool)?;
+    held.get(&field.field).or(field.default.as_ref())?.as_f64()
 }
 
 /// A place in the film: the clip that lies there already, if any, and what the call says of it.
@@ -615,7 +640,6 @@ struct Place<'a> {
 /// The film once `changes` are made to the clips `before`, with the `new` shots at its end.
 fn arranged<'a>(written: &Written, before: &'a [Clip], new: Vec<String>, changes: &'a [ChangeAsked], notes: &mut Vec<String>) -> Vec<Place<'a>> {
     let named = |inner: &str| boxed(written, inner).map_or_else(|| named_in(bare(inner)), |held| held.name.clone());
-    let take = |inner: &str| graph::mention(bare(inner)).and_then(|read| read.version);
     let is = |place: &Place, name: &str| name_key(&place.name) == name_key(name);
     let mut places: Vec<Place> = before.iter().map(|clip| Place { name: shows(clip).to_owned(), was: Some(clip), asked: None }).collect();
     let placed = |name: &String| changes.iter().any(|change| change.how == How::PutIn && name_key(&named(&change.clip)) == name_key(name));
@@ -623,22 +647,21 @@ fn arranged<'a>(written: &Written, before: &'a [Clip], new: Vec<String>, changes
     for (n, change) in changes.iter().enumerate() {
         let name = named(&change.clip);
         let uses: Vec<usize> = (0..places.len()).filter(|at| is(&places[*at], &name)).collect();
-        // Of two uses of one box it's the one that's counted, or the one with the take that's named, else the first.
-        let at = match change.nth {
-            Some(nth) => uses.get(nth.saturating_sub(1)).copied(),
-            None => uses.iter().copied().find(|at| places[*at].was.is_some_and(|was| take(&was.clip) == take(&change.clip))).or(uses.first().copied()),
-        };
+        let at = meant_use(change, &uses.iter().map(|at| places[*at].was).collect::<Vec<_>>()).map(|at| uses[at]);
         let after = change.after.as_deref().filter(|after| !bare(after).is_empty());
         let moves = change.how == How::Move || change.how == How::PutIn && after.is_some();
         let mut place = match at {
             None if change.how == How::PutIn => Place { name, was: None, asked: None },
             None => {
-                notes.push(format!("{name} isn't in the film."));
+                notes.push(if uses.is_empty() { format!("{name} isn't in the film.") } else { format!("{name} is in the film only {} times.", uses.len()).replace("1 times", "once") });
                 continue;
             }
             Some(at) => places.remove(at),
         };
         if change.how == How::TakeOut { continue }
+        if at.is_some() && !moves && change.how == How::PutIn && place.was.is_some() && change.from_s.or(change.to_s).or(change.seconds).is_none() {
+            notes.push(format!("{} is in the film already and stays where it is.", place.name));
+        }
         if place.asked.is_none() || change.from_s.or(change.to_s).or(change.seconds).is_some() {
             place.asked = Some((n, change));
         }
@@ -880,8 +903,10 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
             }
         }
         if clip.from_s.is_some() || clip.to_s.is_some() {
-            let first = at(clip.from_s.unwrap_or_default());
-            let out = clip.to_s.map(at).filter(|out| *out > first);
+            // The end that isn't named stays as it was cut, where it can.
+            let (from, to) = (clip.from_s.map(at), clip.to_s.map(at));
+            let first = from.or(laid.first.filter(|first| to.is_none_or(|to| to > *first))).unwrap_or_default();
+            let out = to.or(laid.out.filter(|_| clip.to_s.is_none())).filter(|out| *out > first);
             (laid.first, laid.out) = (Some(first).filter(|first| *first > 0), out);
         } else if let Some((_, Some(frames))) = call {
             (laid.first, laid.out) = (None, Some(*frames));
@@ -889,11 +914,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         Some(laid)
     }).collect();
 
-    let lasts = |held: &Boxed| {
-        let tool = toolbox::installed_tool(api, held.get("tool")?.as_str()?)?;
-        let field = length_of(&tool)?;
-        held.get(&field.field).or(field.default.as_ref())?.as_f64()
-    };
+    let lasts = |held: &Boxed| planned_s(api, held);
     // A clip that a person put later keeps its place behind the clip it stood behind, and follows any other one.
     let ahead = |clips: &[Clip], n: usize| n.checked_sub(1).map(|n| name_key(shows(&clips[n])));
     for n in 0..after.len() {

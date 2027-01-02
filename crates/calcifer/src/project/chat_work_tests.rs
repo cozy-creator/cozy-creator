@@ -2909,6 +2909,18 @@ fn a_plan_changes_only_the_clips_it_names() {
         // Put in once more, it's moved and no copy. Behind one that isn't there, it stays where it was.
         let did = chat.does("Move", &[change(json!({"clip": "Ac", "do": "put_in", "after": "Ab"})), change(json!({"clip": "Ae", "do": "move", "after": "Ad"}))]).await;
         assert!(names(&chat) == "Aa Ae Ab Ac" && did[1].output.contains("no clip Ad that Ae could come after"), "{did:?}");
+        // One end of a cut moves and the other stays. A second use is a part of its shot, which keeps its length and its first use.
+        let clips = |chat: &Chat| chat.field("Storm", "tracks")[0]["clips"].clone();
+        chat.does("Two to four", &[change(json!({"clip": "Ab", "do": "change", "from_s": 2, "to_s": 4}))]).await;
+        chat.does("One more second", &[change(json!({"clip": "Ab", "do": "change", "to_s": 5}))]).await;
+        assert_eq!(clips(&chat)[2], json!({"video": "<Ab>", "in": 48, "out": 120, "framing": "fit"}));
+        chat.does("A second less at its beginning", &[change(json!({"clip": "Ab", "do": "change", "from_s": 3}))]).await;
+        assert_eq!(clips(&chat)[2], json!({"video": "<Ab>", "in": 72, "out": 120, "framing": "fit"}));
+        chat.does("All of it", &[change(json!({"clip": "Ab", "do": "change", "from_s": 0, "to_s": 6}))]).await;
+        let did = chat.does("Ae once more, for three seconds", &[change(json!({"clip": "Ae", "do": "put_in", "nth": 2, "seconds": 3})), change(json!({"clip": "Ae", "do": "take_out", "nth": 3})), change(json!({"clip": "Ae", "do": "put_in"}))]).await;
+        assert_eq!((chat.field("Ae", "duration_s").as_f64(), &clips(&chat)[1], &clips(&chat)[4]), (Some(6.0), &json!({"video": "<Ae>", "out": 144}), &json!({"video": "<Ae>", "out": 72})), "{did:?}");
+        assert!(did[1].output.contains("Ae is in the film only 2 times.") && did[2].output.contains("Ae is in the film already and stays where it is."), "{did:?}");
+        chat.does("Once is enough", &[change(json!({"clip": "Ae", "do": "take_out", "nth": 2}))]).await;
         chat.does("Aa again at the end, without its first use", &[change(json!({"clip": "Aa", "do": "put_in", "nth": 2, "from_s": 2, "to_s": 4}))]).await;
         assert_eq!(names(&chat), "Aa Ae Ab Ac Aa");
         chat.does("Only the last one, shorter", &[change(json!({"clip": "Aa", "do": "change", "nth": 2, "to_s": 1})), change(json!({"clip": "Aa", "do": "take_out"})), change(json!({"clip": "Ae", "do": "take_out"}))]).await;
