@@ -22,12 +22,20 @@ thread_local! {
     pub(crate) static CUT_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-fn fewest_rows() -> usize {
+pub(super) fn fewest_rows() -> usize {
     #[cfg(test)]
     if let Some(rows) = CUT_FROM.get() {
         return rows;
     }
     FEWEST_ROWS
+}
+
+/// A part of a stretch's rows has so many at least. One of its products may still get fewer, where the part holds the end of one kind of
+/// row and the beginning of the next. On an RTX 5090 cuBLASLt computed a product in 16 bits (3,072 numbers in, 24 out) to the
+/// same bits for 57,344 rows and for 7,168, but for 3,584 it was off by far more than a last bit (cr-826). Another card may change
+/// over elsewhere.
+pub(super) fn fewest_in_a_part() -> usize {
+    if fewest_rows() < FEWEST_ROWS { 1 } else { FEWEST_ROWS }
 }
 
 /// A group's Q, K and V are made from so many parts of the rows, one after the other, as each part's norm lies beside them in
