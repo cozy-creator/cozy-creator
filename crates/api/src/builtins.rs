@@ -54,6 +54,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/flux.3-klein",
     "_/ideogram-4-6",
     "_/ltx-2.5",
+    "_/magi-2",
     "_/magi-2-preview",
     "_/qwen-image-2",
     "_/minimax-h3",
@@ -783,7 +784,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 18);
+        assert_eq!(BUILTINS.len(), 19);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -1379,7 +1380,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 18);
+        assert_eq!(actual_servable.len(), 19);
 
         for target in [
             "_/birefnet",

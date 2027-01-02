@@ -208,6 +208,9 @@ fn by_keys(
     if all(&["decoder.conv_in.conv.weight", "decoder.mid_block.resnets.0.conv1.conv.weight", "decoder.up_blocks.0.upsamplers.0.resample.1.weight"]) {
         return Some("cozy.magi_2.video_decoder/1");
     }
+    if has("decoder.layers.1.layers.0.alpha") && has("transformers.layers.0.pre_norm.weight") {
+        return Some("cozy.ear_vae.decoder/1");
+    }
     if has("decoder.layers.1.layers.0.alpha") && (has("decoder.layers.0.weight_v") || has("decoder.layers.0.weight")) {
         return Some("cozy.stable_audio_open.decoder/1");
     }
