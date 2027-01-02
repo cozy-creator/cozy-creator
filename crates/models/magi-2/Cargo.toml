@@ -27,7 +27,7 @@ tensorfs = { workspace = true, default-features = false }
 
 [dev-dependencies]
 strassen = { path = "../../strassen", features = ["test-hooks"] }
-tracing-subscriber = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [[example]]
 name = "parts_card"
