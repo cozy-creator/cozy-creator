@@ -76,6 +76,17 @@ impl WeightResolver for InEightBits {
     }
 }
 
+#[test]
+fn plans_at_cards() {
+    let (video, audio) = (Stream { heads: 32, head_dim: 128 }, Stream { heads: 32, head_dim: 64 });
+    let c = TransformerConfig { video, audio, layers: 2, eps: 1e-6, rope_theta: 1e4, longest: [20.0, 2048.0, 2048.0] };
+    for (what, latents) in [("720p, 5 s", [16, 22, 40]), ("720p, 20 s", [61, 22, 40]), ("1080p, 12 s", [37, 34, 60])] {
+        for stripes in [1, 8] {
+            strassen::exec::finer::at_cards(&format!("LTX 2.5 {what}, feed-forward in {stripes}"), &step(&c, &InEightBits, latents, 0, stripes), ExecTarget::Sm120, |_, _| 1 << 20);
+        }
+    }
+}
+
 /// A run is let in by what [`least_step_bytes`] says, and then has to fit, on a card with more memory as well, where the tokens go in
 /// fewer parts.
 #[test]

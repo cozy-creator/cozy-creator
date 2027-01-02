@@ -884,6 +884,21 @@ mod tests {
         decode_f32_slice(&out.outputs[&out_id], desc.dtype).unwrap()
     }
 
+    #[test]
+    fn plans_at_cards() {
+        let cfg = Ideogram46Config::dev();
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if t.quantizable { strassen::exec::WeightEncoding::Int8 } else { strassen::exec::WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        for (what, text, picture) in [("1 MP", 512, 4_096), ("4 MP", 512, 16_384), ("4 MP, 4 references", 512 + 4 * 4_096, 16_384)] {
+            let step = record_ideogram46_step_graph(&cfg, 1, text, picture, DType::Bf16, &r).unwrap();
+            strassen::exec::finer::at_cards(&format!("Ideogram 4.6 {what}"), &step, strassen::exec::ExecTarget::Sm89, |_, _| 1 << 20);
+        }
+    }
+
     /// On a card that has 160 MiB less than a 6 GB card says it has (cr-741): 4 MP from four references.
     #[test]
     fn a_step_gets_through_on_a_card_with_less_than_it_says() {

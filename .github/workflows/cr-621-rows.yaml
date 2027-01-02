@@ -15,7 +15,7 @@ jobs:
         with: { cache-on-failure: true }
       - name: does it compile
         id: compiles
-        run: cargo check --release -p strassen -p magi-2 -p flux-3-klein -p qwen-image-2 -p minimax-h3 --lib --tests --examples 2>&1 | grep -E "^error|parts.rs|finer.rs" -A14 | tee errors.txt | head -150; ! grep -q "^error" errors.txt
+        run: cargo check --release -p strassen -p magi-2 -p flux-3-klein -p qwen-image-2 -p minimax-h3 -p ltx-2-5 -p ideogram-4-6 --lib --tests --examples 2>&1 | grep -E "^error|parts.rs|finer.rs" -A14 | tee errors.txt | head -150; ! grep -q "^error" errors.txt
       - name: the tests of parts, groups and waiting
         run: |
           set -o pipefail; cargo test -p strassen --lib -- exec::parts exec::heads exec::finer exec::waiting author::session 2>&1 | tail -60
@@ -27,7 +27,7 @@ jobs:
         run: RUST_BACKTRACE=1 target/release/examples/fills
       - name: the others' plans
         if: always() && steps.compiles.outcome == 'success'
-        run: cargo test --release -p flux-3-klein -p qwen-image-2 -p minimax-h3 --lib -- plans_at_cards --nocapture --test-threads 1 2>&1 | grep -vE "Compiling|Download|warning" | tail -120
+        run: cargo test --release -p flux-3-klein -p qwen-image-2 -p minimax-h3 -p ltx-2-5 -p ideogram-4-6 --lib --test card -- plans_at_cards --nocapture --test-threads 1 2>&1 | grep -vE "Compiling|Download|warning" | grep -E 'CARD|WAYS|^error|test result|panicked'
   program:
     runs-on: ubuntu-22.04
     timeout-minutes: 60

@@ -190,6 +190,7 @@ pub fn at_cards(what: &str, graph: &OpGraph, target: ExecTarget, space: impl Fn(
             (said, hash.finish(), way.into_inner(), from.elapsed().as_secs_f32())
         };
         let (before, now) = (plans(true), plans(false));
+        if card == 6 { println!("WAYS {what}: groups of heads {}, rows in parts {}, {} nodes", has_groups(graph), has_rows(graph), graph.nodes.len()); }
         println!("CARD {what} at {card} GB ({room} MiB): {} | before: {} [{}] | now: {} [{}] {:.1} s", if before.1 == now.1 { "THE SAME PLAN" } else { "ANOTHER PLAN" }, before.0, before.2.join(", "), now.0, now.2.join(", "), now.3);
     }
 }
