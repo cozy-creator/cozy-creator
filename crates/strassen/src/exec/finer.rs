@@ -83,7 +83,7 @@ pub(crate) fn plans_that_fit(
     let in_sequence = !by_heads && !by_rows && has_rows(graph) && !AS_BEFORE.load(std::sync::atomic::Ordering::Relaxed);
     let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (Pieces::Heads, groups));
     let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (Pieces::Rows, parts));
-    let of_sequence = [2, 4, 8, 16].into_iter().filter(|_| in_sequence).map(|parts| (Pieces::Rows, parts));
+    let of_sequence = [2, 4, 8].into_iter().filter(|_| in_sequence).map(|parts| (Pieces::Rows, parts));
     for (pieces, count) in groups.chain(parts).chain(of_sequence) {
         let Some(needs) = least(&plans) else { break };
         if needs <= room {
@@ -101,6 +101,9 @@ pub(crate) fn plans_that_fit(
         // Less than the whole needs, and no refusal in place of plans that run.
         if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
             (plans, right_for.below) = (cut, needs + block);
+        } else if in_sequence {
+            // What is widest now has no rows to cut, and finer plans take long to make.
+            break;
         }
     }
     if let Some(needs) = least(&plans).filter(|_| by_heads || by_rows || in_sequence) {
@@ -182,12 +185,11 @@ pub fn at_cards(what: &str, graph: &OpGraph, target: ExecTarget, space: impl Fn(
                     let needs = plans.least_bytes().unwrap_or(0);
                     format!("{} needs {} MiB, right from {}", if needs <= room << 20 { "FITS" } else { "no" }, needs >> 20, right.from >> 20)
                 }
-                Err(err) => format!("no: {err}").chars().take(160).collect(),
+                Err(err) => { let said: String = format!("no: {err}").chars().take(160).collect(); said.hash(&mut hash); said }
             };
-            said.hash(&mut hash);
             (said, hash.finish(), way.into_inner(), from.elapsed().as_secs_f32())
         };
         let (before, now) = (plans(true), plans(false));
-        println!("CARD {what} at {card} GB ({room} MiB): {} | before: {} [{}] | now: {} [{}] {:.1} s", if before.1 == now.1 && before.0 == now.0 { "THE SAME PLAN" } else { "ANOTHER PLAN" }, before.0, before.2.join(", "), now.0, now.2.join(", "), now.3);
+        println!("CARD {what} at {card} GB ({room} MiB): {} | before: {} [{}] | now: {} [{}] {:.1} s", if before.1 == now.1 { "THE SAME PLAN" } else { "ANOTHER PLAN" }, before.0, before.2.join(", "), now.0, now.2.join(", "), now.3);
     }
 }

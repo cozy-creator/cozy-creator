@@ -804,7 +804,7 @@ pub(crate) mod tests {
                 for name in ["attention", "mlp"] {
                     let flat = net.reshape(streams, [1, rows, all])?;
                     let said = by_kind(net, flat, &|net, kind, x| net.linear(&format!("{name}_said.{kind}"), net.rms_norm("", x, 1e-6)?, 2 * STREAMS + STREAMS * STREAMS))?;
-                    let said = net.reshape(said, [rows, 2 * STREAMS + STREAMS * STREAMS])?;
+                    let said = net.cast(net.reshape(said, [rows, 2 * STREAMS + STREAMS * STREAMS])?, DType::F32)?;
                     let mix = net.reshape(net.slice(said, 1, 2 * STREAMS, STREAMS * STREAMS)?, [rows, STREAMS, STREAMS])?;
                     let sum = net.softplus(net.subtract(net.slice(mix, 2, 1, 1)?, net.slice(mix, 2, 0, 1)?)?)?;
                     let mix = net.subtract(mix, net.expand(sum, &[rows, STREAMS, STREAMS])?)?;
@@ -832,12 +832,16 @@ pub(crate) mod tests {
         (0..2).map(|kind| net.linear(&format!("end.{kind}"), net.rms_norm("", net.slice(flat, 1, kinds[..kind].iter().sum(), kinds[kind])?, 1e-6)?, 2)).collect()
     }
 
-    fn sequence_graph(kinds: [usize; 3]) -> (OpGraph, Arc<CheckpointWeightStore>) {
+    fn sequence_graph(dtype: DType, kinds: [usize; 3]) -> (OpGraph, Arc<CheckpointWeightStore>) {
         let (store, all, rows) = (Arc::new(CheckpointWeightStore::new()), STREAMS * WIDTH, kinds.iter().sum::<usize>());
         let mut seed = 0;
         let mut put = |name: String, shape: &[usize]| {
             seed += 1;
-            store.insert_f32("net", name, shape.to_vec(), &numbers(shape.iter().product(), seed)).unwrap();
+            let numbers = numbers(shape.iter().product(), seed);
+            match dtype {
+                DType::Bf16 => store.insert_bf16("net", name, shape.to_vec(), &numbers).unwrap(),
+                _ => store.insert_f32("net", name, shape.to_vec(), &numbers).unwrap(),
+            };
         };
         for kind in 0..3 {
             put(format!("in.{kind}.weight"), &[all, 5]);
@@ -858,14 +862,14 @@ pub(crate) mod tests {
                 put(&format!("down.{kind}"), &[WIDTH, 4 * WIDTH]);
             }
         }
-        let of = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
+        let of = |shape: &[usize], dtype| TensorDesc::contiguous(shape.to_vec(), dtype);
         let inputs = [
-            ("picture", of(&[1, kinds[0], 5])),
-            ("sound", of(&[1, kinds[1], 5])),
-            ("text", of(&[1, kinds[2], 5])),
-            ("time", of(&[1, 4])),
-            ("cos", of(&[rows, 3])),
-            ("sin", of(&[rows, 3])),
+            ("picture", of(&[1, kinds[0], 5], dtype)),
+            ("sound", of(&[1, kinds[1], 5], dtype)),
+            ("text", of(&[1, kinds[2], 5], dtype)),
+            ("time", of(&[1, 4], dtype)),
+            ("cos", of(&[rows, 3], DType::F32)),
+            ("sin", of(&[rows, 3], DType::F32)),
         ];
         (Net::record_multi_with_slot("net", &inputs, store.as_ref(), |net, xs| sequence(net, xs, kinds)).unwrap(), store)
     }
@@ -873,7 +877,7 @@ pub(crate) mod tests {
     #[test]
     fn parts_of_a_sequence_make_what_the_whole_makes() {
         crate::exec::heads::CUT_FROM.set(Some(6));
-        let (graph, store) = sequence_graph([11, 6, 4]);
+        let (graph, store) = sequence_graph(DType::F32, [11, 6, 4]);
         let whole = result(&graph, &store);
         let launched = |graph: &OpGraph, name: &str| graph.nodes.iter().filter(|node| node.name.contains(name) && matches!(node.op, OpKind::Linear { .. })).count();
         assert!(has_rows(&graph) && !has_parts(&graph) && !crate::exec::heads::has_groups(&graph));
@@ -899,7 +903,7 @@ pub(crate) mod tests {
     fn a_sequence_in_parts_needs_little_beside_its_streams() {
         crate::exec::heads::CUT_FROM.set(Some(6));
         let kinds = [1600, 300, 100];
-        let (graph, _) = sequence_graph(kinds);
+        let (graph, _) = sequence_graph(DType::Bf16, kinds);
         let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
         let plans = |graph: &OpGraph, policy| compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0));
         let needs = |room: u64| crate::exec::finer::plans_that_fit(&graph, room, None, false, |graph, pieces| {

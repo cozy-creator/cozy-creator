@@ -273,6 +273,9 @@ fn main() {
         let texts: &[&str] = if flagship { &["prompt_embeds"] } else { &["prompt_embeds", "null_prompt_embeds"] };
         let clips: Vec<Rows> = texts.iter().map(|name| Rows { picture: [shape[1], shape[2], shape[3]], sound: given["audio_latent"].0[0], text: text[*name].0[0] }).collect();
         let (graph, tables) = step(&c, &weights, &clips);
+        if args[1] == "alone" {
+            return each_alone(&card, &graph, &chance);
+        }
         let time = &given["time"].1;
         let mut feed = vec![time[..4].to_vec(), if flagship { time[4..8].to_vec() } else { time[..4].to_vec() }];
         for (name, turns) in texts.iter().zip(&tables) {
