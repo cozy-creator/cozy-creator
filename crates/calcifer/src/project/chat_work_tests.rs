@@ -2811,8 +2811,8 @@ fn a_wrong_plan_does_nothing_and_every_fault_is_named() {
         make(&chat.api, &chat.project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Late"}})).await;
         let before = chat.boxes();
         let did = chat.does("Two shots of a harbor", &[
-            ("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0)], "film": [{"clip": "Quay"}, {"clip": "note"}]})),
-            ("plan_timeline", json!({"name": "shot_1", "film": []})),
+            ("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0)], "changes": [{"clip": "note", "do": "put_in"}]})),
+            ("plan_timeline", json!({"name": "shot_1"})),
         ]).await;
         assert!(did.iter().all(|did| did.failed), "{did:?}");
         assert!(did[0].output.contains("note is no video"), "{}", did[0].output);
@@ -2827,8 +2827,7 @@ fn a_wrong_plan_does_nothing_and_every_fault_is_named() {
 fn a_plan_that_is_too_long_hears_of_the_gaps() {
     deep(async {
         let mut chat = Chat::new().await;
-        let film = json!([{"clip": "Quay"}, {"clip": "Crane"}]);
-        chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0)], "film": film}))]).await;
+        chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0)]}))]).await;
         chat.project.folder.edit(|written| {
             let held = written.boxes.iter_mut().find(|held| held.name == "Storm").unwrap();
             let mut tracks = held.get("tracks").unwrap().clone();
@@ -2836,7 +2835,7 @@ fn a_plan_that_is_too_long_hears_of_the_gaps() {
             held.set("tracks", tracks);
             Ok(())
         }).unwrap();
-        let did = chat.does("Twelve seconds", &[("plan_timeline", json!({"name": "Storm", "length_s": 12, "film": film}))]).await;
+        let did = chat.does("Twelve seconds", &[("plan_timeline", json!({"name": "Storm", "length_s": 12}))]).await;
         assert!(!did[0].failed && did[0].output.contains("The film lasts 16.0 seconds and not 12: Quay 6.0, a gap of 4.0, Crane 6.0."), "{}", did[0].output);
         chat.api.down().await.unwrap();
     });
@@ -2859,7 +2858,7 @@ fn a_plan_leaves_the_other_rows_alone() {
         let plan = |more: Value| ("plan_timeline", [json!({"name": "Storm"}), more].iter().flat_map(|part| part.as_object().unwrap().clone()).collect::<Map<_, _>>().into());
         let did = chat.does("The crane first", &[
             ("read_box", json!({"name": "Storm"})),
-            plan(json!({"length_s": 12, "film": [{"clip": "Crane"}, {"clip": "Quay"}, {"clip": "Seal"}]})),
+            plan(json!({"length_s": 12, "changes": [{"clip": "Crane", "do": "move", "after": "start"}, {"clip": "Seal", "do": "put_in"}]})),
         ]).await;
         assert!(did.iter().all(|did| !did.failed), "{did:?}");
         let read: Value = serde_json::from_str(did[0].output.split("\n---\n").next().unwrap()).unwrap();
@@ -2873,7 +2872,7 @@ fn a_plan_leaves_the_other_rows_alone() {
         let did = chat.does("A longer seal", &[
             plan(json!({"length_s": 12, "shots": [shot("Seal", "A seal.", 15.0)]})),
             plan(json!({"length_s": 13, "aspect_ratio": "9:16", "shots": [shot("Quay", "Rain.", 6.0), shot("Seal", "A seal.", 15.0)]})),
-            plan(json!({"film": [{"clip": "Seal", "seconds": 3}]})),
+            plan(json!({"changes": [{"clip": "Seal", "do": "change", "seconds": 3}]})),
         ]).await;
         assert!(did.iter().all(|did| !did.failed), "{did:?}");
         assert!(did[0].output.contains("A clip in another row goes on for 4.0 seconds after the film's own.") && !did[0].output.contains("The film lasts"), "{}", did[0].output);
@@ -2884,8 +2883,54 @@ fn a_plan_leaves_the_other_rows_alone() {
     });
 }
 
+/// A film its person has trimmed by hand gets what a call puts in, takes out, moves or changes, and nothing else of it is touched: what was cut stays
+/// out until it's put in by name, and a clip that plays twice can be told apart.
+#[test]
+fn a_plan_changes_only_the_clips_it_names() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let names = |chat: &Chat| {
+            let clips = chat.field("Storm", "tracks")[0]["clips"].as_array().unwrap().clone();
+            clips.iter().map(|clip| clip.as_str().or(clip["video"].as_str()).unwrap().trim_matches(['<', '>']).to_owned()).collect::<Vec<_>>().join(" ")
+        };
+        let plan = |more: Value| ("plan_timeline", [json!({"name": "Storm"}), more].iter().flat_map(|part| part.as_object().unwrap().clone()).collect::<Map<_, _>>().into());
+        let change = |change: Value| plan(json!({"changes": [change]}));
+        let shots = ["Aa", "Ab", "Ac", "Ad"].map(|name| shot(name, "Rain.", 6.0));
+        chat.does("Rain", &[plan(json!({"shots": shots}))]).await;
+        let mut tracks = chat.field("Storm", "tracks");
+        tracks[0]["clips"].as_array_mut().unwrap().truncate(2);
+        tracks[0]["clips"][1]["framing"] = json!("fit");
+        chat.edits("Storm", json!({"fields": {"tracks": tracks}})).await;
+
+        let did = chat.does("One more", &[plan(json!({"shots": [shot("Ae", "Wind.", 6.0)], "changes": [{"clip": "Ae", "do": "put_in", "after": "Aa"}]}))]).await;
+        assert!(!did[0].failed && names(&chat) == "Aa Ae Ab", "{did:?}");
+        let did = chat.does("Ac back at the beginning", &[change(json!({"clip": "Ac", "do": "put_in", "after": "start"})), change(json!({"clip": "Ad", "do": "move", "after": "Aa"}))]).await;
+        assert!(names(&chat) == "Ac Aa Ae Ab" && did[0].said == "Changed Storm: put in Ac" && did[1].output.contains("Ad isn't in the film."), "{did:?}");
+        // Put in once more, it's moved and no copy. Behind one that isn't there, it stays where it was.
+        let did = chat.does("Move", &[change(json!({"clip": "Ac", "do": "put_in", "after": "Ab"})), change(json!({"clip": "Ae", "do": "move", "after": "Ad"}))]).await;
+        assert!(names(&chat) == "Aa Ae Ab Ac" && did[1].output.contains("no clip Ad that Ae could come after"), "{did:?}");
+        // One end of a cut moves and the other stays. A second use is a part of its shot, which keeps its length and its first use.
+        let clips = |chat: &Chat| chat.field("Storm", "tracks")[0]["clips"].clone();
+        chat.does("Two to four", &[change(json!({"clip": "Ab", "do": "change", "from_s": 2, "to_s": 4}))]).await;
+        chat.does("One more second", &[change(json!({"clip": "Ab", "do": "change", "to_s": 5}))]).await;
+        assert_eq!(clips(&chat)[2], json!({"video": "<Ab>", "in": 48, "out": 120, "framing": "fit"}));
+        chat.does("A second less at its beginning", &[change(json!({"clip": "Ab", "do": "change", "from_s": 3}))]).await;
+        assert_eq!(clips(&chat)[2], json!({"video": "<Ab>", "in": 72, "out": 120, "framing": "fit"}));
+        chat.does("All of it", &[change(json!({"clip": "Ab", "do": "change", "from_s": 0, "to_s": 6}))]).await;
+        let did = chat.does("Ae once more, for three seconds", &[change(json!({"clip": "Ae", "do": "put_in", "nth": 2, "seconds": 3})), change(json!({"clip": "Ae", "do": "take_out", "nth": 3})), change(json!({"clip": "Ae", "do": "put_in"}))]).await;
+        assert_eq!((chat.field("Ae", "duration_s").as_f64(), &clips(&chat)[1], &clips(&chat)[4]), (Some(6.0), &json!({"video": "<Ae>", "out": 144}), &json!({"video": "<Ae>", "out": 72})), "{did:?}");
+        assert!(did[1].output.contains("Ae is in the film only 2 times.") && did[2].output.contains("Ae is in the film already and stays where it is."), "{did:?}");
+        chat.does("Once is enough", &[change(json!({"clip": "Ae", "do": "take_out", "nth": 2}))]).await;
+        chat.does("Aa again at the end, without its first use", &[change(json!({"clip": "Aa", "do": "put_in", "nth": 2, "from_s": 2, "to_s": 4}))]).await;
+        assert_eq!(names(&chat), "Aa Ae Ab Ac Aa");
+        chat.does("Only the last one, shorter", &[change(json!({"clip": "Aa", "do": "change", "nth": 2, "to_s": 1})), change(json!({"clip": "Aa", "do": "take_out"})), change(json!({"clip": "Ae", "do": "take_out"}))]).await;
+        assert_eq!(chat.field("Storm", "tracks")[0]["clips"], json!([{"video": "<Ab>", "out": 144, "framing": "fit"}, "<Ac>", {"video": "<Aa>", "out": 24}]));
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// A plan is taken as it's meant: a shot called as the film gets a name of its own, what the person brought in is shown as it is, a clip's length is its
-/// shot's, longer than before too, and a new shot that the film doesn't name comes at its end.
+/// shot's, longer than before too, and a new shot that `changes` doesn't name comes at its end.
 #[test]
 fn a_plan_is_taken_as_it_is_meant() {
     deep(async {
@@ -2893,9 +2938,9 @@ fn a_plan_is_taken_as_it_is_meant() {
         let clips = |chat: &Chat| chat.field("Walk", "tracks")[0]["clips"].clone();
         let did = chat.does("A walk to the gate, 10 seconds", &[
             ("plan_timeline", json!({"name": "Walk", "length_s": 10, "shots": [{"shot": "Walk", "prompt": "A walk."}, {"shot": "Gate", "prompt": "A gate."}],
-                "film": [{"clip": "Walk", "seconds": 6}, {"clip": "Gate", "seconds": 4}]})),
-            ("plan_timeline", json!({"name": "Walk", "film": [{"clip": "Walk_2", "seconds": 12}]})),
-            ("plan_timeline", json!({"name": "Walk", "shots": [{"shot": "Door", "prompt": "A door."}, {"shot": "shot_1", "seconds": 3.0}], "film": [{"clip": "shot_1", "seconds": 3}, {"clip": "Walk_2"}]})),
+                "changes": [{"clip": "Walk", "do": "put_in", "seconds": 6}, {"clip": "Gate", "do": "put_in", "after": "Walk", "seconds": 4}]})),
+            ("plan_timeline", json!({"name": "Walk", "changes": [{"clip": "Walk_2", "do": "change", "seconds": 12}, {"clip": "Gate", "do": "take_out"}]})),
+            ("plan_timeline", json!({"name": "Walk", "shots": [{"shot": "Door", "prompt": "A door."}, {"shot": "shot_1", "seconds": 3.0}], "changes": [{"clip": "shot_1", "do": "put_in", "after": "start", "seconds": 3}]})),
         ]).await;
         assert!(did.iter().all(|did| !did.failed), "{did:?}");
         assert_eq!(did[0].said, "Made Walk: made Walk_2 and Gate");
@@ -2915,8 +2960,8 @@ fn a_plan_is_taken_as_it_is_meant() {
 fn a_film_changed_in_part_keeps_the_rest() {
     deep(async {
         let mut chat = Chat::new().await;
-        let film = json!([{"clip": "Crane"}, {"clip": "shot_1", "seconds": 10}, {"clip": "Quay"}]);
-        let did = chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0)], "film": film}))]).await;
+        let film = json!([{"clip": "Crane", "do": "move", "after": "start"}, {"clip": "shot_1", "do": "put_in", "after": "Crane", "seconds": 10}]);
+        let did = chat.does("Rain and wind", &[("plan_timeline", json!({"name": "Storm", "shots": [shot("Quay", "Rain.", 6.0), shot("Crane", "Wind.", 6.0)], "changes": film}))]).await;
         assert_eq!(did[0].made.iter().map(|made| &*made.name).collect::<Vec<_>>(), ["Storm"], "{did:?}");
         let clips = |chat: &Chat| chat.field("Storm", "tracks")[0]["clips"].clone();
         chat.project.folder.edit(|written| {
@@ -2929,11 +2974,11 @@ fn a_film_changed_in_part_keeps_the_rest() {
         Walk::new(&chat.api, &chat.project).record(None, "shot_1", "image", Version { id: id_of(8), number: 2, files: BTreeMap::from([("image".into(), format!("sha256:{}", "a".repeat(64)))]), ..Default::default() }, "take", false, |_, _, _| {}).unwrap();
 
         let (quay, crane) = (json!({"video": "<Quay>", "out": 144}), json!({"video": "<Crane>", "out": 144}));
-        let plan = |film: Value| ("plan_timeline", json!({"name": "Storm", "film": film}));
+        let plan = |changes: Value| ("plan_timeline", json!({"name": "Storm", "changes": changes}));
         let did = chat.does("Put the quay first, and show take 2 of the fox", &[
             ("read_box", json!({"name": "Storm"})),
-            plan(json!([{"clip": "Quay"}, {"clip": "Crane"}, {"clip": "shot_1"}])),
-            plan(json!([{"clip": "Quay"}, {"clip": "Crane"}, {"clip": "shot_1.2"}])),
+            plan(json!([{"clip": "Quay", "do": "move", "after": "start"}])),
+            plan(json!([{"clip": "shot_1.2", "do": "change"}])),
         ]).await;
         assert!(did.iter().all(|did| !did.failed), "{did:?}");
         assert_eq!(clips(&chat), json!([quay, crane, {"image": "<shot_1.2>", "frames": 240, "framing": "fit"}]));
@@ -3160,10 +3205,10 @@ fn a_shot_says_how_it_follows() {
         assert_eq!((chat.field("Quay", "prompt"), chat.field("Back", "prompt")), (json!("<last-frame:shot_2> <shot_1> stands on a quay. <d>[English] Hello.</d>"), json!("<first-frame:shot_2> <shot_1> from behind.")));
         assert_eq!(chat.field("Roof", "prompt"), "<last-frame:shot_2> A roof.");
         // A name with a dot is another box's, never that of the one it begins with.
-        let dotted = json!({"name": "Dots", "shots": [made("Pier", "A pier.", json!({"seconds": 6})), made("Pier.Night", "A pier at night.", json!({"follows": "meets", "after": "Pier.Dawn", "picture": "shot_2"}))], "film": [{"clip": "Pier"}, {"clip": "Pier.Night", "seconds": 9}]});
+        let dotted = json!({"name": "Dots", "shots": [made("Pier", "A pier.", json!({"seconds": 6})), made("Pier.Night", "A pier at night.", json!({"follows": "meets", "after": "Pier.Dawn", "picture": "shot_2"}))], "changes": [{"clip": "Pier.Night", "do": "change", "seconds": 9}]});
         assert!(!chat.does("Two piers", &[("plan_timeline", dotted)]).await[0].failed);
         assert_eq!((chat.field("Pier", "prompt"), chat.field("Pier", "duration_s").as_f64(), chat.field("Pier_Night", "duration_s").as_f64()), (json!("A pier."), Some(6.0), Some(9.0)));
-        let dusk = chat.does("At dusk", &[("plan_timeline", json!({"name": "Dots", "film": [{"clip": "Pier"}, {"clip": "Pier.Dusk", "seconds": 12}]}))]).await;
+        let dusk = chat.does("At dusk", &[("plan_timeline", json!({"name": "Dots", "changes": [{"clip": "Pier.Dusk", "do": "put_in", "seconds": 12}]}))]).await;
         assert!(!dusk[0].failed && dusk[0].output.contains("leaves out Pier_Dusk"), "{dusk:?}");
         assert_eq!(chat.field("Pier", "duration_s").as_f64(), Some(6.0));
         // Far off, it's said and what's right in the call stays.
@@ -3175,9 +3220,9 @@ fn a_shot_says_how_it_follows() {
         assert!(chat.field("One", "duration_s").as_f64() == Some(15.0) && chat.field("Three", "duration_s").as_f64().unwrap() <= 14.0, "{even:?}");
         // Where that isn't enough, it's said how much more has to be shown, and asked for twice it comes to the same.
         let three = json!([made("Low", "A quay.", json!({"seconds": 14})), made("Mid", "A crane.", json!({"seconds": 16})), made("High", "A roof.", json!({"seconds": 10}))]);
-        let film = json!([{"clip": "Low", "seconds": 14}, {"clip": "Mid", "seconds": 16}, {"clip": "High", "seconds": 10}]);
+        let film = json!([("Low", 14), ("Mid", 16), ("High", 10)].map(|(clip, seconds)| json!({"clip": clip, "do": "change", "seconds": seconds})));
         let lasts = |chat: &Chat| ["Low", "Mid", "High"].map(|name| chat.field(name, "duration_s").as_f64().unwrap());
-        for call in [json!({"name": "Fifty", "length_s": 50, "shots": three}), json!({"name": "Fifty", "length_s": 50, "film": film})] {
+        for call in [json!({"name": "Fifty", "length_s": 50, "shots": three}), json!({"name": "Fifty", "length_s": 50, "changes": film})] {
             let fifty = chat.does("Fifty seconds", &[("plan_timeline", call)]).await;
             assert!(!fifty[0].failed && fifty[0].output.contains("The film lasts 46.0 seconds and not 50") && fifty[0].output.contains("add shots that last 4 seconds together"), "{fifty:?}");
             assert_eq!(lasts(&chat), [15.0, 16.0, 15.0]);
@@ -3216,9 +3261,9 @@ fn a_shot_says_how_it_follows() {
         // A shot that's added to a film as long as asked for keeps its time, and what's too much is said.
         let as_long = serde_json::from_str::<Value>(&other[0].output).unwrap()["length_s"].clone();
         let added = chat.does("And the sea once more", &[("plan_timeline", json!({"name": "Fifty", "length_s": as_long, "shots": [made("Sea_again", "The sea, later.", json!({"seconds": 5}))]}))]).await;
-        assert!(!added[0].failed && added[0].output.contains("Leave shots out, or make some shorter") && chat.field("Sea_again", "duration_s").as_f64() == Some(5.0), "{added:?}");
+        assert!(!added[0].failed && added[0].output.contains("Take shots out, or make some shorter") && chat.field("Sea_again", "duration_s").as_f64() == Some(5.0), "{added:?}");
         // A shot may be written before its picture is made, and the film before a shot of it.
-        let early = chat.does("Another end", &[("plan_timeline", json!({"name": "Early", "shots": [made("Gate", "A gate.", json!({"picture": "Gate_wide"}))], "film": [{"clip": "Gate"}, {"clip": "Later"}]}))]).await;
+        let early = chat.does("Another end", &[("plan_timeline", json!({"name": "Early", "shots": [made("Gate", "A gate.", json!({"picture": "Gate_wide"}))], "changes": [{"clip": "Later", "do": "put_in"}]}))]).await;
         assert!(!early[0].failed && early[0].output.contains("no image box called Gate_wide") && early[0].output.contains("leaves out Later"), "{early:?}");
         assert_eq!(chat.field("Gate", "prompt"), "A gate.");
         // A name written as it's said is the box's, in a shot and in a picture made from one.
