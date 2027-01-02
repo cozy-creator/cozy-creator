@@ -1,22 +1,32 @@
 //! 8-bit attention in which each key's score gets a number of its own, one for all heads or one for each, and several query heads may
-//! share a key head. comfy-kitchen's kernel does both.
+//! share a key head. comfy-kitchen's kernels do both, with every pair or with the pairs that count (`AttentionMask::SolBlockSparse`).
 //!
 //! MAGI-2's learned sinks are such a bias: one more key and value of zeros, whose score is the head's sink.
 
 use super::*;
-use crate::cuda_ffi::{Int8Attention, StreamHandle};
+use crate::cuda_ffi::{BlockSparse, Int8Attention, StreamHandle};
 use crate::exec::cuda_bind::key_bias_strides;
 use crate::exec::graph::{AttentionParams, AttnExtraMeta};
 
 pub(super) const KERNEL: &str = "cuda_backend::int8_attention_key_bias";
+pub(super) const SPARSE: &str = "cuda_backend::int8_block_sparse_attention_key_bias";
 
 fn int(n: usize) -> Result<i32, Error> {
     i32::try_from(n).map_err(|_| Error::Config(format!("{n} is too many for a 32-bit count")))
 }
 
 /// Everything but the addresses.
-fn attention(params: &AttentionParams, q: &TensorDesc, k: &TensorDesc) -> Result<Int8Attention, Error> {
+pub(super) fn attention(params: &AttentionParams, q: &TensorDesc, k: &TensorDesc) -> Result<Int8Attention, Error> {
+    let sparse = match params.mask {
+        AttentionMask::SolBlockSparse { sink_tokens, sink_q_tokens, tau, extra_tokens, exact_at_end, .. } => {
+            let sink_q_tokens = sink_q_tokens.or(exact_at_end.then_some(sink_tokens));
+            let (sink_q, sink_k) = sol_effective_sink_tokens(sink_tokens, sink_q_tokens, q.shape[1], k.shape[1]);
+            Some(BlockSparse { tau: tau.to_f32(), sink_q_tokens: int(sink_q)?, sink_k_tokens: int(sink_k)?, extra_tokens: int(extra_tokens)?, exact_at_end })
+        }
+        _ => None,
+    };
     Ok(Int8Attention {
+        sparse,
         batch: int(q.shape[0])?,
         heads: int(params.heads)?,
         kv_heads: int(params.kv_heads)?,
@@ -28,8 +38,8 @@ fn attention(params: &AttentionParams, q: &TensorDesc, k: &TensorDesc) -> Result
     })
 }
 
-pub(super) fn workspace_bytes(cuda: &CudaEngineInner, params: &AttentionParams, q: &TensorDesc, k: &TensorDesc) -> Result<u64, Error> {
-    cuda.ops().int8_attention_workspace_bytes(&attention(params, q, k)?)
+pub(super) fn workspace_bytes(cuda: &CudaEngineInner, params: &AttentionParams, q: &TensorDesc, k: &TensorDesc, key_bias: bool) -> Result<u64, Error> {
+    cuda.ops().int8_attention_workspace_bytes(&attention(params, q, k)?, key_bias)
 }
 
 /// `at` holds the addresses of q, k, v and the result.

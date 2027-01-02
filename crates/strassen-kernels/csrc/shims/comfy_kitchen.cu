@@ -703,15 +703,66 @@ STRASSEN_EXPORT int window_attention_3d(
 
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
 
-// Deterministic workspace size for `comfy-kitchen v0.2.44` Sol-Attn (`HEAD_DIM == 128`, `n_tok == 0`).
+namespace {
+
+// What Sol-Attn needs when the query heads of one key head run at a time, each with its own bias: it takes one bias for a whole
+// batch entry, so each query head is an entry of its own, and it writes those one after the other instead of side by side.
+struct SolKeyHeadPlan {
+    int group;
+    size_t bias_off, out_off, total;
+};
+
+bool sol_key_head_plan(int heads, int kv_heads, int seq_q, int seq_k, int head_dim, int extra_tokens, SolKeyHeadPlan* plan) {
+    plan->group = heads / kv_heads;
+    int64_t vals[64];
+    const int count = sol_attn_plan(plan->group, seq_q, seq_k, 1, extra_tokens, vals, 64);
+    if (count <= 0 || count > 64 || vals[count - 1] < 0) {
+        return false;
+    }
+    const size_t group = static_cast<size_t>(plan->group);
+    plan->bias_off = align_up_128(static_cast<size_t>(vals[count - 1]));
+    plan->out_off = plan->bias_off + align_up_128(group * seq_k * sizeof(float));
+    plan->total = plan->out_off + align_up_128(group * seq_q * head_dim * sizeof(uint16_t));
+    return true;
+}
+
+// Biases in natural units, a head's `stride` after the last one's -> `[heads, keys]` in the log2 units of Sol-Attn.
+__global__ void sol_key_bias_kernel(const float* __restrict__ bias, int64_t stride, float* __restrict__ packed, int keys, int64_t total) {
+    const int64_t at = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at < total) {
+        packed[at] = bias[at / keys * stride + at % keys] * 1.4426950408889634f;
+    }
+}
+
+// `[heads, rows, head_dim]` as Sol-Attn writes it -> those heads' places in `[rows, all heads, head_dim]`, 16 bytes at a time.
+__global__ void sol_heads_into_rows_kernel(const uint4* __restrict__ made, uint4* __restrict__ out, int rows, int width, int64_t row_stride, int64_t total) {
+    const int64_t at = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at < total) {
+        const int64_t line = at / width;
+        out[line % rows * row_stride + line / rows * width + at % width] = made[at];
+    }
+}
+
+constexpr int kSolCopyThreads = 256;
+
+inline unsigned int sol_copy_blocks(int64_t total) {
+    return static_cast<unsigned int>((total + kSolCopyThreads - 1) / kSolCopyThreads);
+}
+
+}  // namespace
+
+// Deterministic workspace size for `comfy-kitchen v0.2.44` Sol-Attn (`HEAD_DIM == 128`).
 STRASSEN_EXPORT int ck_block_sparse_attention_workspace_bytes(
     int batch,
     int heads,
+    int kv_heads,
     int seq_q,
     int seq_k,
     int head_dim,
+    int extra_tokens,
+    int key_bias,
     size_t* out_bytes) {
-    if (out_bytes == nullptr || batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 ||
+    if (out_bytes == nullptr || batch <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 || seq_q <= 0 || seq_k <= 0 ||
         head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
@@ -723,8 +774,16 @@ STRASSEN_EXPORT int ck_block_sparse_attention_workspace_bytes(
         return static_cast<int>(cudaErrorNotSupported);
     }
     try {
+        if (kv_heads != heads || key_bias != 0) {
+            SolKeyHeadPlan plan{};
+            if (!sol_key_head_plan(heads, kv_heads, seq_q, seq_k, head_dim, extra_tokens, &plan)) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            *out_bytes = plan.total;
+            return static_cast<int>(cudaSuccess);
+        }
         int64_t plan_vals[64];
-        const int count = sol_attn_plan(batch, seq_q, seq_k, heads, 0, plan_vals, 64);
+        const int count = sol_attn_plan(batch, seq_q, seq_k, heads, extra_tokens, plan_vals, 64);
         if (count <= 0 || count > 64 || plan_vals[count - 1] < 0) {
             return static_cast<int>(cudaErrorInvalidValue);
         }
@@ -747,6 +806,15 @@ STRASSEN_EXPORT int ck_block_sparse_attention_workspace_bytes(
 //   `[0, ceil((sink_q_tokens - q_start_row) / 64))` relative to `q_start_row` also attend densely.
 // - Split prefix (`q_start_row > 0, sink_q_tokens == 0`): skips `[0, q_start_row)` queries while
 //   keeping key blocks `[0, ceil(sink_k_tokens / 64))` always exact.
+//
+// `extra_tokens` (a multiple of 64 up to 256): so many single keys outside the chosen blocks are exact as well for each query block.
+//
+// With fewer key heads or a bias, the query heads of each key head run together, over keys that lie there once. `key_bias`, if
+// there is one, is added to the scores: FP32 `[batch, heads, seq_k]` by its two strides. Sol-Attn heeds it for exact keys only, so
+// every key with a bias has to be among the `sink_k_tokens`.
+//
+// With `exact_at_end` the `sink_q_tokens` queries and `sink_k_tokens` keys are the last ones instead of the first, and the rows
+// before them, queries and keys, end together.
 STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     const void* q,
     const void* k,
@@ -756,6 +824,7 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     size_t workspace_bytes,
     int batch,
     int heads,
+    int kv_heads,
     int seq_q,
     int seq_k,
     int head_dim,
@@ -768,9 +837,14 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     int64_t o_seq_stride,
     float scale,
     float tau,
+    int extra_tokens,
+    int exact_at_end,
+    const float* key_bias,
+    int64_t bias_batch_stride,
+    int64_t bias_head_stride,
     cudaStream_t stream) {
     if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || workspace == nullptr ||
-        batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
+        batch <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     if (!strassen::kernels::ck_block_sparse_attention_int8_mma_supports_head_dim(head_dim)) {
@@ -784,12 +858,16 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     // When `seq_q < seq_k` (e.g., cached KV prefix `[K_prefix, K_live]` attended by `Q_live`),
     // query row `0` corresponds to global key position `kv_prefix_len = seq_k - seq_q`.
     const int kv_prefix_len = (seq_k > seq_q) ? (seq_k - seq_q) : 0;
-    const int q_key_offset = kv_prefix_len + eff_q_start;
+    const int q_key_offset = exact_at_end ? kv_prefix_len - (sink_k_tokens - sink_q_tokens) : kv_prefix_len + eff_q_start;
+    if (exact_at_end && (eff_q_start > 0 || q_key_offset < 0 || sink_q_tokens < 0 || sink_q_tokens > seq_q || sink_k_tokens < 0 || sink_k_tokens > seq_k)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     // `sol_exact_kernel` writes contiguous `[B, T, H, D]` output and `q_offset` must leave
     // queries within `[0, seq_k]` (for `eff_q_start > 0`, contiguous offset output requires `batch == 1`).
-    if ((eff_q_start > 0 && batch != 1) ||
+    const bool by_key_heads = kv_heads != heads || key_bias != nullptr;
+    if ((eff_q_start > 0 && (batch != 1 || by_key_heads)) ||
         q_key_offset + eff_seq_q > seq_k ||
-        o_seq_stride != static_cast<int64_t>(heads) * head_dim ||
+        (by_key_heads ? (o_seq_stride & 7) != 0 : o_seq_stride != static_cast<int64_t>(heads) * head_dim) ||
         static_cast<int64_t>(batch) * heads > 65535 ||
         ceil_div_i32(seq_k, 64) > 65535) {
         return static_cast<int>(cudaErrorNotSupported);
@@ -808,12 +886,6 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     }
 
     try {
-        int64_t plan_vals[64];
-        const int count = sol_attn_plan(batch, eff_seq_q, seq_k, heads, 0, plan_vals, 64);
-        if (count <= 0 || count > 64 || plan_vals[count - 1] < 0 ||
-            workspace_bytes < static_cast<size_t>(plan_vals[count - 1])) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
         const int num_k_blk = ceil_div_i32(seq_k, 64);
         const int num_q_blk = ceil_div_i32(eff_seq_q, 64);
         const int raw_sink_k = (sink_k_tokens > 0) ? ceil_div_i32(sink_k_tokens, 64) : 0;
@@ -821,22 +893,67 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
         const int rem_sink_q = (sink_q_tokens > eff_q_start) ? (sink_q_tokens - eff_q_start) : 0;
         const int raw_sink_q = (rem_sink_q > 0) ? ceil_div_i32(rem_sink_q, 64) : 0;
         const int sink_q_end = (raw_sink_q < num_q_blk) ? raw_sink_q : num_q_blk;
+        const int k_from = exact_at_end ? (seq_k - sink_k_tokens) / 64 : 0;
+        const int k_to = exact_at_end ? num_k_blk : sink_end;
+        const int q_from = exact_at_end ? (seq_q - sink_q_tokens) / 64 : 0;
+        const int q_to = exact_at_end ? num_q_blk : sink_q_end;
 
         const int64_t qs_b = static_cast<int64_t>(eff_seq_q) * q_seq_stride;
         const int64_t ks_b = static_cast<int64_t>(seq_k) * k_seq_stride;
         const int64_t vs_b = static_cast<int64_t>(seq_k) * v_seq_stride;
 
-        launch_sol_attn(
-            q_ptr, k, v, out_ptr, workspace,
-            batch, eff_seq_q, seq_k, heads, head_dim, /*elem=SOL_BF16*/ 0,
-            tau, scale, /*key_bias=*/nullptr,
-            /*blen=*/nullptr, /*tail=*/1, /*route=*/1,
-            /*sink_start=*/0, sink_end, /*sink_q_start=*/0, sink_q_end, /*q_offset=*/q_key_offset,
-            qs_b, q_seq_stride, head_dim,
-            ks_b, k_seq_stride, head_dim,
-            vs_b, v_seq_stride, head_dim,
-            /*n_tok=*/0, stream,
-            /*order=*/nullptr, /*topk_count=*/-1);
+        const auto launch = [&](const void* q_at, const void* k_at, const void* v_at, void* out_at, const float* bias,
+                                int entries, int entry_heads, int64_t qs_entry, int64_t ks_entry, int64_t vs_entry) {
+            launch_sol_attn(
+                q_at, k_at, v_at, out_at, workspace,
+                entries, eff_seq_q, seq_k, entry_heads, head_dim, /*elem=SOL_BF16*/ 0,
+                tau, scale, bias,
+                /*blen=*/nullptr, /*tail=*/1, /*route=*/1,
+                k_from, k_to, q_from, q_to, /*q_offset=*/q_key_offset,
+                qs_entry, q_seq_stride, head_dim,
+                ks_entry, k_seq_stride, head_dim,
+                vs_entry, v_seq_stride, head_dim,
+                extra_tokens, stream,
+                /*order=*/nullptr, /*topk_count=*/-1);
+        };
+        if (!by_key_heads) {
+            int64_t plan_vals[64];
+            const int count = sol_attn_plan(batch, eff_seq_q, seq_k, heads, extra_tokens, plan_vals, 64);
+            if (count <= 0 || count > 64 || plan_vals[count - 1] < 0 ||
+                workspace_bytes < static_cast<size_t>(plan_vals[count - 1])) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            launch(q_ptr, k, v, out_ptr, nullptr, batch, heads, qs_b, ks_b, vs_b);
+            return static_cast<int>(cudaGetLastError());
+        }
+
+        SolKeyHeadPlan plan{};
+        if (!sol_key_head_plan(heads, kv_heads, seq_q, seq_k, head_dim, extra_tokens, &plan) || workspace_bytes < plan.total) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        auto* ws = static_cast<uint8_t*>(workspace);
+        auto* packed = reinterpret_cast<float*>(ws + plan.bias_off);
+        auto* made = reinterpret_cast<uint4*>(ws + plan.out_off);
+        const int width = head_dim / 8;
+        const int64_t biases = static_cast<int64_t>(plan.group) * seq_k;
+        const int64_t quads = static_cast<int64_t>(plan.group) * seq_q * width;
+        const auto* k_ptr = static_cast<const uint16_t*>(k);
+        const auto* v_ptr = static_cast<const uint16_t*>(v);
+        for (int b = 0; b < batch; ++b) {
+            for (int kv = 0; kv < kv_heads; ++kv) {
+                const int64_t first = static_cast<int64_t>(kv) * plan.group;
+                if (key_bias != nullptr) {
+                    sol_key_bias_kernel<<<sol_copy_blocks(biases), kSolCopyThreads, 0, stream>>>(
+                        key_bias + b * bias_batch_stride + first * bias_head_stride, bias_head_stride, packed, seq_k, biases);
+                }
+                launch(q_ptr + b * qs_b + first * head_dim, k_ptr + b * ks_b + static_cast<int64_t>(kv) * head_dim,
+                       v_ptr + b * vs_b + static_cast<int64_t>(kv) * head_dim, made, key_bias != nullptr ? packed : nullptr,
+                       plan.group, 1, head_dim, 0, 0);
+                sol_heads_into_rows_kernel<<<sol_copy_blocks(quads), kSolCopyThreads, 0, stream>>>(
+                    made, reinterpret_cast<uint4*>(out_ptr + (b * static_cast<int64_t>(seq_q)) * o_seq_stride + first * head_dim),
+                    seq_q, width, o_seq_stride / 8, quads);
+            }
+        }
         return static_cast<int>(cudaGetLastError());
     } catch (const std::overflow_error&) {
         (void)cudaGetLastError();
