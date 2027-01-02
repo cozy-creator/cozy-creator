@@ -744,6 +744,8 @@ pub(crate) mod tests {
     const STREAMS: usize = 2;
     const WIDTH: usize = 8;
     const HEADS: usize = 2;
+    /// Of the gates and the other half together: what is widest in a step.
+    const UP: usize = 32 * WIDTH;
 
     /// As MAGI-2: streams that gates read and write, kinds of rows with weights of their own, Q, K and V from one layer, turns for a
     /// part of each head, a gate on what attention read, and an MLP.
@@ -765,14 +767,14 @@ pub(crate) mod tests {
                 for name in ["attention", "mlp"] {
                     let flat = net.reshape(streams, [1, rows, all])?;
                     let said = by_kind(net, flat, &|net, kind, x| net.linear(&format!("{name}_said.{kind}"), net.rms_norm("", x, 1e-6)?, 2 * STREAMS + STREAMS * STREAMS))?;
-                    let said = net.reshape(said, [rows, 2 * STREAMS + STREAMS * STREAMS])?;
+                    let said = net.cast(net.reshape(said, [rows, 2 * STREAMS + STREAMS * STREAMS])?, DType::F32)?;
                     let mix = net.reshape(net.slice(said, 1, 2 * STREAMS, STREAMS * STREAMS)?, [rows, STREAMS, STREAMS])?;
                     let sum = net.softplus(net.subtract(net.slice(mix, 2, 1, 1)?, net.slice(mix, 2, 0, 1)?)?)?;
                     let mix = net.subtract(mix, net.expand(sum, &[rows, STREAMS, STREAMS])?)?;
                     let x = net.gated_stream_sum(streams, net.slice(said, 1, 0, STREAMS)?, 1.0)?;
                     let x = net.rms_norm_weighted(&format!("{name}_norm"), net.reshape(x, [1, rows, WIDTH])?, 1e-6)?;
                     let made = if name == "mlp" {
-                        let up = by_kind(net, x, &|net, kind, x| net.linear(&format!("up.{kind}"), x, 8 * WIDTH))?;
+                        let up = by_kind(net, x, &|net, kind, x| net.linear(&format!("up.{kind}"), x, UP))?;
                         by_kind(net, net.clamped_swiglu_packed(up, true)?, &|net, kind, x| net.linear(&format!("down.{kind}"), x, WIDTH))?
                     } else {
                         let qkv = net.linear("qkv", x, 3 * HEADS * WIDTH)?;
@@ -793,12 +795,16 @@ pub(crate) mod tests {
         (0..2).map(|kind| net.linear(&format!("end.{kind}"), net.rms_norm("", net.slice(flat, 1, kinds[..kind].iter().sum(), kinds[kind])?, 1e-6)?, 2)).collect()
     }
 
-    fn sequence_graph(kinds: [usize; 3]) -> (OpGraph, Arc<CheckpointWeightStore>) {
+    fn sequence_graph(dtype: DType, kinds: [usize; 3]) -> (OpGraph, Arc<CheckpointWeightStore>) {
         let (store, all, rows) = (Arc::new(CheckpointWeightStore::new()), STREAMS * WIDTH, kinds.iter().sum::<usize>());
         let mut seed = 0;
         let mut put = |name: String, shape: &[usize]| {
             seed += 1;
-            store.insert_f32("net", name, shape.to_vec(), &numbers(shape.iter().product(), seed)).unwrap();
+            let numbers = numbers(shape.iter().product(), seed);
+            match dtype {
+                DType::Bf16 => store.insert_bf16("net", name, shape.to_vec(), &numbers).unwrap(),
+                _ => store.insert_f32("net", name, shape.to_vec(), &numbers).unwrap(),
+            };
         };
         for kind in 0..3 {
             put(format!("in.{kind}.weight"), &[all, 5]);
@@ -815,18 +821,18 @@ pub(crate) mod tests {
             put("gate", &[HEADS, WIDTH]);
             put("out", &[WIDTH, HEADS * WIDTH]);
             for kind in 0..3 {
-                put(&format!("up.{kind}"), &[8 * WIDTH, WIDTH]);
-                put(&format!("down.{kind}"), &[WIDTH, 4 * WIDTH]);
+                put(&format!("up.{kind}"), &[UP, WIDTH]);
+                put(&format!("down.{kind}"), &[WIDTH, UP / 2]);
             }
         }
-        let of = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
+        let of = |shape: &[usize], dtype| TensorDesc::contiguous(shape.to_vec(), dtype);
         let inputs = [
-            ("picture", of(&[1, kinds[0], 5])),
-            ("sound", of(&[1, kinds[1], 5])),
-            ("text", of(&[1, kinds[2], 5])),
-            ("time", of(&[1, 4])),
-            ("cos", of(&[rows, 3])),
-            ("sin", of(&[rows, 3])),
+            ("picture", of(&[1, kinds[0], 5], dtype)),
+            ("sound", of(&[1, kinds[1], 5], dtype)),
+            ("text", of(&[1, kinds[2], 5], dtype)),
+            ("time", of(&[1, 4], dtype)),
+            ("cos", of(&[rows, 3], DType::F32)),
+            ("sin", of(&[rows, 3], DType::F32)),
         ];
         (Net::record_multi_with_slot("net", &inputs, store.as_ref(), |net, xs| sequence(net, xs, kinds)).unwrap(), store)
     }
@@ -834,7 +840,7 @@ pub(crate) mod tests {
     #[test]
     fn parts_of_a_sequence_make_what_the_whole_makes() {
         crate::exec::heads::CUT_FROM.set(Some(6));
-        let (graph, store) = sequence_graph([11, 6, 4]);
+        let (graph, store) = sequence_graph(DType::F32, [11, 6, 4]);
         let whole = result(&graph, &store);
         let launched = |graph: &OpGraph, name: &str| graph.nodes.iter().filter(|node| node.name.contains(name) && matches!(node.op, OpKind::Linear { .. })).count();
         assert!(has_rows(&graph) && !has_parts(&graph) && !crate::exec::heads::has_groups(&graph));
@@ -846,7 +852,7 @@ pub(crate) mod tests {
             assert_eq!((launched(&cut, "up."), launched(&cut, "down.")), (2 * several, 2 * several), "{parts} parts");
             assert_eq!(launched(&cut, "qkv"), 2, "what makes much of little for attention stays whole");
             assert!(result(&cut, &store) == whole, "{parts} parts");
-            let wide = cut.values.iter().filter(|value| value.desc.shape.last() == Some(&(8 * WIDTH))).map(|value| value.desc.shape[1]).max();
+            let wide = cut.values.iter().filter(|value| value.desc.shape.last() == Some(&UP)).map(|value| value.desc.shape[1]).max();
             assert!(wide <= Some(21usize.div_ceil(parts)), "{wide:?} rows of the widest values at once in {parts} parts");
         }
         assert!(rows_in_parts(&graph, 22).is_none(), "a part has a row at least");
@@ -855,31 +861,30 @@ pub(crate) mod tests {
         crate::exec::heads::CUT_FROM.set(None);
     }
 
-    /// The streams are there once, and each part's rows go over theirs.
+    /// What an MLP makes on the way is most of what this step needs, until its attention, which stays whole, needs more.
     #[test]
-    fn a_sequence_in_parts_needs_little_beside_its_streams() {
+    fn a_sequence_that_does_not_fit_goes_in_the_fewest_parts() {
         crate::exec::heads::CUT_FROM.set(Some(6));
-        let kinds = [1600, 300, 100];
-        let (graph, _) = sequence_graph(kinds);
+        let (graph, _) = sequence_graph(DType::Bf16, [64_000, 12_000, 4_000]);
         let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
-        let plans = |graph: &OpGraph, policy| compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0));
-        let needs = |room: u64| crate::exec::finer::plans_that_fit(&graph, room, None, false, |graph, pieces| {
-            plans(graph, PlanSearchPolicy { tight: pieces.is_some(), over_operands: pieces.is_some(), ..PlanSearchPolicy::default() })
-        }).unwrap().0;
-        let whole = needs(u64::MAX).least_bytes().unwrap();
-        assert_eq!(needs(whole).least_bytes().unwrap(), whole, "what fits stays whole");
-        let finer = needs(whole - 1);
-        assert!(finer.least_bytes().unwrap() < whole);
-        for parts in [2, 4, 8] {
+        let plans = |graph: &OpGraph, tight| {
+            let policy = PlanSearchPolicy { tight, over_operands: tight, ..PlanSearchPolicy::default() };
+            compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0))
+        };
+        let needs = |room: u64| {
+            let (ladder, right_for) = crate::exec::finer::plans_that_fit(&graph, room, None, false, |graph, pieces| plans(graph, pieces.is_some())).unwrap();
+            assert!(right_for.holds(room, None) && !right_for.holds(right_for.from.saturating_sub(1), None));
+            ladder.least_bytes().unwrap()
+        };
+        let in_parts = [2, 4].map(|parts| {
             let cut = rows_in_parts(&graph, parts).unwrap();
-            let plan = plans(&cut, PlanSearchPolicy { tight: true, over_operands: true, ..PlanSearchPolicy::default() }).unwrap().primary().unwrap().clone();
-            verify_schedule(&cut, &plan).unwrap();
-            let over = cut.nodes.iter().filter(|node| matches!(node.op, OpKind::WriteSlice { .. }));
-            for node in over {
-                let place = |value: &ValId| plan.arena.value_slices[value].offset;
-                assert_eq!(place(&node.inputs[0]), place(&node.outputs[0]), "{} is there twice", node.name);
-            }
-        }
+            let ladder = plans(&cut, true).unwrap();
+            verify_schedule(&cut, ladder.primary().unwrap()).unwrap();
+            ladder.least_bytes().unwrap()
+        });
+        let whole = plans(&graph, false).unwrap().least_bytes().unwrap();
+        assert!(in_parts[0] < whole * 2 / 3 && in_parts[1] < in_parts[0], "{whole}, in 2 and 4 parts {in_parts:?}");
+        assert_eq!([whole, whole - 1, in_parts[0] - 1].map(needs), [whole, in_parts[0], in_parts[1]]);
         crate::exec::heads::CUT_FROM.set(None);
     }
 

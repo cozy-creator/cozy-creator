@@ -83,7 +83,7 @@ pub(crate) fn plans_that_fit(
     let in_sequence = !by_heads && !by_rows && has_rows(graph);
     let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (Pieces::Heads, groups));
     let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (Pieces::Rows, parts));
-    let of_sequence = [2, 4, 8, 16].into_iter().filter(|_| in_sequence).map(|parts| (Pieces::Rows, parts));
+    let of_sequence = [2, 4, 8].into_iter().filter(|_| in_sequence).map(|parts| (Pieces::Rows, parts));
     for (pieces, count) in groups.chain(parts).chain(of_sequence) {
         let Some(needs) = least(&plans) else { break };
         if needs <= room {
@@ -101,6 +101,9 @@ pub(crate) fn plans_that_fit(
         // Less than the whole needs, and no refusal in place of plans that run.
         if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
             (plans, right_for.below) = (cut, needs + block);
+        } else if in_sequence {
+            // What is widest now has no rows to cut, and finer plans take long to make.
+            break;
         }
     }
     if let Some(needs) = least(&plans).filter(|_| by_heads || by_rows || in_sequence) {
