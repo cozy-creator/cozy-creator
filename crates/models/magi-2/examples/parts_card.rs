@@ -170,13 +170,15 @@ fn each_alone(card: &Card, graph: &OpGraph, chance: &Chance) {
         let desc = |value: &ValId| graph.value_desc(*value).unwrap();
         let weight = match &node.op { OpKind::Linear { weight, .. } => Some(weight.encoding), _ => None };
         // The same operation on values of the same form, once.
-        let form = format!("{:?} {weight:?} {:?} -> {:?} {:?}", node.op.tag(), node.inputs.iter().map(|v| (&desc(v).shape, desc(v).dtype)).collect::<Vec<_>>(), desc(&node.outputs[0]).shape, desc(&node.outputs[0]).dtype);
+        let rows = desc(&node.outputs[0]).shape.iter().copied().find(|&len| len >= 8192).unwrap_or(0);
+        let of = |value: &ValId| (desc(value).shape.iter().map(|&len| if len == rows { "rows".to_owned() } else { len.to_string() }).collect::<Vec<_>>().join("x"), desc(value).dtype);
+        let form = format!("{:?} {weight:?} {:?} -> {:?}", node.op.tag(), node.inputs.iter().map(of).collect::<Vec<_>>(), of(&node.outputs[0]));
         if matches!(node.op, OpKind::Slice { .. } | OpKind::Concat { .. } | OpKind::Reshape { .. }) || !seen.insert(form.clone()) {
             continue;
         }
         let parts = [2, 3, 8, 16];
         let Some((one, cuts)) = alone(graph, at, &parts) else { println!("ALONE {form}: nothing to cut"); continue };
-        let fed: BTreeMap<ValId, Vec<u8>> = one.inputs.iter().map(|input| (*input, chance.fill(desc(input).numel().unwrap(), desc(input).dtype, u64::from(input.0)))).collect();
+        let fed: BTreeMap<ValId, Vec<u8>> = one.inputs.iter().map(|input| { let desc = one.value_desc(*input).unwrap(); (*input, chance.fill(desc.numel().unwrap(), desc.dtype, u64::from(input.0))) }).collect();
         let Some((whole, _)) = card.run(&form, &one, false, &fed, 1) else { wrong += 1; continue };
         let Some((again, _)) = card.run(&form, &one, false, &fed, 1) else { wrong += 1; continue };
         let product = matches!(weight, Some(WeightEncoding::Bf16 | WeightEncoding::F32 | WeightEncoding::F16));
@@ -201,7 +203,7 @@ fn each_alone(card: &Card, graph: &OpGraph, chance: &Chance) {
             let OpKind::Linear { in_features, out_features, weight, .. } = &node.op else { unreachable!() };
             let held = card.weights.load_weight_bytes_for_ref(weight).unwrap();
             let each = held.len() / (in_features * out_features);
-            let x = &fed[&node.inputs[0]];
+            let x = &fed[&one.nodes[0].inputs[0]];
             let from = desc(&node.inputs[0]).dtype.byte_size();
             let far: Vec<usize> = off.iter().copied().filter(|&i| place(&whole[0][i * wide..][..wide]).abs_diff(place(&made[0][i * wide..][..wide])) > 1).collect();
             let mut worst = 0.0f64;

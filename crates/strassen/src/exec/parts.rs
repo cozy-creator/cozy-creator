@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use super::graph::{DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, TensorDesc, ValId};
+use super::graph::{DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, TensorDesc, ValId, ValueInfo};
 use super::heads::{New, fewest_rows};
 
 /// Where a value holds the picture's rows: so many numbers around them, so many rows, so many numbers in each.
@@ -136,13 +136,14 @@ pub fn alone(graph: &OpGraph, at: usize, parts: &[usize]) -> Option<(OpGraph, Ve
     let mut node = graph.nodes[at].clone();
     (node.id, node.block) = (NodeId(0), None);
     let (inputs, outputs) = (node.inputs.iter().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>(), node.outputs.clone());
-    let mut one = OpGraph { nodes: vec![node], inputs: inputs.clone(), outputs: outputs.clone(), blocks: Vec::new(), fingerprint: GraphFingerprint([0; 4]), ..graph.clone() };
-    for value in &mut one.values {
-        value.producer = outputs.contains(&value.id).then_some(NodeId(0));
-        if !inputs.contains(&value.id) && !outputs.contains(&value.id) {
-            value.desc = TensorDesc::contiguous(vec![1], DType::F32);
-        }
-    }
+    // Only its own values, numbered anew: a plan packs every value there is.
+    let held: Vec<ValId> = inputs.iter().chain(&outputs).copied().collect();
+    let now = |value: &ValId| ValId(held.iter().position(|old| old == value).unwrap() as u32);
+    node.inputs = node.inputs.iter().map(now).collect();
+    node.outputs = node.outputs.iter().map(now).collect();
+    let values = held.iter().map(|old| ValueInfo { id: now(old), producer: outputs.contains(old).then_some(NodeId(0)), ..graph.values[old.index()].clone() }).collect();
+    let (inputs, outputs): (Vec<_>, Vec<_>) = (inputs.iter().map(now).collect(), outputs.iter().map(now).collect());
+    let mut one = OpGraph { nodes: vec![node], values, inputs, outputs: outputs.clone(), blocks: Vec::new(), fingerprint: GraphFingerprint([0; 4]), ..graph.clone() };
     one.in_place.clear();
     one.is_stripeable = false;
     one.fingerprint = one.compute_fingerprint();
