@@ -24059,10 +24059,10 @@ fn dispatch_cuda_whole_linear(
     let (ws, _) = ws.filter(|ws| ws.1 >= whole + stretch).ok_or_else(|| Error::Config(format!("'{}' needs {} B to be unpacked", weight.key, whole + stretch)))?;
     let packed = |numbers: usize| ggml_cpu_row_bytes(weight.encoding, numbers).map_err(|e| Error::Config(e.to_string()));
     let (ty, [_, zero], ops) = (ggml_weight_type(weight.encoding)?, cuda.one_zero(), cuda.ops());
-    for from in (0..n * k).step_by(UNPACKED_AT_ONCE) {
+    for (nth, from) in (0..n * k).step_by(UNPACKED_AT_ONCE).enumerate() {
         // The matrix has no gaps, so a stretch of it is one long row, the one with index 0.
         let many = UNPACKED_AT_ONCE.min(n * k - from);
-        let (source, to) = (w + packed(from)? as u64, ws + (from * dtype.byte_size()) as u64);
+        let (source, to) = (w + (nth * packed(UNPACKED_AT_ONCE)?) as u64, ws + (from * dtype.byte_size()) as u64);
         let wide = if dtype == DType::F32 { to } else { ws + whole };
         let (row, made) = (packed(many)?, many * 4);
         ops.ggml_get_rows(source, ty.as_raw(), zero, wide, GgmlType::F32.as_raw(), many as i64, row, row, row, 1, 1, 1, 4, 4, 4, made, made, made, stream)?;
