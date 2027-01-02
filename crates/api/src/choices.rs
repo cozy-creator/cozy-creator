@@ -539,7 +539,7 @@ mod tests {
         let edit = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
         let set = |set: Value| set.as_object().unwrap().clone();
         let named = |chosen: &[&'static str], fields: Value| Value::Object(super::named(edit, chosen.iter().copied(), &set(fields)));
-        for kind in ["character_swap", "head_swap", "style_transfer", "vfx_edit", "motion_transfer"] {
+        for kind in ["character_swap", "head_swap", "style_transfer", "vfx_edit", "motion_transfer", "previs"] {
             assert_eq!(named(&[kind], json!({"prompt": "Make it red."})), json!({"edit": kind}));
             assert!(super::only_for(edit, [kind])[0].unused(&set(json!({"edit": kind}))).is_none());
         }

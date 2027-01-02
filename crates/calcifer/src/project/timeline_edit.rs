@@ -1135,6 +1135,7 @@ fn parse_edit_mode(raw: &str) -> Option<ShotEditMode> {
         "character_swap" => Some(ShotEditMode::CharacterSwap),
         "head_swap" => Some(ShotEditMode::HeadSwap),
         "motion_transfer" => Some(ShotEditMode::MotionTransfer),
+        "previs" => Some(ShotEditMode::Previs),
         "style_transfer" => Some(ShotEditMode::StyleTransfer),
         _ => None,
     }

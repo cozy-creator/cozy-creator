@@ -970,7 +970,7 @@ export interface Ltx25GenerateRequest {
 /** Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture. */
 export interface MinimaxH3EditRequest {
   plate: ModelMediaInput;
-  edit?: "character_swap" | "head_swap" | "motion_transfer" | "style_transfer" | "vfx_edit";
+  edit?: "character_swap" | "head_swap" | "motion_transfer" | "previs" | "style_transfer" | "vfx_edit";
   hear_source_audio?: boolean;
   generate_audio?: boolean;
   prompt?: ModelPromptInput;
@@ -1166,6 +1166,8 @@ export interface PromptEnhancerEnhanceRequest {
   ref_limits?: Record<string, JsonValue> | null;
   /** Optional attached reference images staged for VLM inspection (in slot/asset order; omitted when digests are supplied only via `available_assets[].asset` / `media[].asset`). */
   images?: ModelMediaInput[];
+  /** The clip that an edit works on, of which Qwen4 is asked what happens in it where the model has to be told (`motion_transfer`, `previs`). */
+  clip?: ModelMediaInput | null;
   /** Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide). */
   guide?: string | null;
   /** Enhancer mode: `"qwen4"` (default) or `"official"` (uses the target model's declared official upsampler). */

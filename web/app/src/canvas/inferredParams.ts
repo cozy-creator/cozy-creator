@@ -24,6 +24,7 @@ const EDIT_MODE_LABELS: Readonly<Record<string, string>> = {
   character_swap: "Character swap",
   head_swap: "Head swap",
   motion_transfer: "Motion transfer",
+  previs: "Previs",
   style_transfer: "Style transfer",
   vfx_edit: "VFX edit",
 }

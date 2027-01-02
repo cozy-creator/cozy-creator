@@ -1271,5 +1271,139 @@
       "non_diegetic_music:",
       "N/A"
     ]
+  },
+  {
+    "name": "motion transfer, as a person types it",
+    "request": {
+      "plate": "plate_file",
+      "edit": "motion_transfer",
+      "duration_s": 5,
+      "prompt": {
+        "text": "<hero> takes the dancer's place",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          }
+        ]
+      }
+    },
+    "told": [
+      "motion_transfer:",
+      "",
+      "subject_definitions:",
+      "<hero> is the subject shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "<Video 1> is the source video to edit.",
+      "",
+      "summary:",
+      "[video editing]",
+      "",
+      "retention_analysis:",
+      "<hero>: attribute_transfer",
+      "<Video 1>: partially_preserved",
+      "",
+      "detailed_description:",
+      "<hero> takes the dancer's place. Every defined <Subject> faithfully transfers and reproduces the guide action sequence, timing, rhythm, movement directions and interaction outcomes through motion compatible with its reference design. Preserve the observed facing direction, rotation extent, movement amplitude and spatial trajectory. Lateral translation does not imply a turn; never introduce back-facing views, complete rotations or additional actions not observed in <Video 1>. Preserve each reference's fundamental body construction, visual style, original silhouette, relative proportions, appendage count, attachment positions, natural support structure, facial identity, materials, textures and confirmed structural absences. Maintain exact reference-specific lower-body termination and base geometry; ground contact and locomotion use the existing support structure, without introducing additional lower limbs or separate supports. Allow minor temporary functional deformation, stretching, compression and articulation of existing structures only when necessary for natural movement and object interaction, returning to the original geometry when the action ends. Never generate new limbs, appendages or support structures or impose the guide performer's anatomy. Never anthropomorphize or humanize any non-human character, creature, plush toy or object, and never elongate or grow human-like arms, legs, hands or feet even when the guide shows running, sitting or limb close-ups. When exact pose reproduction conflicts with a reference design, retain the closest compatible functional movement and the original character structure. Keep as much of <Video 1>'s original scene, background, environment, lighting, camera, framing, colors and non-subject props as possible throughout all frames, cuts and close-ups, unless explicitly directed otherwise in detailed_description; never copy a plain turnaround sheet, grid layout, backdrop or still pose of any reference <Picture>. Every non-subject object retains its original identity, geometry, dimensions, colors, materials, textures, design and mechanical construction, preserving only the functional state changes, movement, rotation, opening and closing observed in <Video 1>. Never transfer the guide performer's clothing, accessories, surface markings or physical appearance onto any <Subject>. Maintain temporal consistency, preventing identity drift, permanent anatomical changes, added body parts, object redesign, object morphing, texture crawling and flicker.",
+      "",
+      "overall_soundscape:",
+      "N/A",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "motion transfer, as Qwen4 writes it, with a further clip and a sound",
+    "request": {
+      "plate": "plate_file",
+      "edit": "motion_transfer",
+      "duration_s": 5,
+      "prompt": {
+        "text": "subject_definitions:\n<Subject 1> is a creature with blue fur and a thick tail, shown in <beast>.\n<rain> is how the rain falls.\n\nsummary:\n[video editing] The dancer in the guide plate is replaced by <Subject 1>, reproducing the exact motion, timing and camera movement of the guide plate.\n\nretention_analysis:\n<Subject 1>: attribute_transfer\nGuide plate: partially_preserved\n\ndetailed_description:\n[Shot 1] <Subject 1> hops twice and spins around once, in rain like in <rain>. The guide plate's rooftop stays.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "rain",
+            "type": "video",
+            "file": "rain_file"
+          },
+          {
+            "key": "beast",
+            "type": "image",
+            "file": "beast_img"
+          }
+        ]
+      }
+    },
+    "told": [
+      "motion_transfer:",
+      "",
+      "subject_definitions:",
+      "<Subject 1> is a creature with blue fur and a thick tail, shown in <Picture 1>.",
+      "<rain> is how the rain falls.",
+      "<Video 1> is the source video to edit.",
+      "<rain> is shown in <Video 2>.",
+      "",
+      "summary:",
+      "[video editing] The dancer in <Video 1> is replaced by <Subject 1>, reproducing the exact motion, timing and camera movement of <Video 1>.",
+      "",
+      "retention_analysis:",
+      "<Subject 1>: attribute_transfer",
+      "<Video 1>: partially_preserved",
+      "",
+      "detailed_description:",
+      "[Shot 1] <Subject 1> hops twice and spins around once, in rain like in <rain>. <Video 1>'s rooftop stays. Every defined <Subject> faithfully transfers and reproduces the guide action sequence, timing, rhythm, movement directions and interaction outcomes through motion compatible with its reference design. Preserve the observed facing direction, rotation extent, movement amplitude and spatial trajectory. Lateral translation does not imply a turn; never introduce back-facing views, complete rotations or additional actions not observed in <Video 1>. Preserve each reference's fundamental body construction, visual style, original silhouette, relative proportions, appendage count, attachment positions, natural support structure, facial identity, materials, textures and confirmed structural absences. Maintain exact reference-specific lower-body termination and base geometry; ground contact and locomotion use the existing support structure, without introducing additional lower limbs or separate supports. Allow minor temporary functional deformation, stretching, compression and articulation of existing structures only when necessary for natural movement and object interaction, returning to the original geometry when the action ends. Never generate new limbs, appendages or support structures or impose the guide performer's anatomy. Never anthropomorphize or humanize any non-human character, creature, plush toy or object, and never elongate or grow human-like arms, legs, hands or feet even when the guide shows running, sitting or limb close-ups. When exact pose reproduction conflicts with a reference design, retain the closest compatible functional movement and the original character structure. Keep as much of <Video 1>'s original scene, background, environment, lighting, camera, framing, colors and non-subject props as possible throughout all frames, cuts and close-ups, unless explicitly directed otherwise in detailed_description; never copy a plain turnaround sheet, grid layout, backdrop or still pose of any reference <Picture>. Every non-subject object retains its original identity, geometry, dimensions, colors, materials, textures, design and mechanical construction, preserving only the functional state changes, movement, rotation, opening and closing observed in <Video 1>. Never transfer the guide performer's clothing, accessories, surface markings or physical appearance onto any <Subject>. Maintain temporal consistency, preventing identity drift, permanent anatomical changes, added body parts, object redesign, object morphing, texture crawling and flicker.",
+      "",
+      "overall_soundscape:",
+      "N/A",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "motion transfer by its keyword, without Qwen4",
+    "request": {
+      "plate": "plate_file",
+      "edit": "motion_transfer",
+      "duration_s": 5,
+      "prompt": {
+        "text": "<hero> replaces the person in the guide video and makes their movements.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          }
+        ]
+      }
+    },
+    "told": [
+      "motion_transfer:",
+      "",
+      "subject_definitions:",
+      "<hero> is the subject shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "<Video 1> is the source video to edit.",
+      "",
+      "summary:",
+      "[video editing]",
+      "",
+      "retention_analysis:",
+      "<hero>: attribute_transfer",
+      "<Video 1>: partially_preserved",
+      "",
+      "detailed_description:",
+      "<hero> replaces the person in <Video 1> and makes their movements. Every defined <Subject> faithfully transfers and reproduces the guide action sequence, timing, rhythm, movement directions and interaction outcomes through motion compatible with its reference design. Preserve the observed facing direction, rotation extent, movement amplitude and spatial trajectory. Lateral translation does not imply a turn; never introduce back-facing views, complete rotations or additional actions not observed in <Video 1>. Preserve each reference's fundamental body construction, visual style, original silhouette, relative proportions, appendage count, attachment positions, natural support structure, facial identity, materials, textures and confirmed structural absences. Maintain exact reference-specific lower-body termination and base geometry; ground contact and locomotion use the existing support structure, without introducing additional lower limbs or separate supports. Allow minor temporary functional deformation, stretching, compression and articulation of existing structures only when necessary for natural movement and object interaction, returning to the original geometry when the action ends. Never generate new limbs, appendages or support structures or impose the guide performer's anatomy. Never anthropomorphize or humanize any non-human character, creature, plush toy or object, and never elongate or grow human-like arms, legs, hands or feet even when the guide shows running, sitting or limb close-ups. When exact pose reproduction conflicts with a reference design, retain the closest compatible functional movement and the original character structure. Keep as much of <Video 1>'s original scene, background, environment, lighting, camera, framing, colors and non-subject props as possible throughout all frames, cuts and close-ups, unless explicitly directed otherwise in detailed_description; never copy a plain turnaround sheet, grid layout, backdrop or still pose of any reference <Picture>. Every non-subject object retains its original identity, geometry, dimensions, colors, materials, textures, design and mechanical construction, preserving only the functional state changes, movement, rotation, opening and closing observed in <Video 1>. Never transfer the guide performer's clothing, accessories, surface markings or physical appearance onto any <Subject>. Maintain temporal consistency, preventing identity drift, permanent anatomical changes, added body parts, object redesign, object morphing, texture crawling and flicker.",
+      "",
+      "overall_soundscape:",
+      "N/A",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
   }
 ]

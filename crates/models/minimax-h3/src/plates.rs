@@ -1,4 +1,4 @@
-//! Video-Edit Plate LoRAs (all 5 modes), Orbit `orb360`, and MiniMax-H3 `h3.lora.json`
+//! Video-Edit Plate LoRAs (all 6 modes), Orbit `orb360`, and MiniMax-H3 `h3.lora.json`
 //! key-remapping over shared [`strassen_model::adapters`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +24,9 @@ pub const H3_PLATE_CHARACTER_SWAP_REF: &str = "alissonerdx/minimax-h3-character-
 pub const H3_PLATE_HEAD_SWAP_REF: &str = "alissonerdx/minimax-h3-head-swap@0.1.0";
 pub const H3_PLATE_STYLE_TRANSFER_REF: &str = "alissonerdx/minimax-h3-style-transfer@0.1.0";
 pub const H3_PLATE_VFX_EDIT_REF: &str = "alissonerdx/minimax-h3-vfx-edit@0.1.0";
-pub const H3_PLATE_MOTION_TRANSFER_REF: &str = "alissonerdx/minimax-h3-motion-transfer@0.1.0";
+pub const H3_PLATE_MOTION_TRANSFER_REF: &str = "alissonerdx/minimax-h3-motion-transfer@0.2.0";
+/// The same maker's first version: it takes only ways, moments and the camera from the clip, and the place from the words (cl-1954).
+pub const H3_PLATE_PREVIS_REF: &str = "alissonerdx/minimax-h3-motion-transfer@0.1.0";
 
 pub const H3_ORB360_DEFAULT_REF: &str = "matlowai/orb360@0.1.1";
 pub const H3_ORB360_TRIGGER: &str = "ORB360_CW";
@@ -41,15 +43,17 @@ pub enum PlateMode {
     StyleTransfer,
     VfxEdit,
     MotionTransfer,
+    Previs,
 }
 
 impl PlateMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::CharacterSwap,
         Self::HeadSwap,
         Self::StyleTransfer,
         Self::VfxEdit,
         Self::MotionTransfer,
+        Self::Previs,
     ];
 
     pub fn parse(raw: &str) -> Result<Self> {
@@ -59,8 +63,9 @@ impl PlateMode {
             "style_transfer" => Ok(Self::StyleTransfer),
             "vfx_edit" => Ok(Self::VfxEdit),
             "motion_transfer" => Ok(Self::MotionTransfer),
+            "previs" => Ok(Self::Previs),
             other => Err(MinimaxH3Error::Config(format!(
-                "unknown MiniMax-H3 plate mode {other:?}; expected character_swap|head_swap|style_transfer|vfx_edit|motion_transfer"
+                "unknown MiniMax-H3 plate mode {other:?}; expected character_swap|head_swap|style_transfer|vfx_edit|motion_transfer|previs"
             ))),
         }
     }
@@ -73,6 +78,7 @@ impl PlateMode {
             Self::StyleTransfer => "style_transfer",
             Self::VfxEdit => "vfx_edit",
             Self::MotionTransfer => "motion_transfer",
+            Self::Previs => "previs",
         }
     }
 
@@ -84,6 +90,7 @@ impl PlateMode {
             Self::StyleTransfer => H3_PLATE_STYLE_TRANSFER_REF,
             Self::VfxEdit => H3_PLATE_VFX_EDIT_REF,
             Self::MotionTransfer => H3_PLATE_MOTION_TRANSFER_REF,
+            Self::Previs => H3_PLATE_PREVIS_REF,
         }
     }
 
@@ -95,7 +102,7 @@ impl PlateMode {
             Self::HeadSwap => "head_swap:",
             Self::StyleTransfer => "style_transfer:",
             Self::VfxEdit => "vfx_edit:",
-            Self::MotionTransfer => "motion_transfer:",
+            Self::MotionTransfer | Self::Previs => "motion_transfer:",
         }
     }
 
@@ -123,9 +130,16 @@ impl PlateMode {
             }
             Self::VfxEdit => "General prompt-directed VFX editing with an aligned source video",
             Self::MotionTransfer => {
-                "The character in the reference performs the guide video's motion"
+                "Makes the movement of a person in the guide video with the character in the reference: a dance, a gesture, also for a creature or a toy"
             }
+            Self::Previs => "A rough 3D clip becomes a real film",
         }
+    }
+
+    /// Whether H3 gets the clip as an ordinary reference, `<Video 1>`, and not frame by frame on the result's clock (cr-804).
+    #[inline]
+    pub const fn clip_is_a_reference(self) -> bool {
+        matches!(self, Self::MotionTransfer)
     }
 
     pub fn spec(self) -> PlateSpec {
@@ -137,8 +151,8 @@ impl PlateMode {
             trigger: self.prompt_trigger().to_owned(),
             default_strength: self.default_strength(),
             extra_input_channels: 0,
-            uses_guide_rows: true,
-            qwen_sees_plate: false,
+            uses_guide_rows: !self.clip_is_a_reference(),
+            qwen_sees_plate: self.clip_is_a_reference(),
             description: self.description().to_owned(),
         }
     }
@@ -1283,7 +1297,7 @@ mod tests {
 
     #[test]
     fn plate_modes_and_exact_case_triggers() {
-        assert_eq!(plate_mode_registry().len(), 5);
+        assert_eq!(plate_mode_registry().len(), PlateMode::ALL.len());
         assert_eq!(PlateMode::parse("body-swap").unwrap(), PlateMode::CharacterSwap);
         assert_eq!(Orb360Spec::default().trigger, H3_ORB360_TRIGGER);
         assert_eq!(inject_plate_trigger("snow falls", PlateMode::VfxEdit), "vfx_edit: snow falls");

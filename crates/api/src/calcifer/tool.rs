@@ -578,6 +578,9 @@ pub struct ToolField {
     /// A choice's values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<Value>>,
+    /// Further values that are taken where one is set, and offered to nobody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unoffered: Vec<Value>,
     /// A choice's own words for its values, by value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<BTreeMap<String, String>>,
@@ -1751,7 +1754,8 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
         }
         Type::Literal(_) => {
             out.ty = FieldType::Choice;
-            out.options = choices(field.ty.plain());
+            out.unoffered = crate::param_inference::unoffered(field).to_vec();
+            out.options = choices(field.ty.plain()).map(|all| all.into_iter().filter(|value| !out.unoffered.contains(value)).collect());
             let said = extra("options").and_then(Value::as_object);
             let key = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
             let of = |value: &Value| said.and_then(|said| said.get(&key(value)));

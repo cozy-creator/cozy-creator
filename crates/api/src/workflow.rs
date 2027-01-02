@@ -588,7 +588,7 @@ mod tests {
             flow.told(words, mentions, &on)
         };
         let (motion, mia) = (word("Motion:Video1", "video"), word("Mia", "character"));
-        let moves = "<Mia> makes the movements of the person in the guide video.";
+        let moves = "<Mia> replaces the person in the guide video and makes their movements.";
         assert_eq!(told("<Motion:Video1> <Mia>", &[motion, mia]).unwrap(), moves);
         assert_eq!(told("<Motion:Video1> <Mia> on a {beside} beach", &[motion, mia]).unwrap(), format!("{moves}\n<Mia> on a {{beside}} beach"));
         assert_eq!(told("<Mia> dances as in <Motion:Video1>.", &[motion, mia]).unwrap(), format!("{moves}\n<Mia> dances as in the guide video."));

@@ -26,6 +26,7 @@ pub mod official;
 pub mod schema;
 mod size;
 pub mod validate;
+mod watch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -1379,7 +1380,26 @@ pub mod ops {
                 }
             }
             let settings = bundle.inferable_params.clone();
-            let bundle = with_settings(bundle, &params);
+            let mut bundle = with_settings(bundle, &params);
+            // The model follows the clip where its words say who does what in it (cr-804), and the person who asks for it rarely does.
+            if let Some(edit) = bundle.edit_mode.as_deref()
+                && let Some(plate) = bundle.available_assets.iter_mut().find(|asset| asset.role == AssetRole::Edit && asset.kind.eq_ignore_ascii_case("video"))
+                && let Some(clip) = input.clip.as_ref().map(strassen_model::staged_media_digest).filter(|clip| !clip.is_empty())
+                && let Some(question) = watch::asked(edit, &clip, &bundle.human_prompt, bundle.duration_s)
+            {
+                let env = ChildCallEnvelope::new(Value::Object(question))
+                    .with_models(build_child_model_override("model", &checkpoint, &input.loras));
+                let does = match answer_of(req, QWEN4_ASK_OP, env).await {
+                    Ok(answer) => whole(&answer).map(|does| api::think::strip_think_blocks(does).replace(['<', '>'], "").split_whitespace().collect::<Vec<_>>().join(" ")).map_err(|unused| unused.why),
+                    Err(canceled @ (AuthorError::Cancelled | AuthorError::ChildCancelled { .. })) => return Err(canceled),
+                    Err(err) => Err(err.to_string()),
+                };
+                match does {
+                    Ok(does) if !does.is_empty() => plate.description = Some(format!("what happens in it, in order: {does}")),
+                    Ok(_) => req.warn("plate", "Qwen4 said nothing about the clip, so the prompt doesn't name its movements."),
+                    Err(why) => req.warn("plate", format!("Qwen4 couldn't look at the clip, so the prompt doesn't name its movements: {why}")),
+                }
+            }
             payload.insert("prompt".into(), Value::String(build_qwen4_user_prompt(&bundle, &attached_image_indices)));
             payload.insert("schema".into(), build_invocation_plan_schema(&bundle, form));
 
@@ -3063,6 +3083,38 @@ N/A";
         for (words, value, read) in [("1920 x 1080", "1920x1080", json!({"aspect_ratio": "16:9", "megapixels": 1920.0 * 1080.0 / 1048576.0})), ("in 4K", "3840x2160", json!({"megapixels": 4.0}))] {
             assert_eq!(ask(&format!("Make it snow in <edit:Wide pier>, {words}"), &sizes, json!({"aspect_ratio": null, "megapixels": {"said": words, "value": value}})).0, read, "{words}");
         }
+    }
+
+    /// H3 left out a kneeling that its words didn't name, and let two people of a rough clip change places (cr-804): for both kinds that follow
+    /// a clip Qwen4 is shown it first, and the plan is told what happens in it. For no other edit.
+    #[test]
+    fn where_a_clip_is_followed_the_plan_is_told_what_happens_in_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest("a film")));
+        let clip = dir.path().join("clip.mp4");
+        std::fs::write(&clip, "a film").unwrap();
+        let ask = |edit: &str| {
+            let mut staged = StagedInputs::new();
+            staged.insert(ResolvedStagedMedia::from_path(digest.clone(), MediaKind::Video, clip.clone()));
+            let request = json!({"prompt": "<hero> takes the dancer's place", "target_model": "minimax-h3/edit", "edit_mode": edit, "clip": digest, "available_assets": [
+                {"id": "plate", "kind": "video", "role": "edit", "asset": digest, "slot_only": true}, {"id": "hero", "kind": "image", "role": "reference", "asset": ""}]});
+            let text = "subject_definitions:\n<Subject 1> is the man in <hero>.\n\nsummary:\n[video editing] The dancer is replaced by <Subject 1>.\n\nretention_analysis:\n<Subject 1>: attribute_transfer\nThe guide plate: partially_preserved\n\n\
+                detailed_description:\n[Shot 1] <Subject 1> kneels.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A";
+            let plan = json!({"texts": [json!({"references": ["hero"], "params": {}, "prompt": text}).to_string()], "finish_reason": "stop"});
+            let mut answers = json!({"texts": ["The performer kneels.\n\nThey get up."], "finish_reason": "stop"});
+            answers["again"] = plan.clone();
+            let (made, calls) = run_enhance_with_mock(request, staged, dir.path().to_path_buf(), if edit == "character_swap" { plan } else { answers });
+            assert!(made.is_ok(), "{made:?}");
+            calls.into_iter().map(|call| call.payload["payload"].clone()).collect::<Vec<_>>()
+        };
+        for (edit, asked) in [("motion_transfer", "the performer"), ("previs", "named by its color")] {
+            let calls = ask(edit);
+            assert_eq!((calls.len(), &calls[0]["videos"], &calls[0]["video_end"]), (2, &json!([digest]), &json!(15.0)), "{edit}");
+            assert!(calls[0]["prompt"].as_str().unwrap().contains(asked), "{edit}: {}", calls[0]["prompt"]);
+            assert!(calls[1]["prompt"].as_str().unwrap().contains("context_only: true) — what happens in it, in order: The performer kneels. They get up."), "{}", calls[1]["prompt"]);
+        }
+        let calls = ask("character_swap");
+        assert!(calls.len() == 1 && !calls[0]["prompt"].as_str().unwrap().contains("what happens in it"));
     }
 
     /// H3 reads what it's sent as words, LTX any text: a prompt with the settings in it is asked for again, and then not sent (cl-1844).

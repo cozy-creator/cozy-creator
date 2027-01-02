@@ -481,6 +481,7 @@ fn decode_all_reference_media(
     canvas_h: u32,
     default_short_edge: u32,
     locked_audio_window: Option<(f64, f64)>,
+    clip_frames: Option<usize>,
 ) -> Result<Vec<DecodedRefMedia>> {
     enum ProbedRef {
         PlateOpening,
@@ -536,6 +537,8 @@ fn decode_all_reference_media(
                 };
                 let (probe, resampled_frames) = probe_video_resampled_frame_count(path, H3_FPS)
                     .map_err(|e| Error::Config(e.to_string()))?;
+                // Of the clip that's edited no more than the film is long.
+                let resampled_frames = clip_frames.filter(|_| r.is_edit).map_or(resampled_frames, |most| resampled_frames.min(most));
                 let clip = clip_canvas_size(probe.width, probe.height)
                     .map_err(|e| Error::Config(format!("invalid reference video geometry: {e}")))?;
                 video_tokens = video_tokens.saturating_add(reference_video_vision_tokens(
@@ -1101,6 +1104,7 @@ fn prepare_or_resume_h3_inputs<'r>(
         eff_req.height,
         default_reference_image_short_edge(profile),
         locked_audio_window,
+        eff_req.clip_frames(),
     )?;
     let decoded_keyframes = eff_req.keyframes.iter()
         .map(|pinned| Ok((pinned.at, decode_and_resize_image(&pinned.picture, eff_req.width, eff_req.height)?)))
@@ -1648,7 +1652,7 @@ async fn prepare_and_encode_h3_conditions(
     }
 
     // 4. Guide video (decoded ONCE with bounded `frame_cap`, encoded, dropped immediately).
-    let owned_guide = if let Some(src) = guide_src {
+    let owned_guide = if let Some(src) = guide_src.filter(|_| !eff_req.clip_is_a_reference()) {
         let frame_cap = H3GuideWindow::resolve(eff_req.num_frames, None, false).target_frames;
         let g = decode_video_source(
             src,
@@ -2011,7 +2015,7 @@ fn assemble_h3_denoise_plan<'r>(
         patch_u32,
         cfg.video_patch_dim() as usize,
         a_channels,
-        eff_req.generate_audio,
+        eff_req.samples_sound(),
     )
     .map_err(|e| invalid_op("Ref2VaPackedPlan::build_with_audio", e))?;
 
@@ -2142,7 +2146,7 @@ fn assemble_h3_denoise_plan<'r>(
         && matches!(eff_req.guide_video, Some(MediaSource::Staged(_)))
         && splice.is_none()
         && deliver_start_frame == 0
-        && eff_req.plate != Some(PlateMode::MotionTransfer);
+        && !matches!(eff_req.plate, Some(PlateMode::MotionTransfer | PlateMode::Previs));
     let expected_z_src_shape = [
         1,
         v_channels,

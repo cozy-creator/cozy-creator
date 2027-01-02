@@ -156,7 +156,7 @@ fn a_new_sound_begins_with_the_part_and_the_takes_own_goes_on() {
         // Before a new sound, H3 hears the take's own.
         assert_eq!(req.replaces_carried_sound(), goes_on_at.is_some(), "{began_s:?}");
         let window = (goes_on_at.map_or(0.0, |at| locked_audio_clip_window(at, head).0), 15.0);
-        let decoded = decode_all_reference_media(&req.references, None, 160, 96, 512, Some(window)).unwrap();
+        let decoded = decode_all_reference_media(&req.references, None, 160, 96, 512, Some(window), None).unwrap();
         let (tick, heard, _) = locked_sound(&req.references[0], &decoded[0], goes_on_at, first_delivered, head, 124).unwrap().unwrap();
         let offset = locked_audio_deliver_offset_s(goes_on_at, head, first_delivered);
         let (video, warning) = with_source_sound(part.clone(), source, offset, 5.0, true, &BTreeMap::new());
@@ -1408,9 +1408,9 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
     ];
 
     // Missing plate_src must fail loudly.
-    assert!(decode_all_reference_media(&refs, None, pw, ph, 512, None).is_err());
+    assert!(decode_all_reference_media(&refs, None, pw, ph, 512, None, None).is_err());
 
-    let decoded = decode_all_reference_media(&refs, Some(&plate_src), pw, ph, 512, None).unwrap();
+    let decoded = decode_all_reference_media(&refs, Some(&plate_src), pw, ph, 512, None, None).unwrap();
     assert_eq!(decoded.len(), 3);
     assert_eq!((decoded[0].kind, decoded[0].num_frames, decoded[0].width, decoded[0].height), (RefKind::Image, 1, 128, 96));
     // Frame 0 is red (R >> B), proving PlateOpening decoded frame 0, not later blue frames.
@@ -1422,6 +1422,12 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
     );
     assert_eq!((decoded[1].kind, decoded[1].num_frames, decoded[1].width, decoded[1].height), (RefKind::Image, 1, 160, 96));
     assert_eq!((decoded[2].kind, decoded[2].num_frames, decoded[2].width, decoded[2].height), (RefKind::Video, 12, 96, 64));
+
+    // Of the clip that's edited no more is read than the film is long; another one is whole.
+    for (is_edit, frames) in [(true, 6), (false, 12)] {
+        let clip = H3ReferenceInput { is_edit, ..refs[2].clone() };
+        assert_eq!(decode_all_reference_media(&[clip], None, pw, ph, 512, None, Some(6)).unwrap()[0].num_frames, frames);
+    }
 }
 
 #[test]
@@ -1501,7 +1507,7 @@ fn locked_audio_offsets_by_pickup_window_without_restarting_at_zero() {
             began_s: None,
         },
     ];
-    let decoded = decode_all_reference_media(&refs, None, 1344, 768, 512, Some((12.0, 5.0))).unwrap();
+    let decoded = decode_all_reference_media(&refs, None, 1344, 768, 512, Some((12.0, 5.0)), None).unwrap();
     assert_eq!(decoded[0].audio_start_s, 12.0);
     assert_eq!(decoded[0].audio_stereo.as_ref().unwrap().0[0], (12 * sr) as f32);
     assert_eq!(decoded[1].audio_start_s, 0.0);

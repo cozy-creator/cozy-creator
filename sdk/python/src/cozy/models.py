@@ -1068,7 +1068,7 @@ class MinimaxH3EditRequest(TypedDict, total=False):
     """Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture."""
 
     plate: MediaInput
-    edit: Literal["character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit"]
+    edit: Literal["character_swap", "head_swap", "motion_transfer", "previs", "style_transfer", "vfx_edit"]
     hear_source_audio: bool
     generate_audio: bool
     prompt: PromptInput
@@ -1361,6 +1361,7 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     locked_params: Mapping[str, JsonValue] | None
     ref_limits: Mapping[str, JsonValue] | None
     images: Sequence[MediaInput]
+    clip: MediaInput | None
     guide: str | None
     mode: Literal["qwen4", "official"]
     target_model: str | None

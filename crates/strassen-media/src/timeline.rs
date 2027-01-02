@@ -76,6 +76,7 @@ pub enum ShotEditMode {
     CharacterSwap,
     HeadSwap,
     MotionTransfer,
+    Previs,
     StyleTransfer,
     VfxEdit,
 }

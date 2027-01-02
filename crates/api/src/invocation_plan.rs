@@ -129,7 +129,7 @@ pub fn edit_mode_requires_reference(edit_mode: Option<&str>) -> bool {
     edit_mode.is_some_and(|mode| {
         matches!(
             mode.trim().to_ascii_lowercase().replace('-', "_").as_str(),
-            "character_swap" | "body_swap" | "head_swap" | "motion_transfer"
+            "character_swap" | "body_swap" | "head_swap" | "motion_transfer" | "previs"
         )
     })
 }

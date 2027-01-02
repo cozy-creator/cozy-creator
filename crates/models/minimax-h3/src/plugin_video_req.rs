@@ -346,6 +346,7 @@ const fn plate_mode_from_edit(edit: H3EditMode) -> PlateMode {
         H3EditMode::CharacterSwap => PlateMode::CharacterSwap,
         H3EditMode::HeadSwap => PlateMode::HeadSwap,
         H3EditMode::MotionTransfer => PlateMode::MotionTransfer,
+        H3EditMode::Previs => PlateMode::Previs,
         H3EditMode::StyleTransfer => PlateMode::StyleTransfer,
         H3EditMode::VfxEdit => PlateMode::VfxEdit,
     }
@@ -876,6 +877,7 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
     let has_ref_anchor = !anchor_ref_indices.is_empty();
     let is_plate_edit =
         plan.plate.is_some() || has_ref_anchor || (guide_video.is_some() && plan.retake.is_none());
+    let clip_is_a_reference = plan.plate.is_some_and(PlateMode::clip_is_a_reference);
     let hear_source_audio = plan.hear_source_audio;
     let generate_audio = plan.generate_audio;
     let allow_any_audio = hear_source_audio || generate_audio;
@@ -961,7 +963,7 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
                 ignored_audio_names.join(", "),
             ));
         }
-        if is_plate_edit && !has_ref_anchor {
+        if is_plate_edit && !has_ref_anchor && !clip_is_a_reference {
             prompt_refs.push(PromptReference::new("Plate", PromptReferenceKind::AnchorVideo));
         }
         if prompt_refs.is_empty() {
@@ -1091,6 +1093,7 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
     });
     let guide_may_have_audio = guide_video
         .as_ref()
+        .filter(|_| !clip_is_a_reference)
         .is_some_and(|g| g.probe_video_has_audio() != Some(false));
     let has_active_locked_audio =
         hear_source_audio && (has_active_public_audio || guide_may_have_audio);
@@ -1269,9 +1272,29 @@ pub fn prepare_edit_request(
 ) -> ModelResult<MinimaxH3PreparedRequest> {
     let mode = plate_mode_from_edit(input.edit);
     let mut parsed_refs = parse_typed_prompt_references(&input.prompt.references);
+    let clip = MediaSource::from_staged_media("plate", &input.plate);
+    if mode.clip_is_a_reference() {
+        // After the pictures and before other clips, so that it's `<Video 1>`.
+        let at = parsed_refs.iter().position(|r| r.input.kind != RefKind::Image).unwrap_or(parsed_refs.len());
+        parsed_refs.insert(at, ParsedPromptRef {
+            input: H3ReferenceInput {
+                kind: RefKind::Video,
+                source: clip.clone(),
+                has_audio: Some(false),
+                lends_voice: false,
+                is_edit: true,
+                preserve_white_margin: false,
+                began_s: None,
+            },
+            prompt_ref: PromptReference::new("Video 1", PromptReferenceKind::SourceVideo),
+            always_include: true,
+            explicit_use_audio: false,
+            explicit_voice_owner: None,
+        });
+    }
     // A plate supplies motion privately. Without a separate picture, make its
     // opening visible to both encoders as a scene, never a fixed keyframe (#5492).
-    if !parsed_refs.iter().any(|r| r.input.kind == RefKind::Image) {
+    if !mode.clip_is_a_reference() && !parsed_refs.iter().any(|r| r.input.kind == RefKind::Image) {
         parsed_refs.push(ParsedPromptRef {
             input: H3ReferenceInput {
                 kind: RefKind::Image,
@@ -1294,7 +1317,7 @@ pub fn prepare_edit_request(
         parsed_refs,
         bound_count,
         plate: Some(mode),
-        guide_video: Some(MediaSource::from_staged_media("plate", &input.plate)),
+        guide_video: Some(clip),
         explicit_duration_s: input.duration_s,
         dim_overrides,
         requested_turbo: input.turbo,
@@ -1629,14 +1652,34 @@ impl MinimaxH3Request {
             .any(|r| r.kind == RefKind::Video && r.has_audio == Some(true))
     }
 
+    /// Whether the clip that's edited is among `references`. Its sound then isn't given to H3, only put back on the result.
+    pub fn clip_is_a_reference(&self) -> bool {
+        self.plate.is_some_and(PlateMode::clip_is_a_reference)
+    }
+
+    /// Whether H3 makes sound beside the picture, which is what it was trained to do. Motion transfer's maker lets it too, and the
+    /// film keeps the clip's own (cr-804).
+    pub fn samples_sound(&self) -> bool {
+        self.generate_audio || self.clip_is_a_reference()
+    }
+
     /// Whether an edit plate (`guide_video`) should decode & pack its own audio into the DiT.
     /// True only when `hear_source_audio` is enabled and neither an explicit `<Audio N>` nor an
     /// audio-enabled `<Video N>` reference overrides the plate's soundtrack.
     #[inline]
     pub fn should_encode_guide_audio(&self) -> bool {
-        self.hear_source_audio
-            && !self.has_explicit_audio_ref()
-            && !self.has_video_audio_ref()
+        self.keeps_guide_sound() && !self.clip_is_a_reference()
+    }
+
+    /// Whether the film has the clip's own sound, which H3 needn't hear for that.
+    fn keeps_guide_sound(&self) -> bool {
+        self.hear_source_audio && !self.has_explicit_audio_ref() && !self.has_video_audio_ref()
+    }
+
+    /// How many of its frames H3 gets of a clip that's a reference: as many as the film is long.
+    pub(crate) fn clip_frames(&self) -> Option<usize> {
+        let clip = self.guide_video.as_ref().filter(|_| self.clip_is_a_reference())?;
+        Some(H3GuideWindow::resolve(self.num_frames, clip.video_frames_at_24fps(), false).guide_frames as usize)
     }
 
     /// Whether this request may invoke `AudioVAE` (for target audio decode or conditioning encode).
@@ -1651,6 +1694,7 @@ impl MinimaxH3Request {
             return true;
         }
         if let Some(ref guide) = self.guide_video
+            && !self.clip_is_a_reference()
             && guide.probe_video_has_audio().unwrap_or(true)
         {
             return true;
@@ -1762,7 +1806,7 @@ impl MinimaxH3Request {
         }) {
             return Some(path);
         }
-        if self.should_encode_guide_audio()
+        if self.keeps_guide_sound()
             && let Some(ref guide) = self.guide_video
             && let MediaSource::Staged(path) = guide
             && guide.probe_video_has_audio() != Some(false)
@@ -2651,6 +2695,44 @@ mod tests {
         // The spoken line stays as it was written, though the clip has no sound.
         assert!(req_q1_silent.effective_prompt.contains("<Subject 1> (S1) is the person from <Picture 1>."));
         assert!(req_q1_silent.effective_prompt.contains("[Shot 1] <Subject 1> (S1) dances and says <d>[English] Check this out!</d>\n"));
+
+        // Motion transfer takes the same clip as a reference: H3 makes sound beside the picture, and the clip's rows count once.
+        // A previs stays on the film's clock, frame by frame, as the first version of its LoRA was made for.
+        // H3 isn't told of the sound of a clip it doesn't hear; a shot that speaks of it stays.
+        let sound = json!({"plate": "plate_vid", "edit": "motion_transfer", "prompt": {"references": [{"key": "Hero", "type": "image", "file": "eve_face"}], "text":
+            "subject_definitions:\n<Subject 1> is the person in <Hero>.\n\nsummary:\n[video editing] <Subject 1> replaces the dancer.\n\nretention_analysis:\n<Subject 1>: attribute_transfer\nGuide video: partially_preserved - the room.\nSoundtrack of the guide video: fully_preserved\n\n\
+             detailed_description:\n[Shot 1] <Subject 1> kneels and turns to the soundtrack of the guide plate.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A"}});
+        let MinimaxH3PreparedRequest::Standard(sound) = prepare_edit_request(&EditInput::from_wire_value(sound).unwrap(), (None, None)).unwrap() else { panic!("expected Standard") };
+        assert!(sound.effective_prompt.contains("[Shot 1] <Subject 1> kneels and turns to the soundtrack of <Video 1>."), "{}", sound.effective_prompt);
+        assert!(!sound.effective_prompt.contains("fully_preserved"), "{}", sound.effective_prompt);
+        // Its words may call the clip the guide video too, as a box that names it twice does.
+        assert!(sound.effective_prompt.contains("<Video 1>: partially_preserved - the room."), "{}", sound.effective_prompt);
+        // A request may name the clip among its references too: H3 gets it once, and both names mean it. Another clip is one of its own.
+        let twice = json!({"plate": "plate_vid", "edit": "motion_transfer", "prompt": {"text": "<Hero> dances like the woman in <Street>, the guide video's room stays, and it rains as in <Rain>.", "references": [
+            {"key": "Hero", "type": "image", "file": "eve_face"}, {"key": "Street", "type": "video", "file": "plate_vid"}, {"key": "Rain", "type": "video", "file": "rain_vid"}]}});
+        let MinimaxH3PreparedRequest::Standard(twice) = prepare_edit_request(&EditInput::from_wire_value(twice).unwrap(), (None, None)).unwrap() else { panic!("expected Standard") };
+        assert_eq!(twice.references.iter().map(|r| (r.kind, r.is_edit)).collect::<Vec<_>>(), [(RefKind::Image, false), (RefKind::Video, true), (RefKind::Video, false)]);
+        for told in ["<Street> is the video reference in <Video 1>.", "<Video 1> is the source video to edit.", "<Rain> is the video reference in <Video 2>.", "the woman in <Street>, <Video 1>'s room stays"] {
+            assert!(twice.effective_prompt.contains(told) && !twice.effective_prompt.contains("<Video 3>"), "{told}: {}", twice.effective_prompt);
+        }
+
+        let mut edit = edit_q1_silent;
+        for (kind, reference) in [(H3EditMode::MotionTransfer, true), (H3EditMode::Previs, false)] {
+            edit.edit = kind;
+            let MinimaxH3PreparedRequest::Standard(moves) = prepare_edit_request(&edit, (None, None)).expect("prepare an edit") else {
+                panic!("expected Standard");
+            };
+            assert!(moves.samples_sound() == reference && !moves.generate_audio && !req_q1_silent.samples_sound(), "{kind:?}");
+            let mut without = moves.clone();
+            without.guide_video = None;
+            let rows = |r: &MinimaxH3Request| r.step_rows(InferenceProfile::Fast).unwrap();
+            assert_eq!(rows(&moves) == rows(&without), reference, "{kind:?}");
+            // The film keeps the clip's own sound, whether H3 hears it or not.
+            let mut sounds = moves.clone();
+            sounds.guide_video = Some(MediaSource::Staged("plate.mp4".into()));
+            assert_eq!(sounds.original_audio_source(), Some(Path::new("plate.mp4")), "{kind:?}");
+            assert_eq!((sounds.should_encode_guide_audio(), sounds.needs_audio_vae()), (!reference, !reference), "{kind:?}");
+        }
 
         // Q1 with active locked audio (audio-bearing plate OR explicit `<Audio 1>`): MUST NOT
         // overwrite `overall_soundscape` to `N/A`, because H3 treats `overall_soundscape: N/A`

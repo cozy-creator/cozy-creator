@@ -1591,6 +1591,7 @@ mod tests {
             "style_transfer",
             "vfx_edit",
             "motion_transfer",
+            "previs",
         ] {
             assert!(
                 edit_models

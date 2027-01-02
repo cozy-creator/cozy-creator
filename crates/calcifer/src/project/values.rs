@@ -81,7 +81,7 @@ fn number(field: &ToolField, value: &Value) -> Option<(Value, Vec<String>)> {
 fn choice(field: &ToolField, value: &Value, reads: Reads) -> Result<(Value, Vec<String>), String> {
     let options = field.options.as_deref().unwrap_or_default();
     let near = |option: &&Value| canonical(option) == canonical(value) || field.presets && value.as_f64().zip(option.as_f64()).is_some_and(|(a, b)| (a - b).abs() < 1e-3);
-    if let Some(option) = options.iter().find(near) {
+    if let Some(option) = options.iter().chain(&field.unoffered).find(near) {
         return Ok((option.clone(), vec![]));
     }
     let shown = |option: &Value| option.as_str().map_or_else(|| option.to_string(), str::to_owned);
@@ -104,5 +104,25 @@ pub(super) fn or_list(words: &[String]) -> String {
         [] => String::new(),
         [one] => one.clone(),
         [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `previs` is for a Scene alone so far (cr-804): nobody is offered it, and whoever sets it gets it.
+    #[test]
+    fn a_value_that_isnt_offered_is_taken_where_its_set() {
+        let tool = api::builtins::tool_of("minimax-h3/edit").unwrap();
+        let edit = tool.fields.iter().find(|field| field.field == "edit").unwrap();
+        let offered = edit.options.clone().unwrap();
+        assert!(offered.contains(&json!("motion_transfer")) && !offered.contains(&json!("previs")), "{offered:?}");
+        let interface = api::builtins::find("minimax-h3").unwrap().interface();
+        let declared = interface.callables.iter().find(|callable| callable.name == "edit").unwrap().request.fields.iter().find(|field| field.name == "edit").unwrap();
+        assert_eq!(api::param_inference::InferableParamSpec::from_interface_field("edit", declared).unwrap().choices, offered, "what Qwen4 chooses from");
+        let set = |value: &str| checked(edit, &json!(value), reads_of("minimax-h3/edit"));
+        assert_eq!(set("previs").unwrap(), (json!("previs"), vec![]));
+        assert!(set("previz").is_err());
     }
 }

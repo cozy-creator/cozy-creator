@@ -490,7 +490,7 @@ pub(super) fn unpack_h3_step_checkpoint(
                 ),
             });
         }
-        let exp_audio_latents = if eff_req.generate_audio {
+        let exp_audio_latents = if eff_req.samples_sound() {
             audio_latent_num_frames(plan.num_frames) as usize
         } else {
             0
@@ -502,10 +502,10 @@ pub(super) fn unpack_h3_step_checkpoint(
             return Err(AuthorError::InvalidShape {
                 op: op.into(),
                 detail: format!(
-                    "checkpoint audio geometry (num_audio_latents={}, target_audio_rows={}) != expected ({exp_audio_latents}, {exp_target_a_rows:?}) (generate_audio={})",
+                    "checkpoint audio geometry (num_audio_latents={}, target_audio_rows={}) != expected ({exp_audio_latents}, {exp_target_a_rows:?}) (samples_sound={})",
                     plan.num_audio_latents,
                     plan.target_audio_rows(),
-                    eff_req.generate_audio
+                    eff_req.samples_sound()
                 ),
             });
         }

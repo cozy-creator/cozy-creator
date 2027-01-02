@@ -558,9 +558,14 @@ pub enum H3EditMode {
     HeadSwap,
     #[cozy(
         label = "Motion transfer",
-        description = "The character in the reference performs the guide video's motion"
+        description = "Makes the movement of a person in the guide video with the character in the reference: a dance, a gesture, also for a creature or a toy"
     )]
     MotionTransfer,
+    #[cozy(
+        label = "Previs",
+        description = "A rough 3D clip becomes a real film"
+    )]
+    Previs,
     #[cozy(
         label = "Style transfer",
         description = "Transfer a visual style from an image or text description onto a video"
@@ -624,7 +629,9 @@ pub enum VideoCompositeMode {
 pub struct EditInput {
     #[cozy(staged_media(video))]
     pub plate: StagedMedia,
-    #[cozy(choice, default, hidden, inferable, extra_json = "{\"label\":\"Edit\"}")]
+    // Who types a wish for a rough clip can't rely on `previs` yet: in one of four films somebody faced the wrong way (cr-804). A Scene, which
+    // writes the whole text itself, can.
+    #[cozy(choice, default, hidden, inferable, extra_json = "{\"label\":\"Edit\",\"unoffered\":[\"previs\"]}")]
     pub edit: H3EditMode,
     #[cozy(default = true, hidden, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
     pub hear_source_audio: bool,
@@ -848,7 +855,8 @@ const EDIT_SLOTS: &[SlotSpec] = &[
     h3_plate_slot("head_swap", "alissonerdx/minimax-h3-head-swap@0.1.0", "request.edit == \"head_swap\""),
     h3_plate_slot("style_transfer", "alissonerdx/minimax-h3-style-transfer@0.1.0", "request.edit == \"style_transfer\""),
     h3_plate_slot("vfx_edit", "alissonerdx/minimax-h3-vfx-edit@0.1.0", "request.edit == \"vfx_edit\""),
-    h3_plate_slot("motion_transfer", "alissonerdx/minimax-h3-motion-transfer@0.1.0", "request.edit == \"motion_transfer\""),
+    h3_plate_slot("motion_transfer", "alissonerdx/minimax-h3-motion-transfer@0.2.0", "request.edit == \"motion_transfer\""),
+    h3_plate_slot("previs", "alissonerdx/minimax-h3-motion-transfer@0.1.0", "request.edit == \"previs\""),
 ];
 
 const H3_BASE_COMPONENT_USE: &[(&str, &[&str])] = &[
@@ -1033,8 +1041,8 @@ const EDIT_WORKFLOWS: &[WorkflowSpec] = &[
         beside: &["image", "character"],
         sets: &[("edit", "\"motion_transfer\"")],
         called: "the guide video",
-        text: "{beside} makes the movements of the person in {on}.\n{words}",
-        ..WorkflowSpec::new("Motion", "plate", &["video"], "Somebody else, from a picture or a character, makes this clip's movements")
+        text: "{beside} replaces the person in {on} and makes their movements.\n{words}",
+        ..WorkflowSpec::new("Motion", "plate", &["video"], "Somebody else, from a picture or a character, makes this clip's movements: a dance, a gesture, also as a creature or a toy")
     },
     WorkflowSpec {
         sets: &[("edit", "\"style_transfer\"")],

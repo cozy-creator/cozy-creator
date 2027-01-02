@@ -75,6 +75,71 @@ async fn a_run_of_a_project_no_one_has_open_shows_the_words_typed() {
     assert_eq!((&run["status"], &run["request"]["prompt"]["typed"]["prompt"]), (&json!("canceled"), &json!(WORDS)), "{run}");
 }
 
+/// Renders `shot` along the middle second of a film that was made in `own`, and waits for its rewriter's run: what that is sent for the clip.
+async fn seen_by_the_rewriter(api: &Arc<Api>, project: &Project, own: &std::path::Path) -> std::path::PathBuf {
+    let film = own.join("film.mp4");
+    let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=24:duration=3", "-pix_fmt", "yuv420p"]).arg(&film).status();
+    assert!(made.unwrap().success());
+    let bytes = std::fs::read(&film).unwrap();
+    let hash = hex::encode(Sha256::digest(&bytes));
+    let (sha, path) = (format!("sha256:{hash}"), format!("{}/{hash}.mp4", folder::FILES));
+    std::fs::create_dir_all(project.folder.dir.join(folder::FILES)).unwrap();
+    std::fs::write(project.folder.dir.join(&path), &bytes).unwrap();
+    let turn = json!({"name": "Turn", "exact": true, "kind": "video"}).to_string();
+    let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(turn))).await.unwrap();
+    project.folder.update_lock(|lock| {
+        lock.files.insert(sha.clone(), folder::File { sha256: sha.clone(), path, here: true, frames: 72, fps: 24.0, duration_ms: 3000, width: 64, height: 64, ..Default::default() });
+        lock.asset_mut("Turn", "video").versions.push(folder::Version { number: 1, files: folder::Files::from([("video".into(), sha.clone())]), ..Default::default() });
+    }).unwrap();
+    applied(api, project, json!({"minimax-h3/edit": {"plate": "<Turn:12-36>", "prompt": "A man in a red coat takes the dancer's place.", "edit": "motion_transfer"}, "rewriter": "qwen4"})).await;
+    super::render(api, &project.id, serde_json::from_value(json!({"names": ["shot"], "on": ["rental"]})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+    let (target, payload) = tokio::time::timeout(Duration::from_secs(60), first_run(api, project)).await.expect("a run is recorded");
+    assert!(target.contains("prompt-enhancer"), "{target}");
+    let clip = payload["clip"].as_str().unwrap_or_else(|| panic!("no clip: {payload}"));
+    assert_ne!(clip, sha, "the whole film");
+    crate::runs::files::held_for(&project.folder.dir, &clip.parse().unwrap()).expect("the part is held with the project's uploads")
+}
+
+/// For motion transfer the rewriter looks at the clip (cr-804): of a trimmed one it's sent the part alone, and no more of the film.
+#[test]
+fn a_rewriter_sees_only_the_part_of_a_trimmed_clip() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let part = seen_by_the_rewriter(&api, &project, root.path()).await;
+        assert_eq!(strassen_media::Mp4Reader::probe(&part).unwrap().frame_count, Some(24));
+    });
+}
+
+/// Of an encrypted project, that part is nowhere outside of it.
+#[test]
+fn what_a_rewriter_sees_of_a_clip_stays_in_an_encrypted_project() {
+    use super::vault::locking_tests::{clocks_off, make_api};
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let (temp, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = platform::durable::canonical(temp.path()).unwrap();
+        let api = make_api(&root);
+        let vault = open_test_vault(&api, &root, "film", "one");
+        clocks_off(&vault.root);
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        super::plain_tests::rental(&api, &root);
+        let part = seen_by_the_rewriter(&api, &project, own.path()).await;
+        let bytes = std::fs::read(&part).unwrap();
+        assert!(part.starts_with(&project.folder.dir), "{}", part.display());
+        let (mut dirs, mut outside) = (vec![root.clone()], vec![]);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+                if entry.is_dir() { dirs.push(entry); continue }
+                let held = std::fs::read(&entry).unwrap_or_default();
+                if !entry.starts_with(&project.folder.dir) && held.windows(bytes.len()).any(|part| part == bytes) { outside.push(entry) }
+            }
+        }
+        assert!(outside.is_empty(), "{outside:?}");
+        api.down().await.unwrap();
+    });
+}
+
 /// A render of `shot` sends its prompt word for word, its mention bound, when its file or the render says to skip the rewrite, whatever
 /// rewrite is saved. Else it sends the saved one, or asks the rewriter first, also when one is posted that doesn't say what it was written from.
 /// Its run keeps the words as written, and whether they were to be rewritten.

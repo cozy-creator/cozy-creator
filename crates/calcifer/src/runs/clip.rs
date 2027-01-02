@@ -68,6 +68,12 @@ impl fmt::Display for Range {
 }
 
 impl Range {
+    /// Frames as `Display` writes them, `frames 48-120` or `frames 48-`.
+    pub(crate) fn frames(said: &str) -> Option<Self> {
+        let (from, to) = said.strip_prefix("frames ")?.split_once('-')?;
+        Some(Self::Frames { from: from.parse().ok()?, to: if to.is_empty() { None } else { Some(to.parse().ok()?) } })
+    }
+
     /// Where ffmpeg starts reading at `fps`, half a frame before the first, so that one is the first it keeps.
     fn start(from: u32, fps: f64) -> f64 {
         (f64::from(from) - 0.5).max(0.0) / fps

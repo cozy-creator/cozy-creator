@@ -257,6 +257,12 @@ impl Rewriting {
         if self.mode == EnhancerMode::Qwen4 { "Qwen4".into() } else { self.label.clone() }
     }
 
+    /// The files it looks at, by digest: its pictures, and the clip of an edit.
+    pub(crate) fn looks_at(&self) -> impl Iterator<Item = &str> {
+        let pictures = self.input.get("images").and_then(Value::as_array).into_iter().flatten();
+        pictures.chain(self.input.get("clip")).filter_map(Value::as_str)
+    }
+
     /// What this rewrite is known by in `project`, to `EnhancerService::runs`.
     pub(crate) fn key(&self, project: &str) -> String { owned(project, &self.cache_key) }
 
@@ -1535,6 +1541,13 @@ impl EnhancerService {
                         if own {
                             fit_custom_enhancer_input(&api, &place, &target, &mut input).await;
                         }
+                        // Only the part that's used leaves this computer. Without it the rewriter goes by the words.
+                        if let Some((clip, part)) = input.get("clip").and_then(Value::as_str).and_then(|clip| clip.split_once(' ')) {
+                            match crate::project::held_part(&api, place.project.as_deref().unwrap_or_default(), clip, part).await {
+                                Ok(part) => input.insert("clip".into(), json!(part)),
+                                Err(_) => input.remove("clip"),
+                            };
+                        }
                         let stage_for_meta = stage.clone();
                         let began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>> =
                             Some(Box::new(move |run| {
@@ -1801,6 +1814,12 @@ pub(crate) fn build_bundle_enhancer_input(
         .collect();
     if !image_digests.is_empty() {
         input.insert("images".into(), Value::Array(image_digests));
+    }
+    // Only where the rewriter may have to say what happens in it.
+    let motion = bundle.edit_mode.as_deref().map_or_else(|| inferable_params.iter().any(|param| param.name == "edit"), |edit| ["motion_transfer", "previs"].contains(&edit));
+    if motion && let Some(clip) = bundle.available_assets.iter().find(|a| a.role == AssetRole::Edit && a.kind == "video" && a.asset.starts_with("sha256:")) {
+        // A trimmed one isn't cut yet: behind its digest stand the frames (`compile_project_bundle`), for `rewritten` to cut.
+        input.insert("clip".into(), json!(clip.asset));
     }
     input.insert("mode".into(), Value::String(mode.to_owned()));
     if !target_model.trim().is_empty() {

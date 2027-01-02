@@ -1284,8 +1284,7 @@ impl Unwritten {
     /// Holds the pictures its rewriter reads where the rewrite's run finds them, from the run's own inputs in `given`: `cozy run` may have
     /// read them from their paths, or their upload be gone since (cl-1496).
     pub(crate) async fn hold_pictures(&self, api: &Arc<Api>, project: Option<&str>, given: std::path::PathBuf) {
-        let pictures: Vec<::api::ids::Digest> = self.rewriting.input.get("images").and_then(serde_json::Value::as_array).into_iter().flatten()
-            .filter_map(|picture| picture.as_str()?.parse().ok()).collect();
+        let pictures: Vec<::api::ids::Digest> = self.rewriting.looks_at().filter_map(|file| file.parse().ok()).collect();
         if pictures.is_empty() {
             return;
         }
@@ -1334,8 +1333,7 @@ fn merge_asked_prompt(
 
 /// The pictures that a rewriter reads of `remote`, files that lie on a machine: they are brought here, where `Unwritten::hold_pictures` finds them.
 async fn hold_remote_pictures(api: &Arc<Api>, project: Option<&str>, rewriting: &crate::enhance::Rewriting, remote: &[(String, crate::artifacts::ResolvedArtifact)]) -> Result<(), Error> {
-    let read = rewriting.input.get("images").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str);
-    for digest in read {
+    for digest in rewriting.looks_at() {
         let Some((_, picture)) = remote.iter().find(|(_, picture)| picture.digest.to_string() == digest) else { continue };
         let path = api.calcifer.fetch_remote_artifact(api, picture, project).await?;
         let (api, project) = (api.clone(), project.map(str::to_owned));

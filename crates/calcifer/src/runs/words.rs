@@ -77,7 +77,7 @@ mod tests {
         assert_eq!(run(&["a fox crosses a lake", "seed=7"], false), of("generate", &["a fox crosses a lake", "seed=7"]));
         assert_eq!(run(&["prompt=make <Edit:clip> winter"], false), of("edit", &["prompt=make <Edit:clip> winter"]));
         assert_eq!(run(&["<Motion:clip> <mia>", "seed=7"], false), of("edit", &["prompt=<edit:clip> <mia>", "seed=7", r#"edit:="motion_transfer""#]));
-        assert_eq!(run(&["<Motion:clip> <mia>"], true), of("edit", &["prompt=<edit:clip> <mia> makes the movements of the person in the guide video.", r#"edit:="motion_transfer""#]));
+        assert_eq!(run(&["<Motion:clip> <mia>"], true), of("edit", &["prompt=<edit:clip> <mia> replaces the person in the guide video and makes their movements.", r#"edit:="motion_transfer""#]));
         assert_eq!(run(&["<Upscale:clip>"], false), of("upscale", &[r#"video:="<clip>""#]));
         assert_eq!(run(&["<Motion:clip>"], false), Err("Motion also needs a picture or a character.".into()));
         assert_eq!(run(&["<Orbit:mia>"], false), Err("Orbit is made by orbit/orbit.".into()));

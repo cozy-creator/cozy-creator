@@ -1261,7 +1261,10 @@ mod tests {
                 name: "Shot", tool: EDIT, package: builtin.package, title: builtin.spec.title, callable, fields: &fields, reserved: &[],
                 doc: &doc, own: Some(3), lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
             };
-            let (_, sent) = compile_project_bundle(&call, &[]).unwrap().unwrap();
+            let (bundle, sent) = compile_project_bundle(&call, &[]).unwrap().unwrap();
+            let asked = crate::enhance::build_bundle_enhancer_input(&bundle, "qwen4", EDIT, None, None, vec![], &[]);
+            let shown = bundle.edit_mode.as_deref().is_some_and(|edit| ["motion_transfer", "previs"].contains(&edit)).then(|| bundle.available_assets[0].asset.clone());
+            assert_eq!(asked.get("clip").and_then(Value::as_str), shown.as_deref(), "the clip, and its part behind the digest");
             let key = sent.cache_key(EDIT, &EnhancerMode::Qwen4, "same");
             (stand[3].basis.clone().unwrap(), key, serde_json::to_value(&sent).unwrap())
         };
@@ -1286,6 +1289,7 @@ mod tests {
             ("whole", first),
             ("another clip", guided("<Walk>", "motion_transfer")),
             ("another mode", guided("<Turn>", "character_swap")),
+            ("a rough clip", guided("<Turn>", "previs")),
             ("trimmed", trimmed),
             ("trimmed, another mode", guided("<Turn:48-120>", "character_swap")),
             ("trimmed elsewhere", guided("<Turn:0-48>", "motion_transfer")),
