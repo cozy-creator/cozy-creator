@@ -481,6 +481,24 @@ pub(super) fn last_by(folder: &Folder, name: &str, field: Option<&str>) -> Optio
     entries.iter().filter(|entry| entry.changes.iter().any(touched)).map(when).max_by_key(|(at, _)| *at).map(|(_, by)| by)
 }
 
+/// What a person took out of `field` of box `name`, in the order it stood there: no chat made the last edit that stands and put it in or took it out. `holds`: what a value of it holds.
+pub(super) fn taken_out_by_hand(folder: &Folder, name: &str, field: &str, holds: impl Fn(&Value) -> Vec<String>) -> Vec<String> {
+    let (mut settled, mut gone) = (std::collections::BTreeSet::new(), vec![]);
+    let entries = book(folder).entries();
+    for entry in entries.iter().rev().filter(|entry| entry.undone.is_none()) {
+        for change in entry.changes.iter().rev() {
+            let Change::Fields { name: of, fields, .. } = change else { continue };
+            let Some((was, is)) = fields.get(field).filter(|_| name_key(of) == name_key(name)).map(|(was, is)| (holds(was), holds(is))) else { continue };
+            settled.extend(is.iter().filter(|one| !was.contains(one)).cloned());
+            let out: Vec<String> = was.into_iter().filter(|one| !is.contains(one) && settled.insert(one.clone())).collect();
+            if !entry.is_chats() {
+                gone.splice(0..0, out);
+            }
+        }
+    }
+    gone
+}
+
 /// Snapshot of one history entry scoped to a specific video node (used by `director_sync` for
 /// `cl-1842` user-edit & undo awareness without leaking `"canvas"` or other nodes' edits).
 #[derive(Clone, Debug)]
