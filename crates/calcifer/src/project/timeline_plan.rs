@@ -77,11 +77,24 @@ enum Follows {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClipAsked {
+struct ChangeAsked {
     clip: String,
+    #[serde(rename = "do")]
+    how: How,
+    after: Option<String>,
+    nth: Option<usize>,
     from_s: Option<f64>,
     to_s: Option<f64>,
     seconds: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum How {
+    PutIn,
+    TakeOut,
+    Move,
+    Change,
 }
 
 /// A call.
@@ -89,9 +102,11 @@ struct ClipAsked {
 struct Asked {
     name: String,
     length_s: Option<f64>,
+    /// How long the film is to be, said in this call or in one before it for the same message.
+    meant_s: Option<f64>,
     aspect_ratio: Option<String>,
     shots: Vec<ShotAsked>,
-    film: Option<Vec<ClipAsked>>,
+    changes: Vec<ChangeAsked>,
 }
 
 pub(super) fn parameters() -> Value {
@@ -121,15 +136,18 @@ pub(super) fn parameters() -> Value {
                     },
                 },
             },
-            "film": {
+            "changes": {
                 "type": "array",
-                "description": "All clips of the film in their order, without those in_other_rows, which stay as they are. Left out: they stay, and new shots go to the end",
+                "description": "What changes in which clips the film shows, done in this order. All it doesn't name stay as they are. New shots go to the end by themselves",
                 "items": {
                     "type": "object",
-                    "required": ["clip"],
+                    "required": ["clip", "do"],
                     "additionalProperties": false,
                     "properties": {
                         "clip": {"type": "string", "description": "The name of a shot, or of any video or picture"},
+                        "do": {"type": "string", "enum": ["put_in", "take_out", "move", "change"], "description": "change: how long it plays, or which part of it"},
+                        "after": {"type": "string", "description": "With put_in or move: the clip it then comes after, or start. Left out: the end"},
+                        "nth": {"type": "integer", "description": "Which one, if the film shows it more than once: 2 for the second"},
                         "from_s": {"type": "number", "description": "Only a part of it: from here"},
                         "to_s": {"type": "number", "description": "Only a part of it: to here"},
                         "seconds": {"type": "number", "description": "How long it plays"},
@@ -146,6 +164,11 @@ fn items<T: DeserializeOwned>(given: &Map<String, Value>, key: &str, wrongs: &mu
     Some(read.collect())
 }
 
+/// The Timeline that a call named, with the length it gave.
+pub(super) fn asked_length(given: &Value) -> Option<(String, f64)> {
+    Some((name_key(&as_name(given.get("name")?.as_str()?)), given.get("length_s")?.as_f64().filter(|length| *length > 0.0)?))
+}
+
 /// `given`, held to `parameters` but for what's in its lists, or all that's wrong with those.
 fn parse(given: &Map<String, Value>) -> Result<Asked, Vec<Wrong>> {
     let mut wrongs = vec![];
@@ -153,9 +176,10 @@ fn parse(given: &Map<String, Value>) -> Result<Asked, Vec<Wrong>> {
     let asked = Asked {
         name: words("name").unwrap_or_default(),
         length_s: given.get("length_s").and_then(Value::as_f64),
+        meant_s: None,
         aspect_ratio: words("aspect_ratio"),
         shots: items(given, "shots", &mut wrongs).unwrap_or_default(),
-        film: items(given, "film", &mut wrongs),
+        changes: items(given, "changes", &mut wrongs).unwrap_or_default(),
     };
     if wrongs.is_empty() { Ok(asked) } else { Err(wrongs) }
 }
@@ -478,6 +502,8 @@ struct Draft {
     nodes: Map<String, Value>,
     made: Vec<String>,
     changed: Vec<String>,
+    /// Clips of boxes that were there already and that the film didn't show.
+    put_in: Vec<String>,
     /// What there is to know of it.
     notes: Vec<String>,
     /// What hangs together in the film (`chain`).
@@ -503,35 +529,31 @@ fn named_in(inner: &str) -> String {
     graph::mention(inner).filter(|read| read.part.is_none()).map_or_else(|| as_name(inner), |read| read.name.to_owned())
 }
 
-/// The shots and the film of `asked` as they're meant, with what there is to know of that: a shot called as the film is gets a name of its own, a box
+/// The shots and the changes of `asked` as they're meant, with what there is to know of that: a shot called as the film is gets a name of its own, a box
 /// that's no shot is shown as it is, and how long a clip plays is said of its shot.
-fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<ShotAsked>, Option<Vec<ClipAsked>>, Vec<String>) {
+fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<ShotAsked>, Vec<ChangeAsked>, Vec<String>) {
     let NodeSnapshot { written, lock, .. } = read;
-    let (mut shots, mut film, mut notes) = (asked.shots.clone(), asked.film.clone(), vec![]);
+    let (mut shots, mut changes, mut notes) = (asked.shots.clone(), asked.changes.clone(), vec![]);
     let same = |a: &str, b: &str| name_key(&as_name(a)) == name_key(&as_name(b));
     // Once it has one, that's meant from then on.
     let had = written.get(timeline).map(clips_of).unwrap_or_default().iter().map(|clip| shows(clip).to_owned()).find(|name| {
         name_key(name).strip_prefix(&name_key(timeline)).and_then(|rest| rest.strip_prefix([' ', '_'])).is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
     });
     let free = had.unwrap_or_else(|| format::free_of(|name| written.get(name).is_some() || same(name, timeline) || asked.shots.iter().any(|shot| same(&shot.shot, name)), lock, timeline));
-    for name in shots.iter_mut().map(|shot| &mut shot.shot).chain(film.iter_mut().flatten().map(|clip| &mut clip.clip)).filter(|name| same(name, timeline)) {
+    for name in shots.iter_mut().map(|shot| &mut shot.shot).chain(changes.iter_mut().flat_map(|change| [Some(&mut change.clip), change.after.as_mut()]).flatten()).filter(|name| same(name, timeline)) {
         *name = free.clone();
     }
-    // Named with the film's own, a clip in another row isn't meant to come into it as well.
-    if let Some(named) = &mut film {
-        let keys = |clips: Vec<Clip>| clips.iter().map(|clip| name_key(shows(clip))).collect::<Vec<_>>();
-        let (own, others) = by_row(written.get(timeline).map(clips_of).unwrap_or_default());
-        let (mut own, mut others, all) = (keys(own), keys(others), named.len());
-        named.retain(|clip| {
-            let name = boxed(written, &clip.clip).map_or_else(|| named_in(bare(&clip.clip)), |held| held.name.clone());
-            let takes = |row: &mut Vec<_>| row.iter().position(|one| *one == name_key(&name)).map(|at| row.remove(at)).is_some();
-            if takes(&mut own) || !takes(&mut others) { return true }
-            notes.push(format!("{name} lies in another row and stays there as it is: `film` is only the film's own row."));
-            false
-        });
-        // Only such ones were named: that's no wish for an empty film.
-        if named.is_empty() && all > 0 { film = None; }
-    }
+    let (own, others) = by_row(written.get(timeline).map(clips_of).unwrap_or_default());
+    let fps = written.get(timeline).map_or(EDIT_FPS as f64, fps_of);
+    let lies_in = |clips: &[Clip], name: &str| clips.iter().any(|clip| name_key(shows(clip)) == name_key(name));
+    changes.retain(|change| {
+        let name = boxed(written, &change.clip).map_or_else(|| named_in(bare(&change.clip)), |held| held.name.clone());
+        let stays = lies_in(&others, &name) && !lies_in(&own, &name);
+        if stays {
+            notes.push(format!("{name} lies in another row and stays there as it is: `changes` is only for the film's own row."));
+        }
+        !stays
+    });
     let tool = |held: &Boxed| held.get("tool").and_then(Value::as_str).map(str::trim).filter(|tool| !tool.is_empty()).map(str::to_owned);
     // One whose tool isn't here may be a shot.
     let no_shot = |held: &Boxed| tool(held).is_none_or(|tool| toolbox::installed_tool(api, &tool).is_some_and(|tool| !makes_shots(&tool)));
@@ -551,21 +573,29 @@ fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timelin
         shot.shot.clone_from(&name);
         begun.push((held.name.clone(), name));
     }
-    for clip in film.iter_mut().flatten() {
-        if let Some((_, name)) = begun.iter().find(|(picture, _)| same(picture, &clip.clip)) {
-            clip.clip.clone_from(name);
+    for of in changes.iter_mut().flat_map(|change| [Some(&mut change.clip), change.after.as_mut()]).flatten() {
+        if let Some((_, name)) = begun.iter().find(|(picture, _)| same(picture, of) && !lies_in(&own, picture)) {
+            of.clone_from(name);
         }
     }
     shots.retain(|shot| {
         let Some(held) = held_as(written, &shot.shot).filter(|held| no_shot(held)) else { return true };
-        notes.push(format!("{} is no shot, so it stays as it is, and `film` can show it.", held.name));
+        notes.push(format!("{} is no shot, so it stays as it is, and put_in shows it in the film.", held.name));
         false
     });
-    for clip in film.iter_mut().flatten() {
+    for clip in changes.iter_mut().filter(|change| change.how != How::TakeOut) {
         let Some(seconds) = clip.seconds.filter(|seconds| *seconds > 0.0) else { continue };
         let version = graph::mention(bare(&clip.clip)).and_then(|read| read.version);
         let there = boxed(written, &clip.clip);
-        let from = clip.from_s.unwrap_or_default();
+        let uses: Vec<Option<&Clip>> = own.iter().filter(|held| name_key(shows(held)) == name_key(&there.map_or_else(|| named_in(bare(&clip.clip)), |held| held.name.clone()))).map(Some).collect();
+        let lies = meant_use(clip, &uses);
+        let from = clip.from_s.or_else(|| Some(uses[lies?]?.first? as f64 / fps)).unwrap_or_default();
+        // A shot that the film shows elsewhere too keeps its length, where it's long enough: only this clip gets shorter.
+        let called = shots.iter().find(|shot| same(&shot.shot, &clip.clip)).and_then(|shot| shot.seconds);
+        if uses.len() > usize::from(lies.is_some()) && version.is_none() && called.or_else(|| planned_s(api, there?)).is_some_and(|all| from + seconds <= all + 0.05) {
+            (clip.from_s, clip.to_s, clip.seconds) = (Some(from), Some(from + seconds), None);
+            continue;
+        }
         match (shots.iter().position(|shot| version.is_none() && same(&shot.shot, &clip.clip)), there, there.and_then(|held| made_of(held, version, lock))) {
             (Some(at), ..) => shots[at].seconds = Some(seconds),
             // A picture stands as long as it's told to.
@@ -575,13 +605,78 @@ fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timelin
                 if from + seconds > most + 0.05 {
                     notes.push(format!("{} ends after {most:.1} s, as long as it is.", held.name));
                 }
-                clip.to_s = Some((from + seconds).min(most));
+                (clip.from_s, clip.to_s) = (Some(from), Some((from + seconds).min(most)));
             }
             _ => continue,
         }
         clip.seconds = None;
     }
-    (shots, film, notes)
+    (shots, changes, notes)
+}
+
+/// Which of `uses` of one box a change means: the one that's counted, or the one with the take that's named, else the first. None: none of them.
+fn meant_use(change: &ChangeAsked, uses: &[Option<&Clip>]) -> Option<usize> {
+    let take = |inner: &str| graph::mention(bare(inner)).and_then(|read| read.version);
+    match change.nth {
+        Some(nth) => Some(nth.saturating_sub(1)).filter(|at| *at < uses.len()),
+        None => uses.iter().position(|was| was.is_some_and(|was| take(&was.clip) == take(&change.clip))).or((!uses.is_empty()).then_some(0)),
+    }
+}
+
+/// How long a shot is that isn't made yet, as it's planned.
+fn planned_s(api: &Api, held: &Boxed) -> Option<f64> {
+    let tool = toolbox::installed_tool(api, held.get("tool")?.as_str()?)?;
+    let field = length_of(&tool)?;
+    held.get(&field.field).or(field.default.as_ref())?.as_f64()
+}
+
+/// A place in the film: the clip that lies there already, if any, and what the call says of it.
+struct Place<'a> {
+    name: String,
+    was: Option<&'a Clip>,
+    asked: Option<(usize, &'a ChangeAsked)>,
+}
+
+/// The film once `changes` are made to the clips `before`, with the `new` shots at its end.
+fn arranged<'a>(written: &Written, before: &'a [Clip], new: Vec<String>, changes: &'a [ChangeAsked], notes: &mut Vec<String>) -> Vec<Place<'a>> {
+    let named = |inner: &str| boxed(written, inner).map_or_else(|| named_in(bare(inner)), |held| held.name.clone());
+    let is = |place: &Place, name: &str| name_key(&place.name) == name_key(name);
+    let mut places: Vec<Place> = before.iter().map(|clip| Place { name: shows(clip).to_owned(), was: Some(clip), asked: None }).collect();
+    let placed = |name: &String| changes.iter().any(|change| change.how == How::PutIn && name_key(&named(&change.clip)) == name_key(name));
+    places.extend(new.into_iter().filter(|name| !placed(name)).map(|name| Place { name, was: None, asked: None }));
+    for (n, change) in changes.iter().enumerate() {
+        let name = named(&change.clip);
+        let uses: Vec<usize> = (0..places.len()).filter(|at| is(&places[*at], &name)).collect();
+        let at = meant_use(change, &uses.iter().map(|at| places[*at].was).collect::<Vec<_>>()).map(|at| uses[at]);
+        let after = change.after.as_deref().filter(|after| !bare(after).is_empty());
+        let moves = change.how == How::Move || change.how == How::PutIn && after.is_some();
+        let mut place = match at {
+            None if change.how == How::PutIn => Place { name, was: None, asked: None },
+            None => {
+                notes.push(if uses.is_empty() { format!("{name} isn't in the film.") } else { format!("{name} is in the film only {} times.", uses.len()).replace("1 times", "once") });
+                continue;
+            }
+            Some(at) => places.remove(at),
+        };
+        if change.how == How::TakeOut { continue }
+        if at.is_some() && !moves && change.how == How::PutIn && place.was.is_some() && change.from_s.or(change.to_s).or(change.seconds).is_none() {
+            notes.push(format!("{} is in the film already and stays where it is.", place.name));
+        }
+        if place.asked.is_none() || change.from_s.or(change.to_s).or(change.seconds).is_some() {
+            place.asked = Some((n, change));
+        }
+        let behind = after.filter(|_| moves).and_then(|after| {
+            let of = named(after);
+            let at = places.iter().rposition(|place| is(place, &of)).map(|at| at + 1).or_else(|| (name_key(&of) == "start").then_some(0));
+            if at.is_none() {
+                notes.push(format!("The film has no clip {of} that {} could come after.", place.name));
+            }
+            at
+        });
+        let stays = at.filter(|_| !moves || after.is_some());
+        places.insert(behind.or(stays).unwrap_or(places.len()), place);
+    }
+    places
 }
 
 /// `fit`: by how much the shots of the call are made longer or shorter than it says, so that the film has its length.
@@ -601,7 +696,14 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     let lies_in = |clips: &[Clip], name: &str| clips.iter().any(|clip| name_key(shows(clip)) == name_key(name));
     let elsewhere = |name: &str| lies_in(&others, name) && !lies_in(&before, name);
     let shape = asked.aspect_ratio.clone().map(Value::from).or_else(|| held?.get("aspect_ratio").filter(|shape| !shape.is_null()).cloned());
-    let (shots, film, mut notes) = meant(api, folder, read, asked, &timeline);
+    let (shots, changes, mut notes) = meant(api, folder, read, asked, &timeline);
+    let mut new: Vec<String> = vec![];
+    // A new film takes every shot. From one that's there, somebody may have taken a shot out: that one comes back by put_in alone.
+    for (shot, there) in shots.iter().map(|shot| (shot, held_as(written, &shot.shot))).filter(|(_, there)| held.is_none() || there.is_none()) {
+        let name = there.map_or_else(|| as_name(&shot.shot), |held| held.name.clone());
+        if !new.iter().any(|one| name_key(one) == name_key(&name)) { new.push(name) }
+    }
+    let places = arranged(written, &before, new, &changes, &mut notes);
     let (mut nodes, mut wrongs) = (Map::new(), vec![]);
     let (mut made, mut changed): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let (mut expanded, mut ends): (Vec<(String, String)>, Vec<(String, String, String, String)>) = (vec![], vec![]);
@@ -644,10 +746,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let mut before_name = None;
         if let Some(follows) = shot.follows {
             let before_it = || {
-                let order: Vec<&str> = match &film {
-                    Some(film) => film.iter().map(|clip| bare(&clip.clip)).collect(),
-                    None => before.iter().map(shows).chain(shots.iter().map(|shot| bare(&shot.shot)).filter(|shot| !elsewhere(shot))).collect(),
-                };
+                let order: Vec<&str> = places.iter().map(|place| &*place.name).chain(shots.iter().map(|shot| bare(&shot.shot)).filter(|shot| !elsewhere(shot))).collect();
                 let at = order.iter().position(|one| name_key(&as_name(one)) == name_key(&name))?;
                 order[..at].last().map(|one| (*one).to_owned())
             };
@@ -757,81 +856,67 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     }
     let of_call = |name: &str| set.iter().find(|(held, _)| name_key(held) == name_key(name));
 
-    // A clip of a shot whose length this call says shows all of that, whatever it showed before.
-    let whole = |name: &str, frames: u64| Clip { clip: format!("<{name}>"), out: Some(frames), ..Clip::default() };
+    // A clip of a shot whose length this call says shows all of that, whatever it showed before. With no length said, it shows all of its shot.
+    let whole = |name: &str, out: Option<u64>| Clip { clip: format!("<{name}>"), out, ..Clip::default() };
     let stays = |clip: &Clip| match of_call(shows(clip)) {
         Some((_, Some(frames))) => Clip { out: Some(clip.first.unwrap_or_default() + frames), ..clip.clone() },
         _ => clip.clone(),
     };
-    let mut after: Vec<Clip> = match &film {
-        None => {
-            let stay = before.iter().map(stays);
-            let new = set.iter().filter(|(name, _)| made.contains(name)).filter_map(|(name, frames)| Some(whole(name, (*frames)?)));
-            stay.chain(new).collect()
+    let at = |seconds: f64| (seconds * fps).round() as u64;
+    let mut after: Vec<Clip> = places.iter().filter_map(|place| {
+        let Some((n, clip)) = place.asked else {
+            return match place.was {
+                Some(was) => Some(stays(was)),
+                None => of_call(&place.name).map(|(name, frames)| whole(name, *frames)),
+            };
+        };
+        let path = |key: &str| format!("changes[{n}].{key}");
+        let inner = bare(&clip.clip);
+        let of = named_in(inner);
+        let (call, there) = (of_call(&of), written.get(&of));
+        if call.is_none() && there.is_none() && place.was.is_none() {
+            notes.push(format!("The film leaves out {of}: there's no such shot and no such box yet."));
+            return None;
         }
-        Some(film) => {
-            let mut was: Vec<Option<&Clip>> = before.iter().map(Some).collect();
-            let at = |seconds: f64| (seconds * fps).round() as u64;
-            film.iter().enumerate().filter_map(|(n, clip)| {
-                let path = |key: &str| format!("film[{n}].{key}");
-                let inner = bare(&clip.clip);
-                let of = named_in(inner);
-                let (call, there) = (of_call(&of), written.get(&of));
-                if call.is_none() && there.is_none() {
-                    notes.push(format!("The film leaves out {of}: there's no such shot and no such box yet."));
-                    return None;
-                }
-                let kind = there.map_or_else(|| "video".to_owned(), |held| kind_of(held, lock, folder));
-                let version = graph::mention(inner).and_then(|read| read.version);
-                let named = there.map_or(&of, |held| &held.name);
-                // One that stays keeps all that this call doesn't say: its length, its cut, how it lies in the frame, and its take.
-                // Of two uses of one box it's the one with the take that's named, else the first.
-                let uses = |held: &Option<&Clip>| held.is_some_and(|held| name_key(shows(held)) == name_key(&of));
-                let of_take = |held: &Option<&Clip>| uses(held) && held.and_then(|held| graph::mention(bare(&held.clip))).and_then(|read| read.version) == version;
-                let at_use = was.iter().position(of_take).or_else(|| was.iter().position(uses));
-                let old = at_use.and_then(|at| was[at].take()).cloned();
-                let new = old.is_none();
-                let mut laid = old.unwrap_or_else(|| Clip { clip: format!("<{named}>"), ..Clip::default() });
-                if let Some(take) = version {
-                    laid.clip = format!("<{named}.{take}>");
-                }
-                match kind.as_str() {
-                    "image" => {
-                        if let Some(seconds) = clip.seconds.or(clip.to_s) {
-                            laid.frames = Some(at(seconds).max(1));
-                        } else if new {
-                            laid.frames = Some(at(tools::STILL_S));
-                        }
-                        return Some(laid);
-                    }
-                    "video" => {}
-                    "edit" if name_key(&of) != name_key(&timeline) => {}
-                    _ => {
-                        wrongs.push(wrong(path("clip"), format!("{of} is no video and no picture ({kind}), so the film can't show it.")));
-                        return None;
-                    }
-                }
-                if clip.from_s.is_some() || clip.to_s.is_some() {
-                    let first = at(clip.from_s.unwrap_or_default());
-                    let out = clip.to_s.map(at).filter(|out| *out > first);
-                    (laid.first, laid.out) = (Some(first).filter(|first| *first > 0), out);
-                } else if let Some((_, Some(frames))) = call {
-                    (laid.first, laid.out) = (None, Some(*frames));
-                }
-                Some(laid)
-            }).collect()
+        let kind = there.map_or_else(|| "video".to_owned(), |held| kind_of(held, lock, folder));
+        let version = graph::mention(inner).and_then(|read| read.version);
+        let named = there.map_or(&of, |held| &held.name);
+        // One that stays keeps all that this call doesn't say: its length, its cut, how it lies in the frame, and its take.
+        let old = place.was.cloned();
+        let new = old.is_none();
+        let mut laid = old.unwrap_or_else(|| Clip { clip: format!("<{named}>"), ..Clip::default() });
+        if let Some(take) = version {
+            laid.clip = format!("<{named}.{take}>");
         }
-    };
+        match kind.as_str() {
+            "image" => {
+                if let Some(seconds) = clip.seconds.or(clip.to_s) {
+                    laid.frames = Some(at(seconds).max(1));
+                } else if new {
+                    laid.frames = Some(at(tools::STILL_S));
+                }
+                return Some(laid);
+            }
+            "video" => {}
+            "edit" if name_key(&of) != name_key(&timeline) => {}
+            _ => {
+                wrongs.push(wrong(path("clip"), format!("{of} is no video and no picture ({kind}), so the film can't show it.")));
+                return None;
+            }
+        }
+        if clip.from_s.is_some() || clip.to_s.is_some() {
+            // The end that isn't named stays as it was cut, where it can.
+            let (from, to) = (clip.from_s.map(at), clip.to_s.map(at));
+            let first = from.or(laid.first.filter(|first| to.is_none_or(|to| to > *first))).unwrap_or_default();
+            let out = to.or(laid.out.filter(|_| clip.to_s.is_none())).filter(|out| *out > first);
+            (laid.first, laid.out) = (Some(first).filter(|first| *first > 0), out);
+        } else if let Some((_, Some(frames))) = call {
+            (laid.first, laid.out) = (None, Some(*frames));
+        }
+        Some(laid)
+    }).collect();
 
-    // A new shot that `film` doesn't name comes at its end.
-    let left: Vec<Clip> = set.iter().filter(|(name, _)| made.contains(name) && !after.iter().any(|clip| name_key(shows(clip)) == name_key(name))).filter_map(|(name, frames)| Some(whole(name, (*frames)?))).collect();
-    after.extend(left);
-
-    let lasts = |held: &Boxed| {
-        let tool = toolbox::installed_tool(api, held.get("tool")?.as_str()?)?;
-        let field = length_of(&tool)?;
-        held.get(&field.field).or(field.default.as_ref())?.as_f64()
-    };
+    let lasts = |held: &Boxed| planned_s(api, held);
     // A clip that a person put later keeps its place behind the clip it stood behind, and follows any other one.
     let ahead = |clips: &[Clip], n: usize| n.checked_sub(1).map(|n| name_key(shows(&clips[n])));
     for n in 0..after.len() {
@@ -842,14 +927,17 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     }
     let known = film_frames(&after, |clip| frames_of(clip, fps, written, lock, lasts));
     // Once they're made to fit, a second or two in a minute isn't worth another call.
-    let near = |want: f64| if fit == 1.0 { NEAR_S } else { NEAR_S.max(want * 0.03) };
+    let near = |want: f64| if fit == 1.0 && asked.length_s.is_some() { NEAR_S } else { NEAR_S.max(want * 0.03) };
     let length = known.map(|frames| frames as f64 / fps);
-    if let (Some(want), Some(length)) = (asked.length_s, length)
+    if after.is_empty() {
+        let out = set.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        notes.push(if out.is_empty() { format!("{timeline} has no clip in its own row.") } else { format!("{timeline} has no clip in its own row, so none of these: {out}. put_in shows them.") });
+    } else if let (Some(want), Some(length)) = (asked.meant_s, length)
         && (length - want).abs() > near(want)
     {
         // Models can't add up: nearly right, the shots of this call are made to fit, each by the same part.
         let ours: f64 = after.iter().filter_map(|clip| of_call(shows(clip))?.1).sum::<u64>() as f64 / fps;
-        if fit == 1.0 && wrongs.is_empty() && ours > 0.0 && (length - want).abs() <= ours * FITS {
+        if asked.length_s.is_some() && fit == 1.0 && wrongs.is_empty() && ours > 0.0 && (length - want).abs() <= ours * FITS {
             // One that's as long as its model makes stays so, and the others take its part.
             let (mut fit, mut last) = ((ours + want - length) / ours, None);
             for _ in 0..6 {
@@ -878,7 +966,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let mend = match length < want {
             true if fit > 1.0 => format!("None of them gets longer in one go: add shots that last {:.0} seconds together", want - length),
             true => "Add shots, or make some longer".to_owned(),
-            false => "Leave shots out, or make some shorter".to_owned(),
+            false => "Take shots out, or make some shorter".to_owned(),
         };
         notes.push(format!("The film lasts {length:.1} seconds and not {want}: {}. {mend}.", each.join(", ")));
     }
@@ -892,6 +980,8 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         return Err(wrongs);
     }
     let played: Vec<String> = after.iter().map(|clip| shows(clip).to_owned()).collect();
+    let mut put_in: Vec<String> = played.iter().filter(|name| !lies_in(&before, name) && written.get(name).is_some()).cloned().collect();
+    put_in.dedup();
     let mut block = Map::from_iter([("timeline".to_owned(), json!(Timeline { tracks: tools::tracks_of(after.into_iter().chain(others).collect()) }))]);
     if let Some(shape) = &asked.aspect_ratio {
         block.insert("aspect_ratio".into(), json!(shape));
@@ -956,7 +1046,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     if fit != 1.0 && asked.length_s.zip(length).is_some_and(|(want, length)| (length - want).abs() <= near(want)) {
         notes.push(format!("The shots didn't add up to {} seconds, so each was made {}, by the same part or as far as its model goes.", asked.length_s.unwrap_or_default(), if fit > 1.0 { "longer" } else { "shorter" }));
     }
-    Ok(Draft { name: timeline, nodes, made, changed, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
+    Ok(Draft { name: timeline, nodes, made, changed, put_in, notes, chain, expanded, length_s: length.map(|length| (length * 100.0).round() / 100.0) })
 }
 
 /// What a call comes to, nothing of it written yet.
@@ -969,16 +1059,22 @@ pub(super) struct Work {
     expanded: Vec<(String, String, String)>,
 }
 
-pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>) -> Result<Work, Error> {
+pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<String, Value>, lengths: &[(String, f64)]) -> Result<Work, Error> {
     let read = project.folder.node_snapshot()?;
     let mut asked = parse(given).map_err(|wrongs| told(&wrongs))?;
+    let of = name_key(&as_name(&asked.name));
+    asked.meant_s = asked.length_s.or_else(|| lengths.iter().find(|(name, _)| *name == of).map(|(_, length)| *length));
     let new: Vec<String> = asked.shots.iter().map(|shot| name_key(&as_name(&shot.shot))).collect();
     let is_box = |name: &str| read.written.get(name).is_some() || new.contains(&name_key(name));
     for words in asked.shots.iter_mut().flat_map(|shot| [&mut shot.prompt, &mut shot.expanded]).flatten() {
         *words = functions::spelled(words, &is_box);
     }
-    let Draft { name, nodes, made, changed, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
+    let Draft { name, nodes, made, changed, put_in, notes: told_too, chain, expanded, length_s } = draft(api, &project.folder, &read, &asked, 1.0).map_err(|wrongs| told(&wrongs))?;
     let new = read.written.get(&name).is_none();
+    let mut in_full: Vec<String> = vec![];
+    for (name, _, full) in &expanded {
+        if !functions::full_of(api, &project.folder, name)?.is_some_and(|(had, holds)| holds && had.trim() == full.trim()) { in_full.push(name_key(name)) }
+    }
     drop(read);
     let worked = apply::worked(api, project, &Apply { nodes, ..Apply::default() }).await?;
     let answer = &worked.answer;
@@ -990,11 +1086,11 @@ pub(super) async fn work(api: &Arc<Api>, project: &Arc<Project>, given: &Map<Str
     }
     // One that was named and is as it was isn't said to have changed.
     let same = |name: &String| answer.nodes.iter().any(|node| node.did == "unchanged" && name_key(&node.name) == name_key(name));
-    let changed: Vec<String> = changed.into_iter().filter(|name| !same(name)).collect();
+    let changed: Vec<String> = changed.into_iter().filter(|name| !same(name) || in_full.contains(&name_key(name))).collect();
     let mut notes: Vec<String> = [&answer.warnings, &answer.notes, &answer.kept].into_iter().flatten().map(|said| format!("{}: {}", said.path, said.message)).collect();
     notes.extend(told_too);
     let list = |names: &[String]| history::listing(&names.iter().map(String::as_str).collect::<Vec<_>>());
-    let did = [("made", &made), ("changed", &changed)].into_iter().filter(|(_, names)| !names.is_empty()).map(|(did, names)| format!("{did} {}", list(names)));
+    let did = [("made", &made), ("changed", &changed), ("put in", &put_in)].into_iter().filter(|(_, names)| !names.is_empty()).map(|(did, names)| format!("{did} {}", list(names)));
     let did = did.collect::<Vec<_>>().join(", ");
     let said = format!("{} {name}{}{did}", if new { "Made" } else { "Changed" }, if did.is_empty() { "" } else { ": " });
     let output = json!({ "timeline": name, "length_s": length_s, "made": made, "changed": changed, "chain": chain, "notes": notes }).to_string();

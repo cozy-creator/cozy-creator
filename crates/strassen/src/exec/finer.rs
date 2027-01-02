@@ -7,7 +7,7 @@ use super::heads::{has_groups, in_groups};
 #[cfg(any(test, feature = "test-hooks"))]
 use super::kernels::ExecTarget;
 use super::kernels::PlanError;
-use super::parts::{has_parts, in_parts};
+use super::parts::{has_parts, has_rows, in_parts, rows_in_parts};
 use super::waiting::plans_with_values_in_ram;
 use super::planner::PlanLadder;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -18,16 +18,17 @@ use super::planner::{HardwareBudget, PlanSearchPolicy, compile_plan_ladder_prepa
 pub(crate) enum Pieces {
     /// Its attention, by groups of heads (cr-619).
     Heads,
-    /// What lies between its norms, by parts of the picture's rows (cr-681).
+    /// What lies between its norms, by parts of the picture's rows (cr-681), or between attention and the like, by parts of the
+    /// sequence (cr-621).
     Rows,
     /// Its attention by groups of heads, whose results wait in RAM (cr-732). `any_room`: to see what lies in the way, however much
     /// it needs.
     InRam { any_room: bool },
 }
 
-/// Whether `graph` has pieces at all. Those by rows are the caller's to allow.
+/// Whether `graph` has pieces at all. Those by a picture's rows are the caller's to allow.
 pub(crate) fn has_pieces(graph: &OpGraph, by_rows: bool) -> bool {
-    has_groups(graph) || (by_rows && has_parts(graph))
+    has_groups(graph) || (by_rows && has_parts(graph)) || has_rows(graph)
 }
 
 /// The room for which plans are the right ones. With less a step goes finer, and with more coarser.
@@ -37,12 +38,12 @@ pub(crate) struct RightFor {
     pub(crate) below: u64,
     /// `from` is counted with what can leave the card, as these plans only fit once that's gone.
     pub(crate) with_leaving: bool,
-    /// They don't fit, and nobody asked whether values that wait in RAM would help.
-    ram_unasked: bool,
+    /// They don't fit, and nobody asked whether values that wait in RAM or a sequence in parts would help.
+    unasked: bool,
 }
 
 impl RightFor {
-    pub(crate) const ANY: Self = Self { from: 0, below: u64::MAX, with_leaving: false, ram_unasked: false };
+    pub(crate) const ANY: Self = Self { from: 0, below: u64::MAX, with_leaving: false, unasked: false };
 
     /// The room as it was counted for these plans, of `room` beside all that lies on the card and the bytes that can leave.
     pub(crate) fn counted(&self, room: u64, leaving: Option<u64>) -> u64 {
@@ -50,7 +51,7 @@ impl RightFor {
     }
 
     pub(crate) fn holds(&self, room: u64, leaving: Option<u64>) -> bool {
-        self.counted(room, leaving) >= self.from && room < self.below && !(self.ram_unasked && leaving.is_some())
+        self.counted(room, leaving) >= self.from && room < self.below && !(self.unasked && leaving.is_some())
     }
 }
 
@@ -78,15 +79,21 @@ pub(crate) fn plans_that_fit(
     };
     let mut plans = compile(graph, None);
     let (by_heads, by_rows) = (has_groups(graph), by_rows && has_parts(graph));
+    // Only where there was no way before: without groups of heads, and once all that can leave the card has left.
+    let has_rows = !by_heads && !by_rows && has_rows(graph);
+    let in_sequence = has_rows && leaving.is_some();
+    let with_leaving = room.saturating_add(leaving.unwrap_or(0));
     let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (Pieces::Heads, groups));
     let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (Pieces::Rows, parts));
-    for (pieces, count) in groups.chain(parts) {
+    let of_sequence = [2, 4, 8].into_iter().filter(|_| in_sequence).map(|parts| (Pieces::Rows, parts));
+    for (pieces, count) in groups.chain(parts).chain(of_sequence) {
         let Some(needs) = least(&plans) else { break };
-        if needs <= room {
+        if needs <= if in_sequence { with_leaving } else { room } {
             break;
         }
         let (cut, by) = match pieces {
             Pieces::Heads => (in_groups(graph, count), "groups of heads"),
+            Pieces::Rows if in_sequence => (rows_in_parts(graph, count), "parts of its rows"),
             Pieces::Rows => (in_parts(graph, count), "parts of the picture's rows"),
             Pieces::InRam { .. } => continue,
         };
@@ -96,20 +103,22 @@ pub(crate) fn plans_that_fit(
         // Less than the whole needs, and no refusal in place of plans that run.
         if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
             (plans, right_for.below) = (cut, needs + block);
+        } else if in_sequence {
+            // What is widest now has no rows to cut, and finer plans take long to make.
+            break;
         }
     }
-    if let Some(needs) = least(&plans).filter(|_| by_heads || by_rows) {
-        let with_leaving = room.saturating_add(leaving.unwrap_or(0));
+    if let Some(needs) = least(&plans).filter(|_| by_heads || by_rows || has_rows) {
         if needs <= room {
             right_for.from = needs;
-        } else if by_heads && leaving.is_none() {
-            right_for.ram_unasked = true;
-        } else if by_heads && needs <= with_leaving {
+        } else if (by_heads || has_rows) && leaving.is_none() {
+            right_for.unasked = true;
+        } else if (by_heads || in_sequence) && needs <= with_leaving {
             right_for = RightFor { from: needs, with_leaving: true, ..right_for };
         } else if by_heads
             && let Some(waits) = plans_with_values_in_ram(graph, with_leaving, |cut, any_room| compile(cut, Some(Pieces::InRam { any_room })).ok())
         {
-            right_for = RightFor { from: waits.least_bytes()?, below: needs + block, with_leaving: true, ram_unasked: false };
+            right_for = RightFor { from: waits.least_bytes()?, below: needs + block, with_leaving: true, unasked: false };
             plans = Ok(waits);
         }
     }

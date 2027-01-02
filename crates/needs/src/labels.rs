@@ -15,13 +15,15 @@ pub fn name_key(name: &str) -> String {
     name.replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-/// Labels each prompt in `sent`, a request for `schema`.
-pub fn settle(schema: &Struct, sent: &mut Map<String, Value>) {
+/// Labels each prompt in `sent`, a request for `schema`, and has each file in it once (`once`). `content`: what a file's name stands for, as
+/// two staged files may hold the same.
+pub fn settle(schema: &Struct, sent: &mut Map<String, Value>, content: &dyn Fn(&str) -> String) {
     for field in &schema.fields {
         let Some(mut value) = sent.get(&field.name).filter(|value| has_references(&field.ty, value)).cloned() else { continue };
         let request = Value::Object(sent.clone());
         each(&field.ty, &mut value, &mut |spec, prompt| {
             respell(prompt);
+            attach_once(spec, prompt, content);
             label(spec, schema, &request, prompt);
         });
         sent.insert(field.name.clone(), value);
@@ -96,6 +98,83 @@ pub fn references(prompt: &Value) -> Vec<Value> {
         }).collect(),
         _ => vec![],
     }
+}
+
+/// Whether `spec`'s model knows its references by their numbers alone (`image 2`), so that two names may mean one of them. H3 and the language
+/// models read the names themselves, and attach a file once under both. A model of one picture has nothing to tell apart.
+pub fn by_number(spec: &PromptSpec) -> bool {
+    spec.max == Some(1) || !spec.labels.is_empty() && spec.labels.iter().all(|rule| (rule.template.contains("{n}") || rule.template.contains("{i}")) && !rule.template.contains("{name}"))
+}
+
+/// The reference that `one` is the same as among `held`: the same file, by `content`, for the same place in the picture.
+pub fn same_as(held: &[Value], one: &Value, content: &dyn Fn(&str) -> String) -> Option<usize> {
+    let file = |one: &Value| one.get("file").and_then(Value::as_str).map(str::trim).filter(|file| !file.is_empty()).map(content);
+    let of = file(one)?;
+    held.iter().position(|other| file(other).as_ref() == Some(&of) && other.get("box").unwrap_or(&Value::Null) == one.get("box").unwrap_or(&Value::Null))
+}
+
+/// `one`, the same file as `held`, is that one: what's edited stays so, and what's said of it is kept.
+pub fn joins(held: &mut Value, one: &Value) {
+    if one.get("role").and_then(Value::as_str) == Some("edit") {
+        held["role"] = json!("edit");
+    }
+    let said = |one: &Value| one.get("description").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+    if said(held).is_empty() && !said(one).is_empty() {
+        held["description"] = json!(said(one));
+    }
+}
+
+/// Each file among `prompt`'s references once, as a picture sent twice only costs its model time (Paul, 2027-01-01). Every name of it means the
+/// one that's left. Words that count the pictures themselves are for the order given, so that request stays as it is.
+pub fn attach_once(spec: &PromptSpec, prompt: &mut Value, content: &dyn Fn(&str) -> String) {
+    let all = references(prompt);
+    let (mut kept, mut place): (Vec<Value>, Vec<usize>) = (vec![], vec![]);
+    for one in all.iter().filter(|_| by_number(spec)) {
+        let at = same_as(&kept, one, content);
+        match at {
+            Some(at) => joins(&mut kept[at], one),
+            None => kept.push(one.clone()),
+        }
+        place.push(at.unwrap_or(kept.len() - 1));
+    }
+    let text = prompt.get("text").and_then(Value::as_str).unwrap_or_default();
+    if place.len() == kept.len() || counts(spec, text) {
+        return;
+    }
+    let key = |one: &Value| one.get("key").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let names = place.iter().enumerate().map(|(was, &is)| (name_key(&key(&all[was])), key(&kept[is]))).collect();
+    let text = renamed(text, &names);
+    prompt["text"] = json!(text);
+    prompt["references"] = Value::Array(kept);
+}
+
+/// Whether `text` counts `spec`'s pictures itself: `image 3`, `images 1 and 2`, `the second image`.
+pub fn counts(spec: &PromptSpec, text: &str) -> bool {
+    let text = text.to_lowercase();
+    spec.labels.iter().any(|rule| {
+        let label = |n: usize| rule.template.to_lowercase().replace("{n}", &n.to_string()).replace("{i}", &n.to_string());
+        let word: String = rule.template.split('{').next().unwrap_or_default().chars().filter(|c| c.is_alphabetic()).collect::<String>().to_lowercase();
+        let numbered = |after: &str| after.strip_prefix('s').unwrap_or(after).trim_start_matches([' ', '_', '#']).starts_with(|c: char| c.is_ascii_digit());
+        (1..=10).any(|n| contains_media_label(&text, &label(n))) || !word.is_empty() && text.match_indices(&word).any(|(at, _)| numbered(&text[at + word.len()..]))
+    })
+}
+
+/// `text` with each name by the one that `names` has for it.
+fn renamed(text: &str, names: &HashMap<String, String>) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let inner = after.find(['<', '>', '\n']).filter(|&end| after.as_bytes()[end] == b'>').map(|end| &after[..end]);
+        out.push_str(&rest[..=open]);
+        rest = after;
+        let Some(inner) = inner else { continue };
+        let (role, name) = inner.split_once(':').filter(|(role, _)| role.eq_ignore_ascii_case("edit")).map_or(("", inner), |(role, name)| (&inner[..=role.len()], name));
+        if let Some(kept) = names.get(&name_key(name)).filter(|kept| name_key(kept) != name_key(name)) {
+            out.push_str(&format!("{role}{kept}"));
+            rest = &after[inner.len()..];
+        }
+    }
+    out + rest
 }
 
 /// Where `prompt`'s words name one of its references (`<hero>`, `<edit:hero>`), its label goes, and the edited one comes first. A label that
@@ -246,11 +325,40 @@ mod tests {
             "text": "<clip> opens on <edit:RED-boat>.", "references": {"Clip": "sha256:aa", "Red_Boat": {"file": "sha256:bb"}}
         }});
         for _ in 0..2 {
-            settle(&schema, sent.as_object_mut().unwrap());
+            settle(&schema, sent.as_object_mut().unwrap(), &str::to_owned);
             assert_eq!(sent["prompt"], json!({
                 "text": "<clip> opens on <RED-boat>.",
                 "references": [{"key": "Red_Boat", "file": "sha256:bb", "role": "edit"}, {"key": "Clip", "file": "sha256:aa"}]
             }));
+        }
+    }
+
+    /// A file under two names is one picture to a model that numbers them, by its content, and the words point to it. Another place for it in the
+    /// picture is another.
+    #[test]
+    fn a_file_is_sent_once_however_many_names_it_has() {
+        let schema: Struct = serde_json::from_value(json!({"fields": [{"name": "prompt", "wire": "required", "type": {"prompt": {
+            "kinds": ["image"], "labels": [{"as": "image {n}"}], "promote_edit_to_front": true
+        }}}]})).unwrap();
+        let content = |file: &str| if file == "copy" { "sha256:aa".to_owned() } else { file.to_owned() };
+        let sent = |text: &str, references: Value| {
+            let mut sent = json!({"prompt": {"text": text, "references": references}});
+            for _ in 0..2 { settle(&schema, sent.as_object_mut().unwrap(), &content); }
+            let files: Vec<String> = sent["prompt"]["references"].as_array().unwrap().iter().map(|one| one["file"].as_str().unwrap().to_owned()).collect();
+            (sent["prompt"]["text"].as_str().unwrap().to_owned(), files.join(" "))
+        };
+        let [a, same, b] = ["sha256:aa", "copy", "sha256:bb"];
+        let three = || json!([{"key": "Ana", "file": a}, {"key": "Big_Ana", "file": same}, {"key": "Hat", "file": b}]);
+        for (text, references, told, files) in [
+            ("<Ana> and <big-ana> wear <Hat>.", three(), "image 1 and image 1 wear image 2.", "sha256:aa sha256:bb"),
+            // Words that count are for the order given.
+            ("The hat from image 3 on the women in images 1 and 2.", three(), "The hat from image 3 on the women in images 1 and 2.", "sha256:aa copy sha256:bb"),
+            ("The women in images 1 and 2.", three(), "The women in images 1 and 2.", "sha256:aa copy sha256:bb"),
+            ("The second image wears the third.", three(), "The second image wears the third.", "sha256:aa copy sha256:bb"),
+            ("<Hat> on <edit:Big_Ana>, as <Ana>.", three(), "image 2 on image 1, as image 1.", "sha256:aa sha256:bb"),
+            ("<Ana> left and <Big_Ana> right.", json!([{"key": "Ana", "file": a, "box": [0, 0, 1, 1]}, {"key": "Big_Ana", "file": same, "box": [1, 0, 1, 1]}]), "image 1 left and image 2 right.", "sha256:aa copy"),
+        ] {
+            assert_eq!(sent(text, references), (told.to_owned(), files.to_owned()), "{text}");
         }
     }
 }

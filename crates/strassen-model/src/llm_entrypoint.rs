@@ -25,7 +25,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use cozy_plugin_spec::{MediaKind, ModelSpec, PromptInput, StagedInputs, StagedMedia};
+use cozy_plugin_spec::{MediaKind, ModelSpec, PromptInput, PromptReference, StagedInputs, StagedMedia};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen::llm::prelude::*;
@@ -945,8 +945,18 @@ fn prompt_input_parts(
 ) -> Planned<Vec<PlanPart>> {
     let mut parts = Vec::new();
     let mut mentioned = Vec::new();
+    // A file under two names is shown once, by the one that the words say first; the other says which it is.
+    let at = |reference: &PromptReference| prompt.text.find(&format!("<{}>", reference.name)).unwrap_or(usize::MAX);
+    let shown = |reference: &PromptReference| prompt.references.iter().filter(|other| other.media.id() == reference.media.id()).min_by_key(|other| at(other));
     for (i, reference) in prompt.references.iter().enumerate() {
         let field = format!("{name}.references[{i}]");
+        if let Some(first) = shown(reference).filter(|first| !std::ptr::eq(*first, reference)) {
+            let mention = format!("<{}>", reference.name);
+            if let Some(at) = prompt.text.find(&mention).filter(|_| first.name != reference.name) {
+                mentioned.push((at, at + mention.len(), PlanPart::Text { text: format!(" (the same as <{}>)", first.name) }));
+            }
+            continue;
+        }
         let file = staging.register_borrowed(&reference.media, &field, None)?;
         let mention = format!("<{}>", reference.name);
         match prompt.text.find(&mention) {
@@ -1629,7 +1639,7 @@ mod tests {
         let read = |text: &str, names: &[&str]| -> Vec<String> {
             let references: Vec<Value> = names
                 .iter()
-                .map(|n| json!({ "name": n, "file": n }))
+                .map(|n| json!({ "name": n, "file": n.split('=').next_back() }))
                 .collect();
             let hints = pkg
                 .prepare_invocation(
@@ -1680,6 +1690,12 @@ mod tests {
             read("", &["a", "b"]),
             ["a.png", "b.png", DEFAULT_CAPTION_PROMPT]
         );
+        // A file under two names is shown once.
+        assert_eq!(
+            read("Is <a> like <copy=a>?", &["copy=a", "a"]),
+            ["Is <a>", "a.png", " like <copy=a>", " (the same as <a>)", "?"]
+        );
+        assert_eq!(read("Look at <a>.", &["copy=a", "a"]), ["Look at <a>", "a.png", "."]);
     }
 
     #[test]

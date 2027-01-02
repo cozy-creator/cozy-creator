@@ -317,9 +317,14 @@ pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<Strin
     ours.into_iter().map(|function| function.name.to_owned()).collect()
 }
 
-/// What names the edits done for each message before the one a chat is at work on, the newest first.
+/// What a chat's talk says to the calls of the message it's at work on.
 #[derive(Default)]
-pub(super) struct Known(pub Vec<String>);
+pub(super) struct Known {
+    /// What names the edits done for each message before that one, the newest first.
+    pub edits: Vec<String>,
+    /// How long which Timeline is to be, in seconds, as the calls done for this message had it, the newest first.
+    pub lengths: Vec<(String, f64)>,
+}
 
 /// Where a call is made, and who makes it.
 pub(super) struct At<'a> {
@@ -1335,7 +1340,7 @@ async fn edit(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 }
 
 /// The full text of box `name` for its model, and whether it's sent as things stand.
-fn full_of(api: &Api, folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
+pub(super) fn full_of(api: &Api, folder: &folder::Folder, name: &str) -> Result<Option<(String, bool)>, Error> {
     let (doc, lock) = (format::Doc::load(folder)?, folder.lock()?);
     let Some(i) = doc.find(name) else { return Ok(None) };
     let holds = super::vlm_routes::sent(api, &doc, i, &doc.stand(&lock)).is_some();
@@ -1661,7 +1666,11 @@ async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot, expanded: 
 
 /// Makes and changes the shots of a film, and lays them on its Timeline (`timeline_plan`).
 async fn plan_timeline(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
-    let work = timeline_plan::work(at.api, at.project, &args.given).await?;
+    let lengths = match at.by {
+        By::Chat(_, known) => &known.lengths[..],
+        By::Client(_) => &[],
+    };
+    let work = timeline_plan::work(at.api, at.project, &args.given, lengths).await?;
     let did = Did { output: work.output.clone(), said: work.said.clone(), ..Did::default() };
     Ok(Doing { did, asks: None, then: Then::Plan(Box::new(work)) })
 }
@@ -1706,7 +1715,7 @@ async fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
 
 fn undo(at: &At<'_>) -> Result<Doing, Error> {
     let By::Chat(chat, known) = at.by else { return Err(wrong("Only a chat can take back what it did. Use the project's Undo.")) };
-    let (edit, _) = history::standing(&at.project.folder, &known.0).ok_or_else(|| wrong("Nothing that you did for an earlier message is left to take back."))?;
+    let (edit, _) = history::standing(&at.project.folder, &known.edits).ok_or_else(|| wrong("Nothing that you did for an earlier message is left to take back."))?;
     Ok(Doing { did: Did::default(), asks: None, then: Then::Undo { chat: chat.to_owned(), edit } })
 }
 

@@ -138,6 +138,8 @@ pub struct TextEncode<'a> {
     pub overflow: Overflow,
     /// Characters that are read one by one, whatever the tokenizer would join them to.
     pub alone: &'static [(char, char)],
+    /// See [`with_inputs_whole`](Self::with_inputs_whole).
+    pub inputs_whole: bool,
 }
 
 impl<'a> TextEncode<'a> {
@@ -161,6 +163,7 @@ impl<'a> TextEncode<'a> {
             max_tokens: None,
             overflow: Overflow::Truncate,
             alone: &[],
+            inputs_whole: false,
         }
     }
 
@@ -181,6 +184,7 @@ impl<'a> TextEncode<'a> {
             max_tokens: None,
             overflow: Overflow::Truncate,
             alone: &[],
+            inputs_whole: false,
         }
     }
 
@@ -249,6 +253,13 @@ impl<'a> TextEncode<'a> {
             rest = after;
             Some(piece)
         })
+    }
+
+    /// A checkpoint in one of ggml's formats multiplies without rounding what goes in: nearer to the model in 16 bits than ggml's own
+    /// product. The card needs room to unpack the largest matrix. Other formats aren't touched.
+    pub fn with_inputs_whole(mut self) -> Self {
+        self.inputs_whole = true;
+        self
     }
 
     /// Exact ordered content digests of all attached reference media items.
@@ -336,6 +347,9 @@ impl<'a> TextEncode<'a> {
         h.update(&self.pad_to.unwrap_or(0).to_le_bytes());
         h.update(&self.max_tokens.unwrap_or(0).to_le_bytes());
         h.update(&[self.overflow as u8]);
+        if self.inputs_whole {
+            h.update(b"inputs whole");
+        }
         h.finish()
     }
 }

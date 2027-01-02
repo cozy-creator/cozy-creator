@@ -2,7 +2,7 @@
 //! an ordinary image (`face` first, then `body`, preserving RC direct-call and pre-PR saved
 //! rewrite ordering). Keep the grouping until edit promotion and Stage 3 binding determine labels.
 use super::{
-    Binder, HashMap, PromptBindState, PromptToken, graph, json, name_key, render_tokenized_prompt,
+    Binder, HashMap, PromptBindState, PromptToken, graph, json, labels, name_key, render_tokenized_prompt,
 };
 
 use api::canonical_prompt::{contains_media_label, six_section};
@@ -18,6 +18,14 @@ pub(super) struct Subject {
 
 /// Said where a rewrite can't be used because its people can't be told apart.
 pub(super) const WHO_IS_WHO: &str = "Your prompt went out as you wrote it: the rewrite didn't say clearly which Character is who. \"Refresh\" at the enhanced prompt asks for a new one.";
+
+/// What the sheets of box `name`'s `look` go by together.
+pub(super) fn group_of(name: &str, mention: &graph::Mention<'_>, look: &str) -> String {
+    match mention.part {
+        Some(part) if look != "default" => format!("{name}.{part}"),
+        _ => name.to_owned(),
+    }
+}
 
 impl Subject {
     fn token(&self) -> String {
@@ -53,10 +61,7 @@ impl Binder<'_> {
             }
         }
         self.selected_looks.insert(j, (take.look.to_owned(), face_only));
-        let group = match mention.part {
-            Some(part) if take.look != "default" => format!("{}.{part}", asset.name),
-            _ => asset.name.clone(),
-        };
+        let group = group_of(&asset.name, mention, take.look);
         let mut add = |sheet: &str, hash: &str, description: &str| -> Result<String, String> {
             if self.call.gone.contains(hash) {
                 return Err(format!(
@@ -76,6 +81,16 @@ impl Binder<'_> {
             if face_only {
                 reference["metadata"]["scope"] = json!("face");
                 reference["metadata"]["locked_include"] = json!(true);
+            }
+            // A picture of the words' own may be this sheet: it's sent once, as the sheet.
+            let held = labels::same_as(&state.references, &reference, &str::to_owned).filter(|&at| state.by_number && state.references[at]["metadata"]["character_id"].is_null());
+            if let Some(at) = held {
+                let key = state.references[at]["key"].as_str().unwrap_or_default().to_owned();
+                let edited = state.references[at]["role"] == "edit";
+                state.references[at] = reference;
+                state.references[at]["key"] = json!(key);
+                if edited { state.references[at]["role"] = json!("edit") }
+                return Ok(key);
             }
             state.references.push(reference);
             Ok(key)
