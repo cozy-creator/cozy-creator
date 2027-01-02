@@ -497,6 +497,10 @@ fn build_qwen4_user_prompt(
     bundle: &PromptBundle,
     attached_image_indices: &HashSet<usize>,
 ) -> String {
+    let shown_as = |idx: usize| {
+        let file = bundle.available_assets[idx].asset.trim();
+        attached_image_indices.iter().copied().filter(|&other| !file.is_empty() && bundle.available_assets[other].asset.trim() == file).min()
+    };
     let mut out = String::new();
     if !bundle.available_assets.is_empty() {
         out.push_str("Available assets:\n");
@@ -530,6 +534,8 @@ fn build_qwen4_user_prompt(
             out.push_str(&format!("- {name} ({})", tags.join(", ")));
             if attached_image_indices.contains(&idx) {
                 out.push_str(": <__media__>");
+            } else if let Some(first) = shown_as(idx) {
+                out.push_str(&format!(": the same picture as {}", bundle.available_assets[first].id.replace("<__media__>", "").trim()));
             }
             if let Some(desc) = asset
                 .description
@@ -1199,6 +1205,8 @@ pub mod ops {
             let mut saved_files: Vec<SavedChildFile> = Vec::new();
             let mut attached_image_indices: HashSet<usize> = HashSet::new();
             let mut fallback_img_cursor = 0usize;
+            // A picture that two of them have is shown once.
+            let mut shown: HashSet<String> = HashSet::new();
             // The size of the edited picture, for "same size as the original".
             let mut original = None;
             for (idx, asset) in available_assets.iter().enumerate() {
@@ -1213,6 +1221,9 @@ pub mod ops {
                 } else {
                     continue;
                 };
+                if !shown.insert(digest.clone()) {
+                    continue;
+                }
                 let (capped, size) = cap_one_image(
                     req,
                     digest,

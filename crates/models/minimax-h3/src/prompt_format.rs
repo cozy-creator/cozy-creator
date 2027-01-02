@@ -573,10 +573,7 @@ pub fn segment_call(
     let editing = used.iter().any(|r| r.kind == K::AnchorVideo);
     let has_characters = used.iter().any(|r| r.kind == K::Character);
     let used_names: BTreeSet<String> = used.iter().map(|r| r.name.clone()).collect();
-    let child: BTreeMap<(String, &'static str), usize> = build_numbering(&used)
-        .into_iter()
-        .map(|((k, num), idx)| ((used[idx].name.clone(), k), num))
-        .collect();
+    let child = numbers_of(&used);
     let voiced: BTreeMap<String, String> = used
         .iter()
         .filter_map(|r| r.voice_owner.as_ref().map(|o| (r.name.clone(), index.speaker_tag(&work, o))))
@@ -1129,6 +1126,28 @@ fn build_numbering(references: &[PromptReference]) -> BTreeMap<(&'static str, us
     slots
 }
 
+/// What each of `used` is called by kind. Names of one file share its number: it's attached once.
+fn numbers_of(used: &[PromptReference]) -> BTreeMap<(String, &'static str), usize> {
+    let firsts: Vec<usize> = (0..used.len()).filter(|&at| first_of(used, at) == at).collect();
+    // A clip whose sound is asked for under one of its names has it under each.
+    let sounds = |first: usize| (0..used.len()).any(|at| first_of(used, at) == first && used[at].use_audio);
+    let attached: Vec<PromptReference> = firsts.iter().map(|&at| PromptReference { use_audio: sounds(at), ..used[at].clone() }).collect();
+    let mut numbers = BTreeMap::new();
+    for ((kind, number), place) in build_numbering(&attached) {
+        for at in (0..used.len()).filter(|&at| first_of(used, at) == firsts[place]) {
+            numbers.insert((used[at].name.clone(), kind), number);
+        }
+    }
+    numbers
+}
+
+/// The first of `references` that has the file of the one at `idx`.
+fn first_of(references: &[PromptReference], idx: usize) -> usize {
+    let one = &references[idx];
+    let same = |r: &PromptReference| r.source_index == one.source_index && r.kind.slot_kind() == one.kind.slot_kind();
+    one.source_index.and_then(|_| references.iter().position(same)).unwrap_or(idx)
+}
+
 fn within_limits(used: &[PromptReference]) -> (Vec<PromptReference>, Vec<PromptReference>) {
     let (mut keep, mut left) = (vec![true; used.len()], Vec::new());
     for i in (0..used.len()).rev() {
@@ -1139,8 +1158,9 @@ fn within_limits(used: &[PromptReference]) -> (Vec<PromptReference>, Vec<PromptR
             RefKind::Video => H3_MAX_VIDEO_REFERENCES,
             RefKind::Audio => H3_MAX_AUDIO_REFERENCES,
         };
-        let total = keep.iter().filter(|&&k| k).count();
-        let of_kind = used.iter().enumerate().filter(|&(j, r)| keep[j] && r.kind.ref_kind() == rk).count();
+        let counted = |j: usize| keep[j] && first_of(used, j) == j;
+        let total = (0..used.len()).filter(|&j| counted(j)).count();
+        let of_kind = (0..used.len()).filter(|&j| counted(j) && used[j].kind.ref_kind() == rk).count();
         if of_kind > lim || total > H3_MAX_REFERENCES {
             keep[i] = false;
             left.push(used[i].clone());
