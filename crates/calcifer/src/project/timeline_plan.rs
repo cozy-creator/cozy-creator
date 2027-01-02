@@ -77,11 +77,24 @@ enum Follows {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClipAsked {
+struct ChangeAsked {
     clip: String,
+    #[serde(rename = "do")]
+    how: How,
+    after: Option<String>,
+    nth: Option<usize>,
     from_s: Option<f64>,
     to_s: Option<f64>,
     seconds: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum How {
+    PutIn,
+    TakeOut,
+    Move,
+    Change,
 }
 
 /// A call.
@@ -93,7 +106,7 @@ struct Asked {
     meant_s: Option<f64>,
     aspect_ratio: Option<String>,
     shots: Vec<ShotAsked>,
-    film: Option<Vec<ClipAsked>>,
+    changes: Vec<ChangeAsked>,
 }
 
 pub(super) fn parameters() -> Value {
@@ -123,15 +136,18 @@ pub(super) fn parameters() -> Value {
                     },
                 },
             },
-            "film": {
+            "changes": {
                 "type": "array",
-                "description": "All clips of the film in their order, without those in_other_rows, which stay as they are. Left out: they stay, and new shots go to the end",
+                "description": "What changes in which clips the film shows, done in this order. All it doesn't name stay as they are. New shots go to the end by themselves",
                 "items": {
                     "type": "object",
-                    "required": ["clip"],
+                    "required": ["clip", "do"],
                     "additionalProperties": false,
                     "properties": {
                         "clip": {"type": "string", "description": "The name of a shot, or of any video or picture"},
+                        "do": {"type": "string", "enum": ["put_in", "take_out", "move", "change"], "description": "change: how long it plays, or which part of it"},
+                        "after": {"type": "string", "description": "With put_in or move: the clip it then comes after, or start. Left out: the end"},
+                        "nth": {"type": "integer", "description": "Which one, if the film shows it more than once: 2 for the second"},
                         "from_s": {"type": "number", "description": "Only a part of it: from here"},
                         "to_s": {"type": "number", "description": "Only a part of it: to here"},
                         "seconds": {"type": "number", "description": "How long it plays"},
@@ -163,7 +179,7 @@ fn parse(given: &Map<String, Value>) -> Result<Asked, Vec<Wrong>> {
         meant_s: None,
         aspect_ratio: words("aspect_ratio"),
         shots: items(given, "shots", &mut wrongs).unwrap_or_default(),
-        film: items(given, "film", &mut wrongs),
+        changes: items(given, "changes", &mut wrongs).unwrap_or_default(),
     };
     if wrongs.is_empty() { Ok(asked) } else { Err(wrongs) }
 }
@@ -511,35 +527,30 @@ fn named_in(inner: &str) -> String {
     graph::mention(inner).filter(|read| read.part.is_none()).map_or_else(|| as_name(inner), |read| read.name.to_owned())
 }
 
-/// The shots and the film of `asked` as they're meant, with what there is to know of that: a shot called as the film is gets a name of its own, a box
+/// The shots and the changes of `asked` as they're meant, with what there is to know of that: a shot called as the film is gets a name of its own, a box
 /// that's no shot is shown as it is, and how long a clip plays is said of its shot.
-fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<ShotAsked>, Option<Vec<ClipAsked>>, Vec<String>) {
+fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timeline: &str) -> (Vec<ShotAsked>, Vec<ChangeAsked>, Vec<String>) {
     let NodeSnapshot { written, lock, .. } = read;
-    let (mut shots, mut film, mut notes) = (asked.shots.clone(), asked.film.clone(), vec![]);
+    let (mut shots, mut changes, mut notes) = (asked.shots.clone(), asked.changes.clone(), vec![]);
     let same = |a: &str, b: &str| name_key(&as_name(a)) == name_key(&as_name(b));
     // Once it has one, that's meant from then on.
     let had = written.get(timeline).map(clips_of).unwrap_or_default().iter().map(|clip| shows(clip).to_owned()).find(|name| {
         name_key(name).strip_prefix(&name_key(timeline)).and_then(|rest| rest.strip_prefix([' ', '_'])).is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
     });
     let free = had.unwrap_or_else(|| format::free_of(|name| written.get(name).is_some() || same(name, timeline) || asked.shots.iter().any(|shot| same(&shot.shot, name)), lock, timeline));
-    for name in shots.iter_mut().map(|shot| &mut shot.shot).chain(film.iter_mut().flatten().map(|clip| &mut clip.clip)).filter(|name| same(name, timeline)) {
+    for name in shots.iter_mut().map(|shot| &mut shot.shot).chain(changes.iter_mut().flat_map(|change| [Some(&mut change.clip), change.after.as_mut()]).flatten()).filter(|name| same(name, timeline)) {
         *name = free.clone();
     }
-    // Named with the film's own, a clip in another row isn't meant to come into it as well.
-    if let Some(named) = &mut film {
-        let keys = |clips: Vec<Clip>| clips.iter().map(|clip| name_key(shows(clip))).collect::<Vec<_>>();
-        let (own, others) = by_row(written.get(timeline).map(clips_of).unwrap_or_default());
-        let (mut own, mut others, all) = (keys(own), keys(others), named.len());
-        named.retain(|clip| {
-            let name = boxed(written, &clip.clip).map_or_else(|| named_in(bare(&clip.clip)), |held| held.name.clone());
-            let takes = |row: &mut Vec<_>| row.iter().position(|one| *one == name_key(&name)).map(|at| row.remove(at)).is_some();
-            if takes(&mut own) || !takes(&mut others) { return true }
-            notes.push(format!("{name} lies in another row and stays there as it is: `film` is only the film's own row."));
-            false
-        });
-        // Only such ones were named: that's no wish for an empty film.
-        if named.is_empty() && all > 0 { film = None; }
-    }
+    let (own, others) = by_row(written.get(timeline).map(clips_of).unwrap_or_default());
+    let lies_in = |clips: &[Clip], name: &str| clips.iter().any(|clip| name_key(shows(clip)) == name_key(name));
+    changes.retain(|change| {
+        let name = boxed(written, &change.clip).map_or_else(|| named_in(bare(&change.clip)), |held| held.name.clone());
+        let stays = lies_in(&others, &name) && !lies_in(&own, &name);
+        if stays {
+            notes.push(format!("{name} lies in another row and stays there as it is: `changes` is only for the film's own row."));
+        }
+        !stays
+    });
     let tool = |held: &Boxed| held.get("tool").and_then(Value::as_str).map(str::trim).filter(|tool| !tool.is_empty()).map(str::to_owned);
     // One whose tool isn't here may be a shot.
     let no_shot = |held: &Boxed| tool(held).is_none_or(|tool| toolbox::installed_tool(api, &tool).is_some_and(|tool| !makes_shots(&tool)));
@@ -559,17 +570,17 @@ fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timelin
         shot.shot.clone_from(&name);
         begun.push((held.name.clone(), name));
     }
-    for clip in film.iter_mut().flatten() {
-        if let Some((_, name)) = begun.iter().find(|(picture, _)| same(picture, &clip.clip)) {
-            clip.clip.clone_from(name);
+    for of in changes.iter_mut().flat_map(|change| [Some(&mut change.clip), change.after.as_mut()]).flatten() {
+        if let Some((_, name)) = begun.iter().find(|(picture, _)| same(picture, of) && !lies_in(&own, picture)) {
+            of.clone_from(name);
         }
     }
     shots.retain(|shot| {
         let Some(held) = held_as(written, &shot.shot).filter(|held| no_shot(held)) else { return true };
-        notes.push(format!("{} is no shot, so it stays as it is, and `film` can show it.", held.name));
+        notes.push(format!("{} is no shot, so it stays as it is, and put_in shows it in the film.", held.name));
         false
     });
-    for clip in film.iter_mut().flatten() {
+    for clip in changes.iter_mut().filter(|change| change.how != How::TakeOut) {
         let Some(seconds) = clip.seconds.filter(|seconds| *seconds > 0.0) else { continue };
         let version = graph::mention(bare(&clip.clip)).and_then(|read| read.version);
         let there = boxed(written, &clip.clip);
@@ -589,7 +600,58 @@ fn meant(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, timelin
         }
         clip.seconds = None;
     }
-    (shots, film, notes)
+    (shots, changes, notes)
+}
+
+/// A place in the film: the clip that lies there already, if any, and what the call says of it.
+struct Place<'a> {
+    name: String,
+    was: Option<&'a Clip>,
+    asked: Option<(usize, &'a ChangeAsked)>,
+}
+
+/// The film once `changes` are made to the clips `before`, with the `new` shots at its end.
+fn arranged<'a>(written: &Written, before: &'a [Clip], new: Vec<String>, changes: &'a [ChangeAsked], notes: &mut Vec<String>) -> Vec<Place<'a>> {
+    let named = |inner: &str| boxed(written, inner).map_or_else(|| named_in(bare(inner)), |held| held.name.clone());
+    let take = |inner: &str| graph::mention(bare(inner)).and_then(|read| read.version);
+    let is = |place: &Place, name: &str| name_key(&place.name) == name_key(name);
+    let mut places: Vec<Place> = before.iter().map(|clip| Place { name: shows(clip).to_owned(), was: Some(clip), asked: None }).collect();
+    let placed = |name: &String| changes.iter().any(|change| change.how == How::PutIn && name_key(&named(&change.clip)) == name_key(name));
+    places.extend(new.into_iter().filter(|name| !placed(name)).map(|name| Place { name, was: None, asked: None }));
+    for (n, change) in changes.iter().enumerate() {
+        let name = named(&change.clip);
+        let uses: Vec<usize> = (0..places.len()).filter(|at| is(&places[*at], &name)).collect();
+        // Of two uses of one box it's the one that's counted, or the one with the take that's named, else the first.
+        let at = match change.nth {
+            Some(nth) => uses.get(nth.saturating_sub(1)).copied(),
+            None => uses.iter().copied().find(|at| places[*at].was.is_some_and(|was| take(&was.clip) == take(&change.clip))).or(uses.first().copied()),
+        };
+        let after = change.after.as_deref().filter(|after| !bare(after).is_empty());
+        let moves = change.how == How::Move || change.how == How::PutIn && after.is_some();
+        let mut place = match at {
+            None if change.how == How::PutIn => Place { name, was: None, asked: None },
+            None => {
+                notes.push(format!("{name} isn't in the film."));
+                continue;
+            }
+            Some(at) => places.remove(at),
+        };
+        if change.how == How::TakeOut { continue }
+        if place.asked.is_none() || change.from_s.or(change.to_s).or(change.seconds).is_some() {
+            place.asked = Some((n, change));
+        }
+        let behind = after.filter(|_| moves).and_then(|after| {
+            let of = named(after);
+            let at = places.iter().rposition(|place| is(place, &of)).map(|at| at + 1).or_else(|| (name_key(&of) == "start").then_some(0));
+            if at.is_none() {
+                notes.push(format!("The film has no clip {of} that {} could come after.", place.name));
+            }
+            at
+        });
+        let stays = at.filter(|_| !moves || after.is_some());
+        places.insert(behind.or(stays).unwrap_or(places.len()), place);
+    }
+    places
 }
 
 /// `fit`: by how much the shots of the call are made longer or shorter than it says, so that the film has its length.
@@ -609,7 +671,12 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
     let lies_in = |clips: &[Clip], name: &str| clips.iter().any(|clip| name_key(shows(clip)) == name_key(name));
     let elsewhere = |name: &str| lies_in(&others, name) && !lies_in(&before, name);
     let shape = asked.aspect_ratio.clone().map(Value::from).or_else(|| held?.get("aspect_ratio").filter(|shape| !shape.is_null()).cloned());
-    let (shots, film, mut notes) = meant(api, folder, read, asked, &timeline);
+    let (shots, changes, mut notes) = meant(api, folder, read, asked, &timeline);
+    let mut new: Vec<String> = vec![];
+    for name in shots.iter().filter(|shot| held_as(written, &shot.shot).is_none()).map(|shot| as_name(&shot.shot)) {
+        if !new.iter().any(|one| name_key(one) == name_key(&name)) { new.push(name) }
+    }
+    let places = arranged(written, &before, new, &changes, &mut notes);
     let (mut nodes, mut wrongs) = (Map::new(), vec![]);
     let (mut made, mut changed): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let (mut expanded, mut ends): (Vec<(String, String)>, Vec<(String, String, String, String)>) = (vec![], vec![]);
@@ -652,10 +719,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let mut before_name = None;
         if let Some(follows) = shot.follows {
             let before_it = || {
-                let order: Vec<&str> = match &film {
-                    Some(film) => film.iter().map(|clip| bare(&clip.clip)).collect(),
-                    None => before.iter().map(shows).chain(shots.iter().map(|shot| bare(&shot.shot)).filter(|shot| !elsewhere(shot))).collect(),
-                };
+                let order: Vec<&str> = places.iter().map(|place| &*place.name).chain(shots.iter().map(|shot| bare(&shot.shot)).filter(|shot| !elsewhere(shot))).collect();
                 let at = order.iter().position(|one| name_key(&as_name(one)) == name_key(&name))?;
                 order[..at].last().map(|one| (*one).to_owned())
             };
@@ -771,69 +835,57 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         Some((_, Some(frames))) => Clip { out: Some(clip.first.unwrap_or_default() + frames), ..clip.clone() },
         _ => clip.clone(),
     };
-    let mut after: Vec<Clip> = match &film {
-        None => {
-            let stay = before.iter().map(stays);
-            let new = set.iter().filter(|(name, _)| made.contains(name)).filter_map(|(name, frames)| Some(whole(name, (*frames)?)));
-            stay.chain(new).collect()
+    let at = |seconds: f64| (seconds * fps).round() as u64;
+    let mut after: Vec<Clip> = places.iter().filter_map(|place| {
+        let Some((n, clip)) = place.asked else {
+            return match place.was {
+                Some(was) => Some(stays(was)),
+                None => of_call(&place.name).and_then(|(name, frames)| Some(whole(name, (*frames)?))),
+            };
+        };
+        let path = |key: &str| format!("changes[{n}].{key}");
+        let inner = bare(&clip.clip);
+        let of = named_in(inner);
+        let (call, there) = (of_call(&of), written.get(&of));
+        if call.is_none() && there.is_none() && place.was.is_none() {
+            notes.push(format!("The film leaves out {of}: there's no such shot and no such box yet."));
+            return None;
         }
-        Some(film) => {
-            let mut was: Vec<Option<&Clip>> = before.iter().map(Some).collect();
-            let at = |seconds: f64| (seconds * fps).round() as u64;
-            film.iter().enumerate().filter_map(|(n, clip)| {
-                let path = |key: &str| format!("film[{n}].{key}");
-                let inner = bare(&clip.clip);
-                let of = named_in(inner);
-                let (call, there) = (of_call(&of), written.get(&of));
-                if call.is_none() && there.is_none() {
-                    notes.push(format!("The film leaves out {of}: there's no such shot and no such box yet."));
-                    return None;
-                }
-                let kind = there.map_or_else(|| "video".to_owned(), |held| kind_of(held, lock, folder));
-                let version = graph::mention(inner).and_then(|read| read.version);
-                let named = there.map_or(&of, |held| &held.name);
-                // One that stays keeps all that this call doesn't say: its length, its cut, how it lies in the frame, and its take.
-                // Of two uses of one box it's the one with the take that's named, else the first.
-                let uses = |held: &Option<&Clip>| held.is_some_and(|held| name_key(shows(held)) == name_key(&of));
-                let of_take = |held: &Option<&Clip>| uses(held) && held.and_then(|held| graph::mention(bare(&held.clip))).and_then(|read| read.version) == version;
-                let at_use = was.iter().position(of_take).or_else(|| was.iter().position(uses));
-                let old = at_use.and_then(|at| was[at].take()).cloned();
-                let new = old.is_none();
-                let mut laid = old.unwrap_or_else(|| Clip { clip: format!("<{named}>"), ..Clip::default() });
-                if let Some(take) = version {
-                    laid.clip = format!("<{named}.{take}>");
-                }
-                match kind.as_str() {
-                    "image" => {
-                        if let Some(seconds) = clip.seconds.or(clip.to_s) {
-                            laid.frames = Some(at(seconds).max(1));
-                        } else if new {
-                            laid.frames = Some(at(tools::STILL_S));
-                        }
-                        return Some(laid);
-                    }
-                    "video" => {}
-                    "edit" if name_key(&of) != name_key(&timeline) => {}
-                    _ => {
-                        wrongs.push(wrong(path("clip"), format!("{of} is no video and no picture ({kind}), so the film can't show it.")));
-                        return None;
-                    }
-                }
-                if clip.from_s.is_some() || clip.to_s.is_some() {
-                    let first = at(clip.from_s.unwrap_or_default());
-                    let out = clip.to_s.map(at).filter(|out| *out > first);
-                    (laid.first, laid.out) = (Some(first).filter(|first| *first > 0), out);
-                } else if let Some((_, Some(frames))) = call {
-                    (laid.first, laid.out) = (None, Some(*frames));
-                }
-                Some(laid)
-            }).collect()
+        let kind = there.map_or_else(|| "video".to_owned(), |held| kind_of(held, lock, folder));
+        let version = graph::mention(inner).and_then(|read| read.version);
+        let named = there.map_or(&of, |held| &held.name);
+        // One that stays keeps all that this call doesn't say: its length, its cut, how it lies in the frame, and its take.
+        let old = place.was.cloned();
+        let new = old.is_none();
+        let mut laid = old.unwrap_or_else(|| Clip { clip: format!("<{named}>"), ..Clip::default() });
+        if let Some(take) = version {
+            laid.clip = format!("<{named}.{take}>");
         }
-    };
-
-    // A new shot that `film` doesn't name comes at its end.
-    let left: Vec<Clip> = set.iter().filter(|(name, _)| made.contains(name) && !after.iter().any(|clip| name_key(shows(clip)) == name_key(name))).filter_map(|(name, frames)| Some(whole(name, (*frames)?))).collect();
-    after.extend(left);
+        match kind.as_str() {
+            "image" => {
+                if let Some(seconds) = clip.seconds.or(clip.to_s) {
+                    laid.frames = Some(at(seconds).max(1));
+                } else if new {
+                    laid.frames = Some(at(tools::STILL_S));
+                }
+                return Some(laid);
+            }
+            "video" => {}
+            "edit" if name_key(&of) != name_key(&timeline) => {}
+            _ => {
+                wrongs.push(wrong(path("clip"), format!("{of} is no video and no picture ({kind}), so the film can't show it.")));
+                return None;
+            }
+        }
+        if clip.from_s.is_some() || clip.to_s.is_some() {
+            let first = at(clip.from_s.unwrap_or_default());
+            let out = clip.to_s.map(at).filter(|out| *out > first);
+            (laid.first, laid.out) = (Some(first).filter(|first| *first > 0), out);
+        } else if let Some((_, Some(frames))) = call {
+            (laid.first, laid.out) = (None, Some(*frames));
+        }
+        Some(laid)
+    }).collect();
 
     let lasts = |held: &Boxed| {
         let tool = toolbox::installed_tool(api, held.get("tool")?.as_str()?)?;
@@ -886,7 +938,7 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
         let mend = match length < want {
             true if fit > 1.0 => format!("None of them gets longer in one go: add shots that last {:.0} seconds together", want - length),
             true => "Add shots, or make some longer".to_owned(),
-            false => "Leave shots out, or make some shorter".to_owned(),
+            false => "Take shots out, or make some shorter".to_owned(),
         };
         notes.push(format!("The film lasts {length:.1} seconds and not {want}: {}. {mend}.", each.join(", ")));
     }
