@@ -233,6 +233,34 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
     });
 }
 
+/// The assistant plans a shot in full before the one it comes after is made. In the same render that looks at that one, it's written anew from what was
+/// planned and what was seen.
+#[test]
+fn a_planned_shot_is_written_anew_once_the_one_before_was_seen() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let (words, planned) = ("<after:Quay> She walks along a pier.", "summary:\nShe walks along a pier in a green coat.");
+        for (name, prompt) in [("Quay", "A quay at dawn."), ("Pier", words)] {
+            film.asks(Method::POST, "assets", json!({"name": name, "exact": true, "kind": "video", "tool": "minimax-h3/generate", "fields": {"prompt": prompt}})).await;
+        }
+        assert!(super::vlm_routes::keep_expansion(&film.project.folder, "Pier", words, planned).unwrap());
+        renders(&film, "Quay").await;
+        film.makes(1).await;
+        film.is_over().await;
+        super::render(&film.api, &film.project.id, serde_json::from_value(json!({"names": ["Pier"], "on": ["rental"]})).unwrap()).await.map_err(|refused| refused.0).unwrap();
+        assert_eq!(film.sent(2).await["queries"], json!([]));
+        film.searched(2, Ok(None)).await;
+        let asked = film.sent(3).await;
+        let before = asked["shots_before"].as_str().unwrap_or_else(|| panic!("{asked}"));
+        assert!(before.contains("a red scarf in her hand") && before.ends_with(planned), "{before}");
+        film.asks(Method::POST, "cancel", json!({"names": ["Pier"]})).await;
+        film.is_over().await;
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Nothing in the new film shows it: the assistant is told so, and what mentions it isn't made with the nearest thing, but refused.
 #[test]
 fn nothing_is_an_answer() {

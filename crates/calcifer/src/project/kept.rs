@@ -293,6 +293,8 @@ impl Walk {
                 let _read = access.here();
                 let said = Map::from_iter([(NOTES.to_owned(), json!(notes))]);
                 self.folder().act(|| self.folder().update_lock(|lock| assets::set_metadata(lock, of, *number, SHOWED, said.clone())))?;
+                // A full text planned before this was known is out of date with it.
+                self.project.walker.lock().expect("walker lock").moved(of);
                 drop(taking);
                 Ok::<_, Error>(())
             })?;
