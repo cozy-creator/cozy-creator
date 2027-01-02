@@ -1241,6 +1241,10 @@ impl Default for PrecisionReq {
     }
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Attention masking mode for [`OpKind::Attention`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1258,6 +1262,12 @@ pub enum AttentionMask {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sink_q_tokens: Option<usize>,
         tau: CanonicalF32,
+        /// So many single keys outside the chosen blocks are exact as well for each block of queries: a multiple of 64 up to 256.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        extra_tokens: usize,
+        /// The exact rows are the last ones instead of the first. The rows before them, queries and keys, end together.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact_at_end: bool,
     },
     RowBias,
 }
@@ -1272,6 +1282,8 @@ impl AttentionMask {
             sink_tokens,
             sink_q_tokens: None,
             tau: CanonicalF32::new(tau),
+            extra_tokens: 0,
+            exact_at_end: false,
         }
     }
 
@@ -1290,6 +1302,8 @@ impl AttentionMask {
             sink_tokens: sink_k_tokens,
             sink_q_tokens: Some(sink_q_tokens),
             tau: CanonicalF32::new(tau),
+            extra_tokens: 0,
+            exact_at_end: false,
         }
     }
 
@@ -1301,6 +1315,13 @@ impl AttentionMask {
             Self::Causal => Sparsity::Causal,
             Self::BlockSparse { .. } | Self::SolBlockSparse { .. } => Sparsity::BlockSparse,
         }
+    }
+}
+
+impl AttentionParams {
+    /// Whether the sparse kernel has to share key heads, to choose single keys too, or has its exact rows at the end.
+    pub(crate) fn needs_more_than_sol(&self) -> bool {
+        matches!(self.mask, AttentionMask::SolBlockSparse { extra_tokens, exact_at_end, .. } if extra_tokens > 0 || exact_at_end || self.kv_heads != self.heads)
     }
 }
 
@@ -3087,6 +3108,8 @@ impl CanonicalHasher {
                         sink_tokens,
                         sink_q_tokens,
                         tau,
+                        extra_tokens,
+                        exact_at_end,
                     } => {
                         self.write_u8(5);
                         self.write_usize(block_size);
@@ -3099,6 +3122,14 @@ impl CanonicalHasher {
                             None => self.write_u8(0),
                         }
                         self.write_u32(tau.to_bits());
+                        // Written only where there are any, so that plans without them keep their fingerprint.
+                        if extra_tokens > 0 {
+                            self.write_u8(6);
+                            self.write_usize(extra_tokens);
+                        }
+                        if exact_at_end {
+                            self.write_u8(7);
+                        }
                     }
                 }
                 match p.scale {
@@ -3126,6 +3157,8 @@ impl CanonicalHasher {
                         sink_tokens,
                         sink_q_tokens,
                         tau,
+                        extra_tokens,
+                        exact_at_end,
                     } => {
                         self.write_u8(5);
                         self.write_usize(block_size);
@@ -3138,6 +3171,14 @@ impl CanonicalHasher {
                             None => self.write_u8(0),
                         }
                         self.write_u32(tau.to_bits());
+                        // Written only where there are any, so that plans without them keep their fingerprint.
+                        if extra_tokens > 0 {
+                            self.write_u8(6);
+                            self.write_usize(extra_tokens);
+                        }
+                        if exact_at_end {
+                            self.write_u8(7);
+                        }
                     }
                 }
                 match p.scale {
@@ -3710,6 +3751,8 @@ impl CanonicalHasher {
                         sink_tokens,
                         sink_q_tokens,
                         tau,
+                        extra_tokens,
+                        exact_at_end,
                     } => {
                         self.write_u8(5);
                         self.write_usize(*block_size);
@@ -3722,6 +3765,14 @@ impl CanonicalHasher {
                             None => self.write_u8(0),
                         }
                         self.write_u32(tau.to_bits());
+                        // Written only where there are any, so that plans without them keep their fingerprint.
+                        if *extra_tokens > 0 {
+                            self.write_u8(6);
+                            self.write_usize(*extra_tokens);
+                        }
+                        if *exact_at_end {
+                            self.write_u8(7);
+                        }
                     }
                 }
                 match scale {

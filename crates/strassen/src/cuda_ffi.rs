@@ -100,6 +100,17 @@ impl LoraBakeDeltaArgs {
     }
 }
 
+/// Which pairs [`Int8Attention`] computes one by one; the others share one key for each block of 64.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockSparse {
+    pub tau: f32,
+    /// So many queries in front, or at the end, see every key, and so many keys there are seen by every query.
+    pub sink_q_tokens: i32,
+    pub sink_k_tokens: i32,
+    pub extra_tokens: i32,
+    pub exact_at_end: bool,
+}
+
 /// What [`StrassenKernelOps::int8_attention`] takes: `heads` query heads over `kv_heads` key heads, and a bias for each key.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Int8Attention {
@@ -107,7 +118,7 @@ pub struct Int8Attention {
     pub k: CuDevicePtr,
     pub v: CuDevicePtr,
     pub out: CuDevicePtr,
-    /// FP32, added to the scores.
+    /// FP32, added to the scores. Only a sparse one goes without, with 0 here.
     pub key_bias: CuDevicePtr,
     /// From one batch's and one head's biases to the next's, in numbers.
     pub bias_strides: (i64, i64),
@@ -120,6 +131,7 @@ pub struct Int8Attention {
     pub seq_k: i32,
     pub head_dim: i32,
     pub scale: f32,
+    pub sparse: Option<BlockSparse>,
 }
 
 /// Safe launch descriptor for `StrassenKernelOps::qsa_sparse_attention` (`strassen_qsa_sparse_attention`).
@@ -10244,8 +10256,22 @@ impl StrassenKernelOps {
         sidecar.ck_sage_int8_bf16.is_some() && sidecar.ck_sage_workspace_bytes.is_some()
     }
 
-    /// The workspace of [`Self::int8_attention`] with a bias for the keys.
-    pub fn int8_attention_workspace_bytes(&self, a: &Int8Attention) -> Result<u64> {
+    /// The same for a sparse one.
+    pub fn has_int8_block_sparse_attention(&self) -> bool {
+        let sidecar = self.sidecar.attn_sol();
+        sidecar.ck_sol_int8_bf16.is_some() && sidecar.ck_sol_workspace_bytes.is_some()
+    }
+
+    /// The workspace of [`Self::int8_attention`], with a bias for the keys or without.
+    pub fn int8_attention_workspace_bytes(&self, a: &Int8Attention, key_bias: bool) -> Result<u64> {
+        if let Some(sparse) = a.sparse {
+            let func = self.sidecar.attn_sol().ck_sol_workspace_bytes.ok_or_else(|| Error::Kernel("loaded sidecar is missing ck_block_sparse_attention_workspace_bytes".into()))?;
+            let mut bytes = 0;
+            // SAFETY: a calculation on the host that writes only `bytes`.
+            let rc = unsafe { func(a.batch, a.heads, a.kv_heads, a.seq_q, a.seq_k, a.head_dim, sparse.extra_tokens, i32::from(key_bias), &mut bytes) };
+            check_cu("ck_block_sparse_attention_workspace_bytes", rc)?;
+            return Ok(bytes as u64);
+        }
         let func = self.sidecar.attn_sol().ck_sage_workspace_bytes.ok_or_else(|| Error::Kernel("loaded sidecar is missing ck_attention_int8_workspace_bytes".into()))?;
         let mut bytes = 0;
         // SAFETY: a calculation on the host that writes only `bytes`.
@@ -10256,9 +10282,23 @@ impl StrassenKernelOps {
 
     /// 8-bit attention with a bias for each key, over BF16 `[batch, rows, heads, head_dim]` without gaps.
     pub fn int8_attention(&self, a: &Int8Attention, stream: StreamHandle) -> Result<()> {
-        let func = self.sidecar.attn_sol().ck_sage_int8_bf16.ok_or_else(|| Error::Kernel("loaded sidecar is missing ck_attention_int8_mma".into()))?;
         let width = |heads: i32| i64::from(heads) * i64::from(a.head_dim);
         let (q_row, kv_row) = (width(a.heads), width(a.kv_heads));
+        if let Some(sparse) = a.sparse {
+            let func = self.sidecar.attn_sol().ck_sol_int8_bf16.ok_or_else(|| Error::Kernel("loaded sidecar is missing ck_block_sparse_attention_int8_mma".into()))?;
+            // SAFETY: as below.
+            let rc = unsafe {
+                func(
+                    a.q as *const c_void, a.k as *const c_void, a.v as *const c_void, a.out as *mut c_void, a.workspace as *mut c_void, a.workspace_bytes,
+                    a.batch, a.heads, a.kv_heads, a.seq_q, a.seq_k, a.head_dim, 0, sparse.sink_q_tokens, sparse.sink_k_tokens, q_row, kv_row, kv_row, q_row, a.scale,
+                    sparse.tau, sparse.extra_tokens, i32::from(sparse.exact_at_end), a.key_bias as *const f32, a.bias_strides.0, a.bias_strides.1, stream.raw(),
+                )
+            };
+            check_cu("ck_block_sparse_attention_int8_mma", rc)?;
+            crate::telemetry::inc_attn_sol_int8();
+            return Ok(());
+        }
+        let func = self.sidecar.attn_sol().ck_sage_int8_bf16.ok_or_else(|| Error::Kernel("loaded sidecar is missing ck_attention_int8_mma".into()))?;
         // SAFETY: the caller's addresses hold what the sizes in `a` say, and the kernel checks those against the workspace.
         let rc = unsafe {
             func(
