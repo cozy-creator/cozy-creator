@@ -1030,17 +1030,11 @@ fn draft(api: &Api, folder: &Folder, read: &NodeSnapshot, asked: &Asked, fit: f6
             notes.push(format!("Still without `expanded`: {}. Give each its full text with plan_timeline, as its `expanded` beside the `shot` and nothing else, one call for each.", left.join(", ")));
         }
     }
-    // The full text is what its model gets: whom it doesn't name comes out as somebody else.
     for (name, short, full) in &expanded {
         // Where it begins on a picture there's nothing to go on from.
         let on = graph::mentions(short).into_iter().filter_map(graph::mention).find(|read| read.slot_key().as_deref() == Some("first_frame"));
         if let Some(on) = on.filter(|_| ["video continuation", "goes on without a cut"].iter().any(|said| full.contains(said))) {
             notes.push(format!("{name} begins on {}, but its `expanded` says that the take goes on. Give it again as a shot of its own, or make it follow with goes_on and no `picture`.", on.name));
-        }
-        let there = shown_in(full, &is_box);
-        let gone: Vec<String> = shown_in(short, &is_box).into_iter().filter(|one| !there.iter().any(|other| name_key(other) == name_key(one))).map(|one| format!("<{one}>")).collect();
-        if !gone.is_empty() {
-            notes.push(format!("{name}'s `expanded` doesn't name {}, as its `prompt` does. Give it again with them.", gone.join(", ")));
         }
     }
     if fit != 1.0 && asked.length_s.zip(length).is_some_and(|(want, length)| (length - want).abs() <= near(want)) {
