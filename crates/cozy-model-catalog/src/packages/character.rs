@@ -84,8 +84,8 @@ pub struct FramesInput {
 pub struct FindFrameInput {
     #[cozy(staged_media(video))]
     pub video: StagedMedia,
-    /// Each is answered by itself, all in one look.
-    #[cozy(min_length = 1, max_length = 8)]
+    /// Each is answered by itself, all in one look. None: `also` alone is answered.
+    #[cozy(max_length = 8)]
     pub queries: Vec<String>,
     /// A question about the video that is answered in words, in the same look.
     #[cozy(max_length = 4096)]

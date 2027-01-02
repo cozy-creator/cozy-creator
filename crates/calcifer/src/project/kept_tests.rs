@@ -166,8 +166,8 @@ fn a_kept_picture_is_found_again_in_the_next_take() {
     });
 }
 
-/// A shot after a cut is given the last frame of the one before and notes of what that really showed. Both are looked for once, stay with that take, and
-/// are looked for again in a new one. With nothing there yet, or no such frame, the shot is made all the same.
+/// A shot after a cut is written from what the one before really showed. That's looked at once, stays with that take, and is looked at again in a new one.
+/// With nothing there yet the shot is made all the same, and its model is never told of another shot.
 #[test]
 fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
     if without_ffmpeg() { return }
@@ -175,75 +175,59 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
         // By its model's name alone as well, as the page and the assistant say it.
-        for (name, tool, prompt) in [("Quay", "minimax-h3/generate", "A quay at dawn."), ("Pier", "minimax-h3", "<after:Quay> <Quay.as_it_ended> <Quay.at_its_best> She walks along a pier."), ("Boat", "minimax-h3/generate", "<after:Quay> A boat puts out.")] {
+        for (name, tool, prompt) in [("Quay", "minimax-h3/generate", "A quay at dawn."), ("Pier", "minimax-h3", "<after:Quay> She walks along a pier."), ("Boat", "minimax-h3/generate", "<after:Quay> A boat puts out.")] {
             film.asks(Method::POST, "assets", json!({"name": name, "exact": true, "kind": "video", "tool": tool, "fields": {"prompt": prompt}})).await;
         }
-        let files = |sent: &Value| sent["prompt"]["references"].as_array().map(|all| all.iter().map(|one| one["file"].clone()).collect::<Vec<_>>()).unwrap_or_default();
-        // Nothing of Quay is there: it's made without, and its model is told nothing of it.
+        let alone = |sent: &Value| sent["prompt"]["references"].as_array().is_none_or(Vec::is_empty) && !["Quay", "after:", "red scarf"].iter().any(|word| sent["prompt"].to_string().contains(word));
+        // Nothing of Quay is there: it's made without.
         renders(&film, "Pier").await;
-        let alone = film.sent(1).await;
-        assert!(files(&alone).is_empty() && !alone["prompt"].to_string().contains("Quay"), "{alone}");
+        let sent = film.sent(1).await;
+        assert!(alone(&sent), "{sent}");
         film.makes(1).await;
         film.is_over().await;
 
         renders(&film, "Quay").await;
         film.makes(2).await;
         film.is_over().await;
-        let still = still_at(root.path());
         renders(&film, "Pier").await;
-        let (last, whole) = {
-            let last = film.sent(3).await;
-            film.searched(3, Ok(Some(&still))).await;
-            (last, film.sent(4).await)
-        };
-        assert_eq!((&last["from_s"], &whole["from_s"]), (&json!(-2.0), &Value::Null));
-        assert!(whole["also"].as_str().unwrap().ends_with("A quay at dawn."), "{whole}");
-        let best = other_at(root.path(), "blue");
-        film.searched(4, Ok(Some(&best))).await;
-        let sent = film.sent(5).await;
-        // How it ended, and the thing at its best.
-        let both = [&still, &best].map(|frame| json!(folder::hash(frame).unwrap()));
-        assert_eq!(files(&sent), both, "{sent}");
-        assert!(sent["prompt"]["references"][0]["asset_type"] == "environment" && sent["prompt"]["references"][1]["asset_type"] == "prop" && !sent["prompt"].to_string().contains("after:"), "{sent}");
-        // The notes are for who writes the shot out, and not for its model.
+        let look = film.sent(3).await;
+        assert!(look["queries"] == json!([]) && look["also"].as_str().unwrap().ends_with("A quay at dawn."), "{look}");
+        film.searched(3, Ok(None)).await;
+        let sent = film.sent(4).await;
+        assert!(alone(&sent), "{sent}");
         let told = |film: &Film, name: &str| {
             let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
             super::shots_before(&doc, &lock, &doc.stand(&lock), doc.find(name).unwrap())
         };
-        assert!(told(&film, "Pier").unwrap().starts_with("Quay (the shot before the cut): <Ines> stands at the left end") && !sent.to_string().contains("red scarf"), "{sent}");
-        film.makes(5).await;
+        assert!(told(&film, "Pier").unwrap().starts_with("Quay (the shot before the cut): <Ines> stands at the left end"));
+        film.makes(4).await;
         film.is_over().await;
-        // Told once what it comes after, however often that's named. One that names no frame gets none, and its writer has the notes all the same.
-        assert!(told(&film, "Pier").unwrap().matches("Quay (").count() == 1 && told(&film, "Boat").is_some());
         // Nobody looks again.
         renders(&film, "Boat").await;
-        let boat = film.sent(6).await;
-        assert!(files(&boat).is_empty() && !boat["prompt"].to_string().contains("Quay"), "{boat}");
-        film.makes(6).await;
+        let boat = film.sent(5).await;
+        assert!(alone(&boat) && told(&film, "Boat").is_some(), "{boat}");
+        film.makes(5).await;
         film.is_over().await;
 
-        // Another Quay, whose end shows nobody: the notes alone are there, and the shot is made.
+        // Another Quay is looked at anew.
         let second = root.path().join("second.mp4");
         filmed(&second, "testsrc=", 5);
         film.asks(Method::PATCH, "assets/Quay", json!({"fields": {"prompt": "A quay at noon."}})).await;
         renders(&film, "Quay").await;
-        film.makes_a(7, &second).await;
+        film.makes_a(6, &second).await;
         film.is_over().await;
         renders(&film, "Pier").await;
-        assert_eq!(film.sent(8).await["video"], json!(folder::hash(&second).unwrap()));
-        film.searched(8, Ok(None)).await;
-        film.searched(9, Ok(None)).await;
-        assert!(files(&film.sent(10).await).is_empty() && told(&film, "Pier").is_some());
-        film.makes(10).await;
+        assert_eq!(film.sent(7).await["video"], json!(folder::hash(&second).unwrap()));
+        film.searched(7, Ok(None)).await;
+        film.makes(8).await;
         film.is_over().await;
         // Who looks at Pier is told how Quay showed the things: seen worse here, they don't change.
         film.asks(Method::POST, "assets", json!({"name": "Moor", "exact": true, "kind": "video", "tool": "minimax-h3/generate", "fields": {"prompt": "<after:Pier> A moor."}})).await;
         renders(&film, "Moor").await;
-        film.searched(11, Ok(None)).await;
-        let asked = film.sent(12).await;
+        let asked = film.sent(9).await;
         assert!(asked["also"].as_str().is_some_and(|also| also.contains("there; add only what this shot changed on it: a copper lantern with a dented lid, on the ground. The words") && also.chars().count() <= 4096), "{asked}");
-        film.searched(12, Ok(None)).await;
-        film.makes(13).await;
+        film.searched(9, Ok(None)).await;
+        film.makes(10).await;
         film.is_over().await;
         film.api.down().await.unwrap();
     });

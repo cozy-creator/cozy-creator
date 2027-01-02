@@ -3204,6 +3204,9 @@ fn a_shot_says_how_it_follows() {
         assert!(!met[0].failed && met[0].output.contains("Make it with write_box") && !met[1].failed && !met[2].failed, "{met:?}");
         assert_eq!((chat.field("Quay", "prompt"), chat.field("Back", "prompt")), (json!("<last-frame:shot_2> <shot_1> stands on a quay. <d>[English] Hello.</d>"), json!("<first-frame:shot_2> <after:Quay> <shot_1> from behind.")));
         assert_eq!(chat.field("Roof", "prompt"), "<last-frame:shot_2> <after:Lost> A roof.");
+        // Who writes Back anew, once Quay was looked at, gets what was planned for it.
+        let doc = super::Doc::load(&chat.project.folder).unwrap();
+        assert_eq!(doc.planned(doc.find("Back").unwrap()), Some("summary:\nShe turns away."));
         // A name with a dot is another box's, never that of the one it begins with.
         let dotted = json!({"name": "Dots", "shots": [made("Pier", "A pier.", json!({"seconds": 6})), made("Pier.Night", "A pier at night.", json!({"follows": "meets", "after": "Pier.Dawn", "picture": "shot_2"}))], "changes": [{"clip": "Pier.Night", "do": "change", "seconds": 9}]});
         assert!(!chat.does("Two piers", &[("plan_timeline", dotted)]).await[0].failed);

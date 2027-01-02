@@ -694,9 +694,9 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
-    /// Only `<after:Quay>` or a frame kept of it names it: it's waited for where both are made, and not needed.
+    /// Only `<after:Quay>` names it: it's waited for where both are made, and not needed.
     pub(crate) fn only_after(&self) -> bool {
-        self.number.is_none() && graph::mention(&self.said).is_some_and(|read| super::kept::looks_back(&read))
+        self.number.is_none() && graph::mention(&self.said).is_some_and(|read| read.comes_after())
     }
 }
 
@@ -1301,7 +1301,7 @@ impl Doc {
                         }
                     }
                     Some((j, None)) => {
-                        let after = graph::mention(&mention).is_some_and(|read| super::kept::looks_back(&read));
+                        let after = graph::mention(&mention).is_some_and(|read| read.comes_after());
                         let said = if after || self.assets[j].character().is_some() { mention } else { self.assets[j].name.clone() };
                         if j != i && !upstream[i].contains(&j) {
                             upstream[i].push(j);
@@ -1456,7 +1456,7 @@ impl Doc {
             PRIMARY_PROMPT_FIELDS.iter().find_map(|field| typed.get(*field)?.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned))
         };
         let (asset, own) = (&self.assets[i], words(&self.assets[i])?);
-        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none_or(|slot| slot != "pickup" && read.span.is_none()) && !super::kept::looks_back(&read)));
+        let shown = graph::mentions(&own).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.slot_key().is_none_or(|slot| slot != "pickup" && read.span.is_none()) && !read.comes_after()));
         let shown: BTreeMap<String, Value> = shown.filter_map(|inner| self.mentioned(i, inner)).map(|(j, _)| {
             let other = &self.assets[j];
             (other.name.clone(), words(other).map_or_else(|| json!([other.description, other.text]), Value::from))

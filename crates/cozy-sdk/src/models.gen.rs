@@ -236,7 +236,7 @@ impl ModelRequest for CharacterCropRequest {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CharacterFindFrameRequest {
     pub video: MediaInput,
-    /// Each is answered by itself, all in one look.
+    /// Each is answered by itself, all in one look. None: `also` alone is answered.
     pub queries: Vec<String>,
     /// A question about the video that is answered in words, in the same look.
     #[serde(default, skip_serializing_if = "Option::is_none")]

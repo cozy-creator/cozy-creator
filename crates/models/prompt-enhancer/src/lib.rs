@@ -462,14 +462,12 @@ fn chosen_settings(raw: &str, specs: &[InferableParamSpec]) -> Option<BTreeMap<S
     Some(specs.iter().filter_map(|spec| Some((spec.name.clone(), sanitize_param_value(said.get(&spec.name)?, spec)?))).collect())
 }
 
-/// Said before the notes of what the shots before really showed (`evidence/cl-1952`: with them and a frame 0.98 of what should stay stayed, 0.30 without).
+/// Said before the notes of what the shots before really showed (`evidence/cl-1952`: with them more of what should stay stayed).
 const SHOTS_BEFORE: &str = "What the shots before this one really showed. Keep what still holds and can be seen here: the place and what stands where, who stands where and faces which way, \
     clothes and what has changed on them, how things look, the people around, light, mood. Write it as part of this scene, and don't speak of other shots: its model sees this prompt alone. \
-    A picture called as_it_ended is a whole frame. This frame, and nothing else, says where people stood as the last shot ended: the place in it is one subject, partially_preserved, its things and \
-    where they are and the light are kept, while camera position, framing, poses and actions are newly set by this shot. One called at_its_best is from an earlier moment: take the thing from it and nobody's place. \
-    That's a subject of its own, fully_preserved in shape, material, colours and marks. People are defined by their own pictures alone. Whoever is in those two pictures is the same person and not another one: each is there once, and no person is named from them. Begin with where the camera stands in the place, beside whom or what, how near, how high, \
+    People are defined by their own pictures alone, and each is there once. Begin with where the camera stands in the place, beside whom or what, how near, how high, \
     which way it looks; then, in one sentence of its own, where each person is as seen from there: near or far, left or right, seen from the front, the side or behind. That is their only place until they or the camera move: \
-    whoever the camera looks past is near and seen from behind, and isn't put where they stood in the frame as well. If it stands on another side than in the frame, left and right change round. Describe nothing that can't be seen from there. \
+    whoever the camera looks past is near and seen from behind, and isn't put where they stood in that shot as well. If it stands on another side than there, left and right change round. Describe nothing that can't be seen from there. \
     The human prompt wins where it says otherwise.\n";
 
 /// `bundle` with each setting as it will be made: `chosen`, else its tool's own. Nothing is left to choose in it, and what the kind of edit

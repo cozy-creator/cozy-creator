@@ -48,6 +48,7 @@ struct Answer {
 struct Answers {
     #[serde(default)]
     also: String,
+    #[serde(default)]
     answers: Vec<Answer>,
 }
 
@@ -60,20 +61,24 @@ fn spread(times: &[f64], from: f64, until: f64, count: usize) -> Vec<usize> {
 fn question(at_s: &[f64], ends: f64, queries: &[&str], also: Option<&str>) -> String {
     let seconds: Vec<String> = at_s.iter().enumerate().map(|(n, at)| format!("{}: {at:.1}", n + 1)).collect();
     let asked: Vec<String> = queries.iter().enumerate().map(|(n, query)| format!("{}. {query}", n + 1)).collect();
+    let video = format!("These {} pictures are from one video of {ends:.1} seconds, in order, each with its number in its upper left corner. Their seconds: {}.\n", at_s.len(), seconds.join(", "));
+    if let Some(also) = also.filter(|_| queries.is_empty()) {
+        return format!("{video}Look at all of them first. Then answer this, in `also`: {also}");
+    }
     let also = also.map(|also| format!("\nAlso answer this, in `also`: {also}")).unwrap_or_default();
-    format!(
-        "These {} pictures are from one video of {ends:.1} seconds, in order, each with its number in its upper left corner. Their seconds: {}.\n\
-         For each of the following, which one picture shows it? Answer each for itself, in this order.\n{}\n{RULES}{also}",
-        at_s.len(), seconds.join(", "), asked.join("\n")
-    )
+    format!("{video}For each of the following, which one picture shows it? Answer each for itself, in this order.\n{}\n{RULES}{also}", asked.join("\n"))
 }
 
 fn schema(pictures: usize, queries: usize, also: bool) -> Value {
     let number = json!({"type": "integer", "minimum": 0, "maximum": pictures});
     let one = json!({"type": "object", "required": ["because", "closer", "picture", "shows"], "additionalProperties": false,
         "properties": {"because": {"type": "string", "maxLength": 240}, "closer": number, "picture": number, "shows": {"type": "string", "maxLength": 240}}});
-    let mut fields = json!({"answers": {"type": "array", "minItems": queries, "maxItems": queries, "items": one}});
-    let mut needed = vec!["answers"];
+    let mut fields = json!({});
+    let mut needed = vec![];
+    if queries > 0 {
+        fields["answers"] = json!({"type": "array", "minItems": queries, "maxItems": queries, "items": one});
+        needed.push("answers");
+    }
     if also {
         fields["also"] = json!({"type": "string", "maxLength": ALSO.0});
         needed.push("also");
@@ -135,10 +140,10 @@ fn parts(from: f64, ends: f64) -> Vec<(f64, f64)> {
 
 pub(super) async fn find(req: &mut Request<'_>, input: FindFrameInput) -> Result<Frame> {
     let queries: Vec<&str> = input.queries.iter().map(|query| query.trim()).collect();
-    if queries.iter().any(|query| query.is_empty()) {
+    let also = input.also.as_deref().map(str::trim).filter(|also| !also.is_empty());
+    if queries.iter().any(|query| query.is_empty()) || queries.is_empty() && also.is_none() {
         return Err(invalid("Say what the frame is to show."));
     }
-    let also = input.also.as_deref().map(str::trim).filter(|also| !also.is_empty());
     let path = input.video.resolved().and_then(|video| video.path()).ok_or_else(|| invalid("The video isn't here."))?.to_path_buf();
     let times = Mp4Reader::video_frame_times(&path).map_err(invalid)?;
     let ends = times.last().map_or(0.0, |last| last + 1e-3);

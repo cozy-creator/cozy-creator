@@ -832,7 +832,7 @@ export interface CharacterCropRequest {
 /** Request payload for `character/find_frame`: Ask for a moment of a video in plain words and get a whole frame that shows it, or nothing: "the last moment where everybody can be seen", "she laughs", "the robot, seen best". */
 export interface CharacterFindFrameRequest {
   video: ModelMediaInput;
-  /** Each is answered by itself, all in one look. */
+  /** Each is answered by itself, all in one look. None: `also` alone is answered. */
   queries: string[];
   /** A question about the video that is answered in words, in the same look. */
   also?: string | null;
