@@ -2891,7 +2891,7 @@ fn a_plan_changes_only_the_clips_it_names() {
         let mut chat = Chat::new().await;
         let names = |chat: &Chat| {
             let clips = chat.field("Storm", "tracks")[0]["clips"].as_array().unwrap().clone();
-            clips.iter().map(|clip| clip["video"].as_str().unwrap().trim_matches(['<', '>']).to_owned()).collect::<Vec<_>>().join(" ")
+            clips.iter().map(|clip| clip.as_str().or(clip["video"].as_str()).unwrap().trim_matches(['<', '>']).to_owned()).collect::<Vec<_>>().join(" ")
         };
         let plan = |more: Value| ("plan_timeline", [json!({"name": "Storm"}), more].iter().flat_map(|part| part.as_object().unwrap().clone()).collect::<Map<_, _>>().into());
         let change = |change: Value| plan(json!({"changes": [change]}));
@@ -2912,7 +2912,7 @@ fn a_plan_changes_only_the_clips_it_names() {
         chat.does("Aa again at the end, without its first use", &[change(json!({"clip": "Aa", "do": "put_in", "nth": 2, "from_s": 2, "to_s": 4}))]).await;
         assert_eq!(names(&chat), "Aa Ae Ab Ac Aa");
         chat.does("Only the last one, shorter", &[change(json!({"clip": "Aa", "do": "change", "nth": 2, "to_s": 1})), change(json!({"clip": "Aa", "do": "take_out"})), change(json!({"clip": "Ae", "do": "take_out"}))]).await;
-        assert_eq!(chat.field("Storm", "tracks")[0]["clips"], json!([{"video": "<Ab>", "out": 144, "framing": "fit"}, {"video": "<Ac>", "out": 144}, {"video": "<Aa>", "out": 24}]));
+        assert_eq!(chat.field("Storm", "tracks")[0]["clips"], json!([{"video": "<Ab>", "out": 144, "framing": "fit"}, "<Ac>", {"video": "<Aa>", "out": 24}]));
         chat.api.down().await.unwrap();
     });
 }
