@@ -1118,7 +1118,7 @@ fn format_media_tag(slot_kind: &str, num: usize) -> String {
     format!("<{cap} {num}>")
 }
 
-pub(crate) fn find_mentions(text: &str) -> Vec<(usize, usize, &str)> {
+fn find_mentions(text: &str) -> Vec<(usize, usize, &str)> {
     let (bytes, mut out, mut i) = (text.as_bytes(), Vec::new(), 0);
     while i < bytes.len() {
         if bytes[i] == b'<' {
