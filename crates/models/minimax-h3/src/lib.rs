@@ -1549,6 +1549,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn plans_at_cards() {
+        for (frames, clip) in [(362, 0), (362, 124), (124, 124)] {
+            for (step, _, kernel) in steps(frames, clip, 8) {
+                let target = strassen::exec::ExecTarget::Sm89;
+                strassen::exec::finer::at_cards(&format!("H3 {frames} frames from {clip}, {kernel}"), &step, target, room_of_its_own);
+            }
+        }
+    }
+
     /// The least that a step needs with its sums by rows and its attention's results in RAM: the last thing the session tries
     /// (`plans_with_values_in_ram`).
     fn least_with_values_in_ram(step: &strassen::exec::graph::OpGraph, kernel: &str) -> u64 {

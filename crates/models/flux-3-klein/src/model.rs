@@ -695,6 +695,20 @@ mod tests {
         assert!(one.blocks.len() == 1 && plans.len() >= 2 && plans.iter().all(|plan| plan.streamed_blocks.is_empty()));
     }
 
+    #[test]
+    fn plans_at_cards() {
+        let cfg = Flux3KleinConfig::distilled();
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        for (what, rows) in [("1 MP", [4_096, 512, 0]), ("1 MP, 1 reference", [4_096, 512, 4_096]), ("4 MP", [16_384, 512, 0]), ("4 MP, 5 references", [16_384, 512, 5 * 4_096])] {
+            strassen::exec::finer::at_cards(&format!("Klein {what}"), &record_graph(&cfg, &r, rows).unwrap(), strassen::exec::ExecTarget::Sm89, |_, _| 1 << 20);
+        }
+    }
+
     /// On a card that has 160 MiB less than it says, where the count leaves the whole step nothing to spare (cr-741): 4 MP from
     /// five references then goes in groups of heads.
     #[test]

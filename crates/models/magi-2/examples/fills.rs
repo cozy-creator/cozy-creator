@@ -113,6 +113,37 @@ fn main() {
             OpKind::Moe { .. } => 250 << 20,
             _ => 0,
         };
+        strassen::exec::finer::at_cards(name, &graph, ExecTarget::Sm120, |graph, node| match &node.op {
+            OpKind::Attention(p) => { let rows = graph.value_desc(node.inputs[0]).unwrap().shape[1]; (rows * (p.heads + 2 * p.kv_heads) * p.head_dim + (16 << 20)) as u64 }
+            OpKind::Moe { .. } => 250 << 20,
+            _ => 0,
+        });
+        for parts in [2, 4, 8, 16] {
+            let Some(cut) = strassen::exec::parts::rows_in_parts(&graph, parts) else { println!("PARTS {parts}: nothing"); continue };
+            let budget = HardwareBudget { usable_vram_bytes: 1 << 41, vram_cap_bytes: None, steps: 8 };
+            let policy = PlanSearchPolicy { tight: true, over_operands: true, ..PlanSearchPolicy::default() };
+            let space = |node: &strassen::exec::graph::OpNode| match &node.op {
+                OpKind::Attention(p) => { let rows = cut.value_desc(node.inputs[0]).unwrap().shape[1]; (rows * (p.heads + 2 * p.kv_heads) * p.head_dim + (16 << 20)) as u64 }
+                OpKind::Moe { .. } => 250 << 20,
+                _ => 0,
+            };
+            let ladder = compile_plan_ladder_prepared_with_policy(&cut, ExecTarget::Sm120, &budget, policy, |node, _| Ok(space(node))).unwrap();
+            let plan = ladder.primary().unwrap();
+            let checked = strassen::exec::check::verify_schedule(&cut, plan);
+            let all = moments(&cut, &plan.arena);
+            let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+            println!("PARTS {parts}: {} nodes, arena {:.0} MiB, least {:.0}, {checked:?}", cut.nodes.len(), mib(plan.arena.total_arena_bytes), mib(ladder.least_bytes().unwrap()));
+            let plain = |name: &str| name.split('.').filter(|part| part.parse::<u32>().is_err()).collect::<Vec<_>>().join(".");
+            let mut places: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+            for (at, held, _) in &all { let place = places.entry(plain(cut.nodes[*at].name.trim_end_matches(|c: char| c.is_ascii_digit()))).or_default(); if *held > place.1 { *place = (*at, *held); } }
+            let mut places: Vec<_> = places.into_iter().collect();
+            places.sort_by_key(|place| std::cmp::Reverse(place.1.1));
+            for (place, (_, held)) in places.iter().take(8) { println!("   {:8.0} MiB at {place}", mib(*held)); }
+            let top = all.iter().max_by_key(|moment| moment.1).unwrap();
+            let mut held: Vec<_> = top.2.iter().collect();
+            held.sort_by_key(|part| std::cmp::Reverse(part.1));
+            for (what, bytes) in held.iter().take(10) { println!("            {:8.0} MiB {what}", mib(**bytes)); }
+        }
         for (way, policy) in [("as it is", PlanSearchPolicy::default()), ("tight, results over operands", PlanSearchPolicy { tight: true, over_operands: true, ..PlanSearchPolicy::default() })] {
             let budget = HardwareBudget { usable_vram_bytes: 1 << 41, vram_cap_bytes: None, steps: 8 };
             let ladder = compile_plan_ladder_prepared_with_policy(&graph, ExecTarget::Sm120, &budget, policy, |node, _| Ok(space(node))).unwrap();

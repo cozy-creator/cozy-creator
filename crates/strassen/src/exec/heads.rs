@@ -16,14 +16,14 @@ use super::graph::{
 /// in another order.
 const FEWEST_ROWS: usize = 8192;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Attention of so many rows is cut in this thread, for networks that a test can compute.
-    pub(crate) static CUT_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub static CUT_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 fn fewest_rows() -> usize {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(rows) = CUT_FROM.get() {
         return rows;
     }

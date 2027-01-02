@@ -80,7 +80,7 @@ pub(crate) fn plans_that_fit(
     let mut plans = compile(graph, None);
     let (by_heads, by_rows) = (has_groups(graph), by_rows && has_parts(graph));
     // Where attention has groups, values that wait in RAM come after those.
-    let in_sequence = !by_heads && !by_rows && has_rows(graph);
+    let in_sequence = !by_heads && !by_rows && has_rows(graph) && !AS_BEFORE.load(std::sync::atomic::Ordering::Relaxed);
     let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (Pieces::Heads, groups));
     let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (Pieces::Rows, parts));
     let of_sequence = [2, 4, 8, 16].into_iter().filter(|_| in_sequence).map(|parts| (Pieces::Rows, parts));
@@ -149,5 +149,45 @@ pub fn gets_through(graph: &OpGraph, said: u64, there: u64, by_rows: bool, space
         }
         last = needs;
         counted -= overcounted(counted, needs, needs - there)?;
+    }
+}
+
+/// Check branch only: no parts of a sequence's rows, as before cr-621's step 1.
+pub static AS_BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Check branch only: the plans at each card's size, before and now.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn at_cards(what: &str, graph: &OpGraph, target: ExecTarget, space: impl Fn(&OpGraph, &OpNode) -> u64) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    for (card, room) in [(6, 5_420), (8, 7_470), (12, 11_568), (16, 15_664), (24, 23_856), (32, 30_574u64)] {
+        let plans = |before: bool| {
+            AS_BEFORE.store(before, std::sync::atomic::Ordering::Relaxed);
+            let from = std::time::Instant::now();
+            let way = std::cell::RefCell::new(Vec::new());
+            let compile = |graph: &OpGraph, pieces: Option<Pieces>| {
+                let budget = HardwareBudget { usable_vram_bytes: room << 20, vram_cap_bytes: None, steps: 8 };
+                let free = HardwareBudget { usable_vram_bytes: 1 << 42, ..budget.clone() };
+                let budget = if pieces == Some(Pieces::InRam { any_room: true }) { &free } else { &budget };
+                let policy = PlanSearchPolicy { tight: pieces.is_some(), over_operands: pieces.is_some_and(|pieces| pieces != Pieces::Heads), ..PlanSearchPolicy::default() };
+                let made = compile_plan_ladder_prepared_with_policy(graph, target, budget, policy, |node, _| Ok(space(graph, node)));
+                let needs = match &made { Ok(plans) => plans.least_bytes().unwrap_or(0), Err(PlanError::InfeasibleFloor { min_floor_bytes, .. }) => *min_floor_bytes, Err(_) => 0 };
+                way.borrow_mut().push(format!("{} nodes {} MiB", graph.nodes.len(), needs >> 20));
+                made
+            };
+            let made = plans_that_fit(graph, room << 20, Some(0), false, compile);
+            let mut hash = DefaultHasher::new();
+            let said = match made {
+                Ok((plans, right)) => {
+                    format!("{:?}", plans.plans()).hash(&mut hash);
+                    let needs = plans.least_bytes().unwrap_or(0);
+                    format!("{} needs {} MiB, right from {}", if needs <= room << 20 { "FITS" } else { "no" }, needs >> 20, right.from >> 20)
+                }
+                Err(err) => format!("no: {err}").chars().take(160).collect(),
+            };
+            said.hash(&mut hash);
+            (said, hash.finish(), way.into_inner(), from.elapsed().as_secs_f32())
+        };
+        let (before, now) = (plans(true), plans(false));
+        println!("CARD {what} at {card} GB ({room} MiB): {} | before: {} [{}] | now: {} [{}] {:.1} s", if before.1 == now.1 && before.0 == now.0 { "THE SAME PLAN" } else { "ANOTHER PLAN" }, before.0, before.2.join(", "), now.0, now.2.join(", "), now.3);
     }
 }

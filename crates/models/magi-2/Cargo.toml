@@ -25,5 +25,8 @@ strassen-media.workspace = true
 strassen-model.workspace = true
 tensorfs = { workspace = true, default-features = false }
 
+[dev-dependencies]
+strassen = { path = "../../strassen", features = ["test-hooks"] }
+
 [lints]
 workspace = true

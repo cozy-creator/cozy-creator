@@ -649,6 +649,20 @@ mod plan_tests {
         [pass.with_leaving(made), step.with_in_place(read)]
     }
 
+    #[test]
+    fn plans_at_cards() {
+        let space = |graph: &OpGraph, node: &strassen::exec::graph::OpNode| match &node.op {
+            OpKind::Linear { .. } => graph.value_desc(node.inputs[0]).unwrap().numel().unwrap() as u64,
+            _ => 1 << 20,
+        };
+        for (megapixels, references) in [(1, 0), (1, 1), (4, 0), (4, 1), (1, 5)] {
+            let (pass, step, _) = graphs(WeightEncoding::Int8, megapixels, references);
+            for (what, graph) in ["pass", "step"].into_iter().zip(held_once(pass, step).map(OpGraph::with_room_beside)) {
+                strassen::exec::finer::at_cards(&format!("Qwen-Image 2.1 {megapixels} MP, {references} references, {what}"), &graph, strassen::exec::ExecTarget::Sm89, space);
+            }
+        }
+    }
+
     /// On a card that has 160 MiB less than a 6 GB card says it has (cr-741).
     #[test]
     fn a_step_gets_through_on_a_card_with_less_than_it_says() {
