@@ -37,7 +37,7 @@ use super::{
     format::canonical,
     functions::{self, At, By, Came, Goes, Kept, Known, Started, Wants},
     graph::name_key,
-    history, planned, vault,
+    history, planned, timeline_plan, vault,
     written::Written,
 };
 use crate::{
@@ -553,13 +553,15 @@ fn on_their_way(project: &Project, name: &str, answer: &str, call: &str, started
     Ok(())
 }
 
-/// What names the edits done for the messages before the one answer `answer` belongs to, and what its person has said no to since they wrote: each
-/// function, with a box by its key.
+/// What the talk up to answer `answer` says to its next call, and what its person has said no to since they wrote: each function, with a box by its key.
 fn learned(project: &Project, name: &str, answer: &str) -> Result<(Known, BTreeSet<(String, String)>), Error> {
     project.folder.reading_lock(|lock| {
         let line = lock.asset(name).and_then(|held| Some(chat::line(held, held.by_id(answer)?).0)).unwrap_or_default();
-        let known = Known(line.iter().filter(|(_, turn)| turn.asks()).skip(1).map(|(version, _)| format!("chat:{}", version.id)).collect());
+        let edits = line.iter().filter(|(_, turn)| turn.asks()).skip(1).map(|(version, _)| format!("chat:{}", version.id)).collect();
         let since = line.iter().position(|(_, turn)| turn.asks()).map_or(line.len(), |at| at + 1);
+        let mut planned: Vec<&Called> = line[..since].iter().rev().flat_map(|(_, turn)| turn.own().filter(|call| call.name == "plan_timeline" && turn.did.contains_key(&call.id))).collect();
+        planned.reverse();
+        let known = Known { edits, lengths: planned.into_iter().filter_map(|call| timeline_plan::asked_length(&given(call))).collect() };
         let refused = line[..since].iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))));
         // What they stopped is a no as well.
         let stopped = line[..since].iter().filter(|(_, turn)| !turn.asks()).flat_map(|(_, turn)| turn.stopped.iter().map(|made| ("render".to_owned(), name_key(&made.name))));
