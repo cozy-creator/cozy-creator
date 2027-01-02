@@ -124,7 +124,7 @@ use crate::exec::ggml_types::{
     GgmlGluOp, GgmlRopeMode, GgmlType,
 };
 #[cfg(feature = "cuda")]
-use crate::exec::kernels::{ggml_kernel, is_cuda_ggml_linear_kernel};
+use crate::exec::kernels::{ggml_kernel, is_cuda_ggml_linear_kernel, whole_linear_kernel};
 
 pub(crate) mod attention;
 #[cfg(feature = "cuda")]
@@ -12453,6 +12453,12 @@ impl LiveExecBackend {
                 )
                 .map(|layout| layout.total_bytes)
             }
+            ("whole_linear_workspace_bytes", OpKind::Linear { in_features, out_features, .. }) => {
+                let x = input(0, 1)?;
+                let rows = x.numel().map_err(|e| refuse(e.to_string()))? / (*in_features).max(1);
+                let plan = cuda.cublas().linear_plan_workspace_bytes(x.dtype, rows, *out_features, *in_features, cuda.cublas_workspace().bytes());
+                plan.map(|_| whole_linear_ws(x.dtype, *out_features, *in_features).iter().sum())
+            }
             (
                 "ggml_embedding_workspace_bytes",
                 OpKind::Embedding { embed_dim, .. },
@@ -13387,7 +13393,7 @@ impl LiveExecBackend {
                         && cuda.ops().has_cast_dtype()
                 }
                 "cublaslt_matmul_nvfp4" => cuda.ops().has_nvfp4(),
-                k if ggml_kernel(k).is_some() => cuda.ops().has_ggml(),
+                k if ggml_kernel(k).is_some() || whole_linear_kernel(k).is_some() => cuda.ops().has_ggml(),
                 "cuda_backend::argmax" => cuda.has_nan_safe_argmax_f32(),
                 _ => {
                     let mixed_rms_norm = graph.node(*node_id).is_some_and(|n| {
@@ -15167,6 +15173,11 @@ impl LiveExecBackend {
                     Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
                     None => None,
                 };
+                if whole_linear_kernel(kernel_id).is_some() {
+                    let ws = workspace_slice.map(|s| ptr_of(s).map(|p| (p, s.len))).transpose()?;
+                    return dispatch_cuda_whole_linear(cuda, weight, in_desc.dtype, [x_ptr, w_ptr, out_ptr], b_ptr, [rows, *out_features, *in_features], ws, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
                 if is_cuda_ggml_linear_kernel(kernel_id) {
                     let x_val = input_slices[0].0;
                     let out_val = output_slices[0].0;
@@ -24018,6 +24029,49 @@ struct GgmlLinearWsLayout {
 #[cfg(feature = "cuda")]
 fn ggml_weight_type(encoding: WeightEncoding) -> Result<GgmlType, Error> {
     GgmlType::of(encoding).ok_or_else(|| Error::Unsupported(format!("expected a ggml weight encoding, got {encoding}")))
+}
+
+/// Weights unpacked at once; they come out in 32 bits before they're narrowed.
+#[cfg(feature = "cuda")]
+const UNPACKED_AT_ONCE: usize = 1 << 24;
+
+/// Bytes for `[n, k]` weights in `dtype`, and for a stretch of them in 32 bits.
+#[cfg(feature = "cuda")]
+fn whole_linear_ws(dtype: DType, n: usize, k: usize) -> [u64; 2] {
+    let stretch = if dtype == DType::F32 { 0 } else { (n * k).min(UNPACKED_AT_ONCE) * 4 };
+    [(n * k * dtype.byte_size()).next_multiple_of(256) as u64, stretch as u64]
+}
+
+/// `out = x @ w^T` with ggml's weights unpacked to the inputs' type first, so that the inputs stay as they are.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_cuda_whole_linear(
+    cuda: &CudaEngineInner,
+    weight: &WeightRef,
+    dtype: DType,
+    [x, w, out]: [CuDevicePtr; 3],
+    bias: Option<CuDevicePtr>,
+    [rows, n, k]: [usize; 3],
+    ws: Option<(CuDevicePtr, u64)>,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), Error> {
+    let [whole, stretch] = whole_linear_ws(dtype, n, k);
+    let (ws, _) = ws.filter(|ws| ws.1 >= whole + stretch).ok_or_else(|| Error::Config(format!("'{}' needs {} B to be unpacked", weight.key, whole + stretch)))?;
+    let packed = |numbers: usize| ggml_cpu_row_bytes(weight.encoding, numbers).map_err(|e| Error::Config(e.to_string()));
+    let (ty, [_, zero], ops) = (ggml_weight_type(weight.encoding)?, cuda.one_zero(), cuda.ops());
+    for from in (0..n * k).step_by(UNPACKED_AT_ONCE) {
+        // The matrix has no gaps, so a stretch of it is one long row, the one with index 0.
+        let many = UNPACKED_AT_ONCE.min(n * k - from);
+        let (source, to) = (w + packed(from)? as u64, ws + (from * dtype.byte_size()) as u64);
+        let wide = if dtype == DType::F32 { to } else { ws + whole };
+        let (row, made) = (packed(many)?, many * 4);
+        ops.ggml_get_rows(source, ty.as_raw(), zero, wide, GgmlType::F32.as_raw(), many as i64, row, row, row, 1, 1, 1, 4, 4, 4, made, made, made, stream)?;
+        if dtype != DType::F32 {
+            let code = dtype_to_cast_code(dtype).map_err(|e| Error::Unsupported(e.to_string()))?;
+            ops.cast_dtype(wide, to, many as i64, 0, code, stream)?;
+        }
+    }
+    dispatch_cuda_linear(cuda, dtype, x, ws, bias, out, rows, n, k, stream)
 }
 
 #[cfg(feature = "cuda")]
