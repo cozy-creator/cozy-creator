@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::graph::{DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, TensorDesc, ValId};
-use super::heads::{New, fewest_rows};
+use super::heads::{New, fewest_in_a_part, fewest_rows};
 
 /// Where a value holds the picture's rows: so many numbers around them, so many rows, so many numbers in each.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,7 +101,7 @@ pub fn rows_in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
     for last in (0..graph.nodes.len()).rev() {
         if !taken.contains(&last)
             && let Some((run, within)) = old.run(last, fewest_rows())
-            && run.rows[&graph.nodes[last].outputs[0]].rows >= parts
+            && run.rows[&graph.nodes[last].outputs[0]].rows >= parts * fewest_in_a_part()
         {
             taken.extend(run.nodes.iter().copied());
             runs.push((run, within));
