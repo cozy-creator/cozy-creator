@@ -62,7 +62,7 @@ fn wrong(why: impl std::fmt::Display) -> AuthorError {
 
 /// `[1, words, 5120]`
 async fn read<'r>(req: &mut Request<'r>, text: &str) -> Result<Tensor<'r>> {
-    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_taps(Taps::layers([READ_AFTER], LayerPack::Concat)).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail);
+    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, text).with_taps(Taps::layers([READ_AFTER], LayerPack::Concat)).with_special(false, true).with_chars_alone(&caption::ALONE).with_max_tokens(MAX_WORDS).with_overflow(Overflow::Fail).with_inputs_whole();
     // On the check branch only: what the encoder reads, [words, 5120] in F32, one file after another.
     let read = req.encode_text(TEXT_ENCODER, &spec).await?.hidden;
     let kept = req.readback(&read).await?.to_f32()?;
