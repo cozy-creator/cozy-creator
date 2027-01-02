@@ -783,6 +783,8 @@ pub(crate) mod tests {
     const STREAMS: usize = 2;
     const WIDTH: usize = 8;
     const HEADS: usize = 2;
+    /// Of the gates and the other half together: what is widest in a step.
+    const UP: usize = 32 * WIDTH;
 
     /// As MAGI-2: streams that gates read and write, kinds of rows with weights of their own, Q, K and V from one layer, turns for a
     /// part of each head, a gate on what attention read, and an MLP.
@@ -811,7 +813,7 @@ pub(crate) mod tests {
                     let x = net.gated_stream_sum(streams, net.slice(said, 1, 0, STREAMS)?, 1.0)?;
                     let x = net.rms_norm_weighted(&format!("{name}_norm"), net.reshape(x, [1, rows, WIDTH])?, 1e-6)?;
                     let made = if name == "mlp" {
-                        let up = by_kind(net, x, &|net, kind, x| net.linear(&format!("up.{kind}"), x, 8 * WIDTH))?;
+                        let up = by_kind(net, x, &|net, kind, x| net.linear(&format!("up.{kind}"), x, UP))?;
                         by_kind(net, net.clamped_swiglu_packed(up, true)?, &|net, kind, x| net.linear(&format!("down.{kind}"), x, WIDTH))?
                     } else {
                         let qkv = net.linear("qkv", x, 3 * HEADS * WIDTH)?;
@@ -858,8 +860,8 @@ pub(crate) mod tests {
             put("gate", &[HEADS, WIDTH]);
             put("out", &[WIDTH, HEADS * WIDTH]);
             for kind in 0..3 {
-                put(&format!("up.{kind}"), &[8 * WIDTH, WIDTH]);
-                put(&format!("down.{kind}"), &[WIDTH, 4 * WIDTH]);
+                put(&format!("up.{kind}"), &[UP, WIDTH]);
+                put(&format!("down.{kind}"), &[WIDTH, UP / 2]);
             }
         }
         let of = |shape: &[usize], dtype| TensorDesc::contiguous(shape.to_vec(), dtype);
@@ -889,7 +891,7 @@ pub(crate) mod tests {
             assert_eq!((launched(&cut, "up."), launched(&cut, "down.")), (2 * several, 2 * several), "{parts} parts");
             assert_eq!(launched(&cut, "qkv"), 2, "what makes much of little for attention stays whole");
             assert!(result(&cut, &store) == whole, "{parts} parts");
-            let wide = cut.values.iter().filter(|value| value.desc.shape.last() == Some(&(8 * WIDTH))).map(|value| value.desc.shape[1]).max();
+            let wide = cut.values.iter().filter(|value| value.desc.shape.last() == Some(&UP)).map(|value| value.desc.shape[1]).max();
             assert!(wide <= Some(21usize.div_ceil(parts)), "{wide:?} rows of the widest values at once in {parts} parts");
         }
         assert!(rows_in_parts(&graph, 22).is_none(), "a part has a row at least");
