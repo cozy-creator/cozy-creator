@@ -30,7 +30,7 @@ strassen = { path = "../../strassen", features = ["test-hooks"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [[example]]
-name = "parts_card"
+name = "session_card"
 required-features = ["cuda"]
 
 [lints]
