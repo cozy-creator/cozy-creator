@@ -22,7 +22,7 @@ thread_local! {
     pub static CUT_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-fn fewest_rows() -> usize {
+pub(super) fn fewest_rows() -> usize {
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(rows) = CUT_FROM.get() {
         return rows;

@@ -114,7 +114,7 @@ fn main() {
         }).unwrap();
         let store = Arc::new(CheckpointWeightStore::new());
         for (seed, (key, meta)) in noted.1.borrow().iter().enumerate() {
-            let shape: Vec<usize> = meta.shape.clone();
+            let shape: Vec<usize> = meta.shape.clone().unwrap();
             let wide = if shape.len() > 1 { (*shape.last().unwrap() as f32).sqrt().recip() } else { 1.0 };
             let values = numbers(shape.iter().product(), seed as u32, wide);
             match meta.encoding {
