@@ -29,6 +29,9 @@ use super::{
 };
 use crate::runs::clip::Range;
 
+/// What the video that's edited in place is called in words, which its model has beside them: its makers call it so too.
+const EDITED_CLIP: &str = "the guide video";
+
 /// What a payload holds in place of a part of a video, until it's cut: `cut:<n>`, the `n`th of `Bound::cuts`.
 pub(crate) const CUT: &str = "cut:";
 
@@ -187,6 +190,32 @@ struct PromptBindState {
     said: Vec<String>,
     nothing: Vec<String>,
     missing_keys: BTreeSet<String>,
+    /// Its model knows pictures by their numbers (`labels::by_number`), and the words don't count them themselves: a file that's there already is that
+    /// reference, whatever it's called here.
+    by_number: bool,
+}
+
+impl PromptBindState {
+    /// The key of the reference that `one` is: itself, or the one that has its file already.
+    fn attach(&mut self, one: Value) -> String {
+        let key = one["key"].as_str().unwrap_or_default().to_owned();
+        let held = labels::same_as(&self.references, &one, &str::to_owned).filter(|_| self.by_number);
+        let idx = held.unwrap_or(self.references.len());
+        match held {
+            Some(idx) => labels::joins(&mut self.references[idx], &one),
+            None => self.references.push(one),
+        }
+        self.keys.insert(key, idx);
+        self.references[idx]["key"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// What a rewrite calls the reference that `id` names.
+    fn attached(&self, id: &str) -> Option<&str> {
+        let key = canonical_media_key(id);
+        let (_, &idx) = self.keys.iter().find(|(held, _)| canonical_media_key(held) == key)?;
+        let one = self.references.get(idx)?;
+        one["metadata"]["semantic_id"].as_str().or(one["key"].as_str())
+    }
 }
 
 struct Binder<'a> {
@@ -878,6 +907,17 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
             Type::Prompt(spec) => Some(spec),
             _ => None,
         });
+    // What a file goes by where it's sent once (`PromptBindState::attach`): the rewriter's list has it by that name alone.
+    let mut names: HashMap<(String, String), String> = HashMap::new();
+    let part = |mention: &graph::Mention| format!("{:?}", mention.span);
+    let once = prompt_spec.is_some_and(|spec| labels::by_number(spec) && !labels::counts(spec, &expanded));
+    for mention in mentions(&expanded).into_iter().filter(|_| once).filter_map(|inner| binder.mention_of(inner)) {
+        let Some(asset) = binder.box_of(&mention).map(|j| &call.doc.assets[j]).filter(|asset| asset.character().is_some()) else { continue };
+        let Ok(take) = asset.character_reference(&mention, call.lock) else { continue };
+        let group = character::group_of(&asset.name, &mention, take.look);
+        names.entry((take.face.clone(), part(&mention))).or_insert_with(|| format!("{group}.face"));
+        if let Some(body) = &take.body { names.entry((body.clone(), part(&mention))).or_insert_with(|| format!("{group}.body")); }
+    }
     let tokens = tokenize_prompt_mentions(&expanded, &mut |inner| {
         if binder.tag(inner) {
             return PromptAction::Keep;
@@ -910,6 +950,9 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
         {
             return PromptAction::Strip;
         }
+        if binder.is_edited_clip(&mention) {
+            return PromptAction::Words(EDITED_CLIP.to_owned());
+        }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
             if binder.declared_slot(&slot_key).is_some() || binder.picks_up(&slot_key) {
@@ -921,6 +964,12 @@ pub(crate) fn semantic_human_prompt(call: &Call<'_>) -> Option<String> {
                 return PromptAction::Keep;
             }
             return PromptAction::Strip;
+        }
+        if once && (mention.role.is_reference() || mention.is_edit()) && let Some(named) = binder.found(&mention).flatten().filter(|named| named.kind != TEXT) {
+            let name = names.entry((named.file.clone(), part(&mention))).or_insert_with(|| named.key.clone());
+            if canonical_media_key(name) != canonical_media_key(&named.key) {
+                return PromptAction::Words(format!("<{}{name}>", mention.written_prefix()));
+            }
         }
         if name_key(mention.name) == SELF
             && let Some(j) = binder.box_of(&mention)
@@ -1154,7 +1203,7 @@ impl<'a> Binder<'a> {
                 continue;
             }
             let Some(mention) = self.mention_of(inner) else { continue };
-            // An additional plain reference to the same plate remains a reference.
+            // The video that's edited isn't a reference too (`is_edited_clip`).
             if mention.is_edit() && !self.text_box(&mention)
                 && let Some(kind) = self.kind_of(&mention)
                 && !(kind == "video" && self.video_plate().is_some())
@@ -1352,6 +1401,42 @@ impl<'a> Binder<'a> {
         Some(format!("{} is {}, and {} takes only {only}{here}", graph::strip_role(inner).1, a(kind), self.call.title))
     }
 
+    /// The video that's edited in place, as its field or the words' mark names it, whatever stands before or after.
+    fn edited_clip(&self) -> Option<Cow<'a, str>> {
+        let plate = self.video_plate()?;
+        let own = |inner: &&str| {
+            self.mention_of(inner).is_some_and(|mention| {
+                let marks = mention.is_edit() || matches!(mention.role, MentionRole::Slot(raw) if graph::slot_field_key(raw) == plate);
+                marks && self.kind_of(&mention).as_deref() == Some("video")
+            })
+        };
+        if let Some(held) = self.call.fields.get(plate).and_then(Value::as_str).and_then(|held| mentions(held).into_iter().next()) {
+            return Some(Cow::Borrowed(held));
+        }
+        self.call.callable.request.fields.iter().filter(|field| matches!(field.ty.plain(), Type::Prompt(_))).find_map(|field| {
+            let text = self.call.doc.expand_text_mentions(self.call.fields.get(&field.name)?.as_str()?, self.call.reserved);
+            mentions(&text).into_iter().find(own).map(|inner| Cow::Owned(inner.to_owned()))
+        })
+    }
+
+    /// Whether `mention` names the video that's edited in place once more, all of what's edited: its model has it already, as its makers ask for it,
+    /// and isn't given it again as a reference (cl-1965). Another part of it is another video.
+    fn is_edited_clip(&self, mention: &graph::Mention) -> bool {
+        if !mention.role.is_reference() {
+            return false;
+        }
+        let file = |mention: &graph::Mention| self.found(&graph::Mention { span: None, ..*mention }).flatten().map(|named| named.file);
+        // A file put into the field as it is.
+        let given = self.video_plate().and_then(|plate| self.call.fields.get(plate)?.as_str()).map(str::trim).filter(|plate| plate.starts_with("sha256:"));
+        if let Some(given) = given {
+            return mention.span.is_none() && file(mention).is_some_and(|file| file == given);
+        }
+        let Some(clip) = self.edited_clip() else { return false };
+        let Some(clip) = self.mention_of(&clip) else { return false };
+        let same = self.canonical_target_key(&graph::Mention { role: mention.role, ..clip }) == self.canonical_target_key(mention);
+        same || clip.span == mention.span && file(&clip).is_some_and(|clip| file(mention) == Some(clip))
+    }
+
     /// Whether a field of its own holds `mention`'s box, as an upscale's holds the clip it works on: in words that take no file it's a name then.
     fn in_a_field(&self, mention: &graph::Mention) -> bool {
         let Some(j) = self.box_of(mention) else { return false };
@@ -1438,6 +1523,7 @@ impl<'a> Binder<'a> {
             (Type::Prompt(spec), Value::Object(_)) => {
                 let mut whole = value.clone();
                 labels::respell(&mut whole);
+                labels::attach_once(spec, &mut whole, &str::to_owned);
                 if !spec.labels.is_empty() {
                     for inner in labels::label(spec, &self.call.callable.request, &self.request(), &mut whole) {
                         graph::mention(&inner).iter().for_each(|mention| self.record_edit_target(mention, &inner));
@@ -1835,6 +1921,10 @@ impl<'a> Binder<'a> {
             }
             return PromptAction::Keep;
         }
+        if self.is_edited_clip(&mention) {
+            self.found(&mention).flatten().iter().for_each(|named| self.record_inline(named));
+            return PromptAction::Words(EDITED_CLIP.to_owned());
+        }
         if mention.is_edit() && kind == TEXT {
             if !self.text_edits.iter().any(|held| held == inner) {
                 self.text_edits.push(inner.to_owned());
@@ -1916,16 +2006,15 @@ impl<'a> Binder<'a> {
             return PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()));
         }
         self.record_inline(&named);
-        match state.keys.get(&named.key).copied() {
+        let key = match state.keys.get(&named.key).copied() {
             Some(idx) => {
                 if is_edited {
                     state.references[idx]["role"] = json!("edit");
                     state.references[idx]["file"] = json!(named.file);
                 }
+                state.references[idx]["key"].as_str().unwrap_or(&named.key).to_owned()
             }
             None => {
-                let idx = state.references.len();
-                state.keys.insert(named.key.clone(), idx);
                 // H3 finds a picture by the name in its words, and a part of a take isn't found by its box's alone.
                 state.names.insert(named.key.clone(), if mention.part.is_some() { mention.spelled(mention.name) } else { mention.name.to_owned() });
                 let mut reference = json!({
@@ -1941,10 +2030,10 @@ impl<'a> Binder<'a> {
                 if !named.metadata.is_empty() {
                     reference["metadata"] = Value::Object(named.metadata.clone());
                 }
-                state.references.push(reference);
+                state.attach(reference)
             }
-        }
-        PromptAction::BoundRef { key: named.key }
+        };
+        PromptAction::BoundRef { key }
     }
 
     /// Whether a person named more than `spec` takes, which is refused. A run's own files are, as they're bound (`inline_overflow`).
@@ -1989,6 +2078,8 @@ impl<'a> Binder<'a> {
             said: vec![],
             nothing: vec![],
             missing_keys: BTreeSet::new(),
+            // By the person's own words: a rewrite counts a list that has each file once.
+            by_number: labels::by_number(spec) && !labels::counts(spec, carried.unwrap_or(text)),
         };
         let is_primary = primary_prompt_field(self.call.callable) == Some(at);
         let form = prompt_form_for_package(self.call.package);
@@ -2010,13 +2101,10 @@ impl<'a> Binder<'a> {
             let has_selection = ep.is_some_and(|e| {
                 !e.selected_references.is_empty() || !e.omitted_references.is_empty()
             });
-            let plan_refs = has_selection.then(|| {
-                ep.expect("checked above")
-                    .selected_references
-                    .iter()
-                    .map(|id| SelectedRef::new(id.clone()))
-                    .collect::<Vec<_>>()
-            });
+            // A rewrite kept from before may have chosen the edited video as a reference too.
+            let chosen: Vec<&String> = ep.into_iter().flat_map(|ep| &ep.selected_references)
+                .filter(|id| !self.mention_of(id).is_some_and(|mention| self.is_edited_clip(&mention))).collect();
+            let plan_refs = has_selection.then(|| chosen.iter().map(|id| SelectedRef::new(state.attached(id).unwrap_or(id))).collect::<Vec<_>>());
 
             // Strip any missing/deleted mentions recorded from Original AND normalize author
             // aliases (e.g. dotted-box `<hero.v1>` -> `<hero_v1>`, `<self.1>` -> `<Shot.1>`)
@@ -2031,6 +2119,9 @@ impl<'a> Binder<'a> {
                     let Some(mention) = self.mention_of(inner) else {
                         return PromptAction::Keep;
                     };
+                    if self.is_edited_clip(&mention) {
+                        return PromptAction::Words(EDITED_CLIP.to_owned());
+                    }
                     let resolved_name = self
                         .box_of(&mention)
                         .map_or(mention.name, |j| self.call.doc.assets[j].name.as_str());
@@ -2042,7 +2133,7 @@ impl<'a> Binder<'a> {
                     {
                         return PromptAction::Strip;
                     }
-                    if let Some(found) = state.keys.keys().find(|k| canonical_media_key(k) == key) {
+                    if let Some(found) = state.attached(&key) {
                         let canonical = format!("<{}{found}>", mention.written_prefix());
                         if canonical != format!("<{inner}>") {
                             return PromptAction::Words(canonical);
@@ -2084,12 +2175,13 @@ impl<'a> Binder<'a> {
             };
             bundle.lock_required_single_reference();
             // What it chose and can't be found is never left out: the person sees which, and nothing is sent.
-            let lost = ep.into_iter().flat_map(|ep| &ep.selected_references)
+            let lost = chosen.into_iter()
+                .map(|id| state.attached(id).unwrap_or(id))
                 .find(|id| bundle.find_asset(id).is_none() && bundle.group_assets(id).is_empty() && !bundle.has_slot_only_asset(id));
             if let Some(id) = lost {
                 let why = format!("The enhanced prompt uses {id}, which your own prompt doesn't mention. Press Refresh at the enhanced prompt.");
                 self.lost_choice = true;
-                self.broken.push(Broken { mention: id.clone(), why, empty: None });
+                self.broken.push(Broken { mention: id.to_owned(), why, empty: None });
                 return Value::Null;
             }
             let plan = InvocationPlan {
@@ -3291,7 +3383,7 @@ mod tests {
     fn bind(call: &Call) -> Result<Bound, Error> {
         let bound = super::bind(call)?;
         let mut again = bound.payload.clone();
-        needs::labels::settle(&call.callable.request, &mut again);
+        needs::labels::settle(&call.callable.request, &mut again, &str::to_owned);
         assert_eq!(again, bound.payload);
         Ok(bound)
     }
@@ -3617,10 +3709,11 @@ mod tests {
         for c in 'a'..='f' {
             lock.files.insert(hash(c), folder::File { sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default() });
         }
-        let names = ["mara", "ashlyn", "elena", "kenji", "photo", "Kitchen"];
+        // The last has mara's picture.
+        let names = ["mara", "ashlyn", "elena", "kenji", "photo", "Kitchen", "mara_copy"];
         let boxed = |name: &&str| Boxed { name: (*name).into(), id: format!("{name}-id"), at: None, fields: vec![("node_kind".into(), json!("image"))] };
         let doc = Doc::of(&Folder::at(dir.path()), &Written { head: vec![], boxes: names.iter().map(boxed).collect() }, &lock).unwrap();
-        let stand: Vec<_> = ('a'..='f').map(|c| Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash(c))])), ..Default::default() }).collect();
+        let stand: Vec<_> = ('a'..='f').chain(['a']).map(|c| Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash(c))])), ..Default::default() }).collect();
         for (model, function, label) in [("flux.3-klein", "image", "image N"), ("qwen-image-2", "image", "<imageN>"), ("ideogram-4-6", "image", "image N"), ("minimax-h3-image", "generate", "<Picture N>"), ("p-h3-image", "generate", "<Picture N>")] {
             let builtin = api::builtins::find(model).unwrap();
             let interface = builtin.interface();
@@ -3654,7 +3747,87 @@ mod tests {
             let (text, files) = sent("Put <mara> in <edit:Kitchen>.", "Place the woman in <mara> at the stove of <Kitchen>.");
             let [first, second] = ["1", "2"].map(|n| label.replace('N', n));
             assert_eq!((text, files), (format!("Place the woman in {second} at the stove of {first}."), vec![hash('f'), hash('a')]), "{model}");
+            // One file is sent once, however many boxes have it (Paul, 2027-01-01).
+            // The last is a maker's own rewriter's, which writes the numbers of the list it was given.
+            for full in ["", "Put <mara> beside <mara_copy> in <Kitchen>.", &format!("Put {second} beside {second} in {first}.")] {
+                let (text, files) = sent("Put <mara> beside <mara_copy> in <edit:Kitchen>.", full);
+                assert_eq!((text, files), (format!("Put {second} beside {second} in {first}."), vec![hash('f'), hash('a')]), "{model} {full}");
+            }
         }
+    }
+
+    /// A Character's own sheet, named as a picture too, is that sheet and goes once, whichever comes first. Two names of one file are one picture to
+    /// Orbit as well, which takes no second.
+    #[test]
+    fn a_characters_own_sheet_and_a_copy_go_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in 'a'..='c' {
+            lock.files.insert(hash(c), folder::File { sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default() });
+        }
+        let boxed = |name: &str, character: Option<Value>| Boxed {
+            name: name.into(), id: format!("{name}-id"), at: None,
+            fields: [("node_kind".into(), json!("image"))].into_iter().chain(character.map(|held| ("character".into(), held))).collect(),
+        };
+        let looks = json!({"raws": [], "looks": [{"id": "default", "name": "Default", "approved": "first",
+            "takes": [{"id": "first", "face": hash('a'), "body": hash('b'), "description": "distinct coat"}]}]});
+        let written = Written { head: vec![], boxes: vec![boxed("Alice", Some(looks)), boxed("portrait", None), boxed("hero", None), boxed("hero_copy", None)] };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let picture = |c| Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash(c))])), ..Default::default() };
+        let stand = vec![Standing::default(), picture('a'), picture('c'), picture('c')];
+        let sent = |model: &str, function: &str, prompt: &str| {
+            let builtin = api::builtins::find(model).unwrap();
+            let interface = builtin.interface();
+            let callable = interface.callables.iter().find(|callable| callable.name == function).unwrap();
+            let fields = Map::from_iter([("prompt".to_owned(), json!(prompt))]);
+            let bound = bind(&Call {
+                name: "shot", tool: model, package: builtin.package, title: builtin.spec.title, callable, fields: &fields, reserved: &[], doc: &doc, own: None, lock: &lock,
+                stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
+            }).unwrap();
+            let prompt = &bound.payload["prompt"];
+            let mut files: Vec<String> = prompt["references"].as_array().unwrap().iter().map(|held| held["file"].as_str().unwrap().to_owned()).collect();
+            files.sort();
+            (prompt["text"].as_str().unwrap().to_owned(), files)
+        };
+        // The rewriter reads only names that its list has.
+        for (prompt, told) in [("<hero> beside <hero_copy>", "<hero> beside <hero>"), ("As in <portrait>, <Alice> smiles.", "As in <Alice.face>, <Alice> smiles.")] {
+            let builtin = api::builtins::find("qwen-image-2").unwrap();
+            let interface = builtin.interface();
+            let callable = interface.callables.iter().find(|callable| callable.name == "image").unwrap();
+            let fields = Map::from_iter([("prompt".to_owned(), json!(prompt))]);
+            let (bundle, _) = crate::enhance::compile_project_bundle(&Call {
+                name: "shot", tool: "qwen-image-2", package: builtin.package, title: builtin.spec.title, callable, fields: &fields, reserved: &[], doc: &doc, own: None, lock: &lock,
+                stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
+            }, &[]).unwrap().unwrap();
+            assert_eq!(bundle.human_prompt, told);
+            for name in mentions(told) {
+                assert!(bundle.find_asset(name).is_some() || !bundle.group_assets(name).is_empty(), "{name}: {:?}", bundle.selectable_asset_ids());
+            }
+        }
+        for (model, label) in [("qwen-image-2", "<image1>"), ("flux.3-klein", "image 1")] {
+            for prompt in ["<Alice> smiles as in <portrait>.", "As in <portrait>, <Alice> smiles."] {
+                let (text, files) = sent(model, "image", prompt);
+                assert_eq!(files, [hash('a'), hash('b')], "{model} {text}");
+                assert!(text.contains(&format!("facial features from {label}")) && text.to_lowercase().contains(&format!("as in {label}")), "{model} {text}");
+            }
+        }
+        assert_eq!(sent("orbit", "orbit", "<hero>, and <hero_copy>").1, [hash('c')]);
+        // A prompt that brings its own files, as from the command line.
+        let klein = api::builtins::find("flux.3-klein").unwrap();
+        let interface = klein.interface();
+        let callable = interface.callables.iter().find(|callable| callable.name == "image").unwrap();
+        let own = |key: &str, c: char| json!({"key": key, "type": "image", "file": hash(c)});
+        let fields = Map::from_iter([("prompt".to_owned(), json!({"text": "<her> in the coat of <look>, by <sea>.", "references": [own("her", 'a'), own("look", 'a'), own("sea", 'b')]}))]);
+        let bound = bind(&Call {
+            name: "flux.3-klein/image", tool: "flux.3-klein/image", package: klein.package, title: klein.spec.title, callable, fields: &fields, reserved: &[], doc: &doc, own: None, lock: &lock,
+            stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
+        }).unwrap();
+        assert_eq!(bound.payload["prompt"]["text"], "image 1 in the coat of image 1, by image 2.");
+        assert_eq!(bound.payload["prompt"]["references"].as_array().unwrap().len(), 2);
+        // Who counts the pictures themselves counts each name.
+        let (text, files) = sent("flux.3-klein", "image", "<hero>, <hero_copy> and <portrait>. The coat is from image 3.");
+        assert_eq!((text.as_str(), files.len()), ("image 1, image 2 and image 3. The coat is from image 3.", 3));
     }
 
     /// Orbit turns around one picture. A Character is two, so it's refused with the reason, not turned around as its face sheet alone. A second
@@ -4996,7 +5169,13 @@ mod tests {
         assert!(serde_json::to_string(&missing).unwrap().contains("<Edit:Video1>"));
         let both = edited("<Edit:clip> Keep the camera of <clip>.", Some("<clip>")).unwrap();
         assert_eq!(both.payload["plate"], json!(clip_orig));
-        assert_eq!(both.payload["prompt"]["references"][0]["role"], "reference");
+        // Its model gets the video that's edited once, wherever the words name it again. Another part of it is another video.
+        let told = |bound: &Bound| (bound.payload["prompt"]["text"].as_str().unwrap().to_owned(), bound.payload["prompt"]["references"].as_array().map_or(0, Vec::len));
+        assert_eq!(told(&both), ("Keep the camera of the guide video.".to_owned(), 0));
+        for (text, field) in [("In <clip> it rains. <Edit:clip>", None), ("In <clip> it rains.", Some("<clip>")), ("In <Clip> it rains.", Some("<clip>"))] {
+            assert_eq!(told(&edited(text, field).unwrap()), ("In the guide video it rains.".to_owned(), 0), "{text}");
+        }
+        assert_eq!(told(&edited("<Edit:clip> The light of <clip:0-24>.", None).unwrap()).1, 1);
         let same_video = Map::from_iter([("prompt".to_owned(), json!("<Edit:clip> Change the light."))]);
         let generated = bind(&h3_call!(&same_video)).unwrap();
         assert!(!generated.payload.contains_key("plate"));
@@ -7775,6 +7954,18 @@ mod tests {
             1,
             "sole required swap donor must not be dropped"
         );
+        // One kept from before, which has the edited clip as a reference too, sends it once.
+        let mut twice = single_fields.clone();
+        twice.insert("prompt".into(), json!("<Edit:Clip> Replace the dancer of <Clip> with <Donor>"));
+        let kept = EnhancedPrompt {
+            prompt: Some("subject_definitions:\n- <Donor>: dancer\ndetailed_description:\n[Shot 1] <Donor> dances in <Clip>.".into()),
+            selected_references: vec!["Donor".into(), "Clip".into()],
+            omitted_references: vec![],
+            ..Default::default()
+        };
+        let sent = bind(&Call { fields: &twice, enhanced: Some(&kept), ..single_call }).unwrap().payload;
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1, "{sent:?}");
+        assert!(sent["prompt"]["text"].as_str().unwrap().contains("dances in the guide video."), "{sent:?}");
 
         // 2. Multi-sheet character on `character_swap`: omitting ALL sheets (`[]`) is refused
         //    cleanly with `reference_required` before starting a run!

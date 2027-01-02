@@ -172,6 +172,8 @@ pub(super) fn snapshot(
                 resolve_raw(written, lock, name, raw, pin)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // One photo chosen twice shows nothing more.
+        let images = images.iter().enumerate().filter(|(at, photo)| !images[..*at].contains(photo)).map(|(_, photo)| photo.clone()).collect::<Vec<_>>();
         fields.push(("tool".into(), json!("_/character/prepare")));
         fields.push(("images".into(), json!(images)));
     } else {

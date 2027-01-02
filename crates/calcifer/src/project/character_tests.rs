@@ -423,8 +423,9 @@ async fn character_unpinned_raw_resolves_live_selected_take_and_pinned_stays_loc
         "rawPins": [null],
         "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
     });
+    // One photo by both its names.
     let pinless_char = json!({
-        "raws": ["<Performer>"],
+        "raws": ["<Performer>", "<Performer.1>"],
         "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]
     });
     let pinned_char = json!({

@@ -933,17 +933,24 @@ test("a picture's Focus: nothing lies over anything, a take has its signs, and a
     const signs = focus.getByRole("toolbar", { name: "What to do with take 1" })
     const apart = async (size: { width: number; height: number }) => {
       await page.setViewportSize(size)
-      await page.waitForTimeout(400)
-      const over = await focus.evaluate((held) => {
-        const rects = [".focus-heading", ".focus-references", ".focus-frame", ".focus-below", ".here-side", ".assistant[data-open]"].flatMap((name) => {
-          const rect = (held.querySelector(name) ?? document.querySelector(name))?.getBoundingClientRect()
-          return rect?.width && rect.height ? [{ name, rect }] : []
+      let was = ""
+      // What has a new place is seen going there, from when the next frame is drawn, which a busy computer may let wait: looked at until nothing moves any more.
+      await expect.poll(async () => {
+        const { over, stands } = await focus.evaluate(async (held) => {
+          await new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn)))
+          const rects = [".focus-heading", ".focus-references", ".focus-frame", ".focus-below", ".here-side", ".assistant[data-open]"].flatMap((name) => {
+            const rect = (held.querySelector(name) ?? document.querySelector(name))?.getBoundingClientRect()
+            return rect?.width && rect.height ? [{ name, rect }] : []
+          })
+          const wide = [...held.querySelectorAll(".fs-row")].filter((row) => row.lastElementChild!.getBoundingClientRect().right > row.getBoundingClientRect().right + 1).map((row) => `${row.textContent} leaves its row`)
+          const out = rects.filter(({ rect }) => rect.right > innerWidth || rect.bottom > innerHeight).map(({ name }) => `${name} leaves the window`)
+          const over = [...wide, ...out, ...rects.flatMap((a, i) => rects.slice(i + 1).filter((b) => Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left) > 6 && Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top) > 1).map((b) => `${a.name} over ${b.name}`))]
+          return { over, stands: JSON.stringify(rects) }
         })
-        const wide = [...held.querySelectorAll(".fs-row")].filter((row) => row.lastElementChild!.getBoundingClientRect().right > row.getBoundingClientRect().right + 1).map((row) => `${row.textContent} leaves its row`)
-        const out = rects.filter(({ rect }) => rect.right > innerWidth || rect.bottom > innerHeight).map(({ name }) => `${name} leaves the window`)
-        return [...wide, ...out, ...rects.flatMap((a, i) => rects.slice(i + 1).filter((b) => Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left) > 6 && Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top) > 1).map((b) => `${a.name} over ${b.name}`))]
-      })
-      expect(over, `${size.width} x ${size.height}`).toEqual([])
+        const moves = stands !== was
+        was = stands
+        return moves ? ["it moves", ...over] : over
+      }, { message: `${size.width} x ${size.height}`, intervals: [150] }).toEqual([])
     }
     await focus.locator('.take[data-take="1"]').click()
     await page.mouse.move(5, 400)
