@@ -33,10 +33,7 @@ async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<V
     let Plan { clip, seed } = *plan;
     req.set_output_meta("prompt", serde_json::json!(input.prompt.text.trim()));
     req.stage("reading the prompt");
-    let text = caption::markdown(&input.prompt.text);
-    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, &text).with_before(&BEFORE).with_taps(Taps::layers([READ_AFTER], LayerPack::Concat)).with_special(false, true);
-    let spec = spec.with_max_tokens(TOKENS_BEFORE + MAX_WORDS).with_overflow(Overflow::Fail).with_inputs_whole();
-    let words = req.encode_text(TEXT_ENCODER, &spec).await?.hidden;
+    let words = words(req, &input.prompt.text).await?;
     req.stage("denoising");
     let made = denoised(req, clip, words, seed).await?;
     req.stage("decoding");
@@ -44,6 +41,13 @@ async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<V
     let sound = with_each_other(req, sound).await?;
     let sound = heard(req, clip, sound, sound::FLAGSHIP).await?;
     shown(req, clip, picture, &sound, seed).await
+}
+
+/// `[1, words, 5120]`
+pub async fn words<'r>(req: &mut Request<'r>, prompt: &str) -> Result<Tensor<'r>> {
+    let text = caption::markdown(prompt);
+    let spec = TextEncode::raw(&qwen_lm::qwen3_5::MODEL, &text).with_before(&BEFORE).with_taps(Taps::layers([READ_AFTER], LayerPack::Concat)).with_special(false, true);
+    Ok(req.encode_text(TEXT_ENCODER, &spec.with_max_tokens(TOKENS_BEFORE + MAX_WORDS).with_overflow(Overflow::Fail).with_inputs_whole()).await?.hidden)
 }
 
 /// How much noise is left before each step and after the last.

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod caption;
-mod config;
+pub mod config;
 mod flagship;
 mod generate;
 pub mod model;
@@ -13,5 +13,5 @@ pub mod positions;
 pub mod sound;
 
 pub use config::{Experts, TransformerConfig};
-pub use flagship::{BEFORE, denoised};
+pub use flagship::{BEFORE, denoised, words};
 pub use package::{of_flagship, package};

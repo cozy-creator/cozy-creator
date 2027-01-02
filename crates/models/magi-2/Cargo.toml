@@ -26,5 +26,12 @@ strassen-media.workspace = true
 strassen-model.workspace = true
 tensorfs = { workspace = true, default-features = false }
 
+[dev-dependencies]
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[[example]]
+name = "film_check"
+required-features = ["cuda"]
+
 [lints]
 workspace = true

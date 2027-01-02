@@ -33,3 +33,13 @@ jobs:
           MAGI2_FLAGSHIP_UPSTREAM=/tmp/up /tmp/v/bin/python yard/toy.py /tmp/t | tail -2; mkdir -p /tmp/m/transformer /tmp/m/audio_vae; cp /tmp/t/weights/model.safetensors /tmp/m/transformer/; cp /tmp/yard/ear/model.safetensors /tmp/m/audio_vae/; echo '{"_class_name": "Magi2Pipeline", "transformer": ["magi_2", "Transformer"], "audio_vae": ["magi_2", "AudioVAE"]}' > /tmp/m/model_index.json
           export HOME=/tmp/h; mkdir -p /tmp/h; target/release/tfs import /tmp/m --name local/toy 2>&1 | tail -6; target/release/tfs inspect local/toy 2>&1 | head -40
           target/release/examples/yard /tmp/yard /tmp/qwen "$(dirname "$(find /tmp/h -type d -name refs | head -1)")" local/toy /tmp/t/steps.safetensors
+  program:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { cache-on-failure: true }
+      - run: cargo build --release -p magi-2 -p strassen-kernels --features magi-2/cuda,strassen-kernels/dev-unpinned-kernels --example film_check && cargo build --release -p tensorfs-tools --bin tfs && mkdir -p out && cp target/release/examples/film_check target/release/tfs out/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: film-check, path: out }
