@@ -14,10 +14,11 @@ use strassen_model::{
 use tensorfs::format::{COZY_ARCH_MAGI_2_DIT, COZY_ARCH_MAGI_2_PREVIEW_DIT, Component};
 
 use crate::config::TransformerConfig;
+use crate::flagship;
 use crate::generate::{FPS, GENERATE_REGISTRATION, STEPS};
 use crate::picture::{DecoderConfig, FRAMES, PIXELS};
 use crate::positions::Rows;
-use crate::{flagship, sound};
+use crate::sound;
 
 pub(crate) const TRANSFORMER: &str = "transformer";
 pub(crate) const TEXT_ENCODER: &str = "text_encoder";
@@ -133,7 +134,7 @@ pub fn package() -> TypedEntrypointPackage {
         .with_mount_plan(|weights, _| Ok(mount_plan(weights, COZY_ARCH_MAGI_2_PREVIEW_DIT, "cozy.stable_audio_open.decoder/1")))
 }
 
-pub fn flagship() -> TypedEntrypointPackage {
+pub fn of_flagship() -> TypedEntrypointPackage {
     qwen_lm::register_global_architectures();
     TypedEntrypointPackage::new(&magi_2::SPEC)
         .with_entrypoint(&flagship::GENERATE_REGISTRATION, prepare_flagship)
