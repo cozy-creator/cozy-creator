@@ -1,0 +1,26 @@
+name: cr-805-blocks
+# Lives on this check branch only: the maker's text encoder with the real 27B over whole captions, in 32 bits, in 16, and with 8-bit weights.
+on:
+  push:
+    branches: [check/cr-805-blocks]
+permissions:
+  contents: read
+jobs:
+  blocks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: { how: ["32", "16", "8", "8-16"] }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: |
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$HOME/bin sh > /dev/null 2>&1; export PATH=$HOME/bin:$PATH
+          uv venv -q --python 3.12 /tmp/v && uv pip install -q --python /tmp/v/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu && uv pip install -q --python /tmp/v/bin/python numpy safetensors transformers tokenizers accelerate
+          set -e; git clone -q https://github.com/SandAI-org/MAGI-2-preview /tmp/up && git -C /tmp/up checkout -q f68a0f9; mkdir -p /tmp/q; H=https://huggingface.co M=sand-ai/MAGI-2-preview; free -g | head -2; df -h / | tail -1
+          for f in $(curl -s "$H/api/models/$M/tree/main/text_encoder" | grep -oE '"path":"text_encoder/[^"]+\.(safetensors|json|txt)"' | cut -d'"' -f4); do [ -s /tmp/q/${f#*/} ] || echo "$H/$M/resolve/main/$f /tmp/q/${f#*/}"; done | xargs -P 4 -L 1 sh -c 'curl -fsSL --retry 5 -o "$1" "$0"'; ls -la /tmp/q; df -h / | tail -1
+      - run: /tmp/v/bin/python toy/blocks.py /tmp/up /tmp/q "/tmp/o/${{ matrix.how }}" "${{ matrix.how }}" toy/captions/dancers.json toy/captions/cliff.json; ls -la /tmp/o/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: "last-${{ matrix.how }}", path: "/tmp/o/${{ matrix.how }}/?.npy" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: "blocks-${{ matrix.how }}", path: "/tmp/o/${{ matrix.how }}/*-blocks.npy", retention-days: 7 }
