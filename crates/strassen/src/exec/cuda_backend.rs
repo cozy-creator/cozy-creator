@@ -12456,8 +12456,8 @@ impl LiveExecBackend {
             ("whole_linear_workspace_bytes", OpKind::Linear { in_features, out_features, .. }) => {
                 let x = input(0, 1)?;
                 let rows = x.numel().map_err(|e| refuse(e.to_string()))? / (*in_features).max(1);
-                cuda.cublas().linear_plan_workspace_bytes(x.dtype, rows, *out_features, *in_features, cuda.cublas_workspace().bytes())?;
-                Ok(whole_linear_ws(x.dtype, *out_features, *in_features).iter().sum())
+                let plan = cuda.cublas().linear_plan_workspace_bytes(x.dtype, rows, *out_features, *in_features, cuda.cublas_workspace().bytes());
+                plan.map(|_| whole_linear_ws(x.dtype, *out_features, *in_features).iter().sum())
             }
             (
                 "ggml_embedding_workspace_bytes",
