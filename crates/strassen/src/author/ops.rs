@@ -407,8 +407,7 @@ pub enum Approx {
     },
     /// Dense INT8 MMA attention (`attention_int8_mma`, BF16 activations/output).
     Int8Dense,
-    /// NVIDIA Sol 64×64 dynamic block-sparse INT8 attention (`block_sparse_attention_int8_mma`). A [`Bias::Key`] counts only for keys
-    /// that are exact, so every key that has one belongs among the `sink_tokens`.
+    /// NVIDIA Sol 64×64 dynamic block-sparse INT8 attention (`block_sparse_attention_int8_mma`).
     SolBlockSparse {
         sink_tokens: usize,
         sink_q_tokens: Option<usize>,
@@ -449,8 +448,8 @@ impl Approx {
         }
     }
 
-    /// With up to `extra` single keys outside the chosen blocks exact as well, those that score highest for the block of queries:
-    /// a multiple of 64 up to 256.
+    /// With up to `extra` single keys outside the chosen blocks exact as well, a multiple of 64 up to 256. Two neighbouring blocks of
+    /// queries share them: those that score highest for the mean of both.
     #[must_use]
     pub const fn with_extra_tokens(self, extra: usize) -> Self {
         match self {
@@ -955,12 +954,25 @@ impl<'g> Ops<'g> {
     ///   inheriting only source 0's length or clamping unpartitioned K/V to `q`'s length).
     /// - Enforces segment masks (`Causal`, `Block`, `Dense`, `Isolated`), `Causal::Block(n)`,
     ///   dynamic runtime `key_len`, and additive `Bias::Key` / `Bias::Segment` on both CPU and CUDA.
+    /// - Refuses `Bias::Key` with [`Approx::SolBlockSparse`]: a key in a block that isn't exact would lose its bias.
+    ///   [`Self::attention_with_sinks`] is the way to have both.
     pub fn attention(
         &self,
         q: Value<'g>,
         kv: &[(Value<'g>, Value<'g>)],
         p: &Attn<'g>,
     ) -> AuthorResult<Value<'g>> {
+        if let (Some(Bias::Key(_)), Approx::SolBlockSparse { .. }) = (p.bias, p.approx) {
+            return Err(AuthorError::Unsupported {
+                op: "attention".into(),
+                detail: "sparse attention drops a key's bias where the key isn't exact; attention_with_sinks keeps its biases on exact keys".into(),
+            });
+        }
+        self.attend(q, kv, p)
+    }
+
+    /// [`Self::attention`] for callers who know that every key with a bias is exact.
+    fn attend(&self, q: Value<'g>, kv: &[(Value<'g>, Value<'g>)], p: &Attn<'g>) -> AuthorResult<Value<'g>> {
         if kv.is_empty() {
             return Err(AuthorError::InvalidOp {
                 op: "attention".into(),
@@ -1264,12 +1276,13 @@ impl<'g> Ops<'g> {
         let kv = (self.pad(k, &empty)?, self.pad(v, &empty)?);
         let approx = match p.approx {
             Approx::SolBlockSparse { sink_tokens, sink_q_tokens, tau_bits, extra_tokens, exact_at_end } => {
-                let sink_q_tokens = Some(sink_q_tokens.unwrap_or(sink_tokens));
+                // In front, the count for the queries follows from the keys before them, the empty ones and cached ones alike.
+                let sink_q_tokens = sink_q_tokens.or(exact_at_end.then_some(sink_tokens));
                 Approx::SolBlockSparse { sink_tokens: PLACES + sink_tokens, sink_q_tokens, tau_bits, extra_tokens, exact_at_end }
             }
             other => other,
         };
-        self.attention(q, &[kv], &Attn { bias: Some(Bias::Key(bias)), approx, ..*p })
+        self.attend(q, &[kv], &Attn { bias: Some(Bias::Key(bias)), approx, ..*p })
     }
 
     /// Scaled dot-product attention over live `(q, k_live, v_live)` optionally prepended with a
@@ -2673,9 +2686,17 @@ mod tests {
             let chosen = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
             assert!(chosen.iter().any(|k| k.kernel_id == "cuda_backend::int8_block_sparse_attention_key_bias"), "{chosen:?}");
             let mask = graph.nodes.iter().find_map(|node| if let OpKind::MaskedAttention { params, .. } = &node.op { Some(params.mask) } else { None });
-            let want = AttentionMask::SolBlockSparse { block_size: 64, sink_tokens: 428, sink_q_tokens: Some(300), tau: CanonicalF32::new(1.0), extra_tokens: 256, exact_at_end };
+            let want = AttentionMask::SolBlockSparse { block_size: 64, sink_tokens: 428, sink_q_tokens: exact_at_end.then_some(300), tau: CanonicalF32::new(1.0), extra_tokens: 256, exact_at_end };
             assert_eq!(mask, Some(want));
         }
+        // A bias of the author's own would be lost for keys that aren't exact.
+        let own_bias = Ops::record(&inputs, &MemoryWeightResolver::new(), |ops, x| {
+            let bias = ops.expand(ops.reshape(x[3], &[1, 8, 1, 1])?, &[1, 8, 1, 1000])?;
+            ops.attention(x[0], &[(x[1], x[2])], &Attn { approx: sparse, bias: Some(Bias::Key(bias)), ..Attn::new(8, 2, 128) })
+        });
+        let why = own_bias.err().expect("a bias beside sparse attention is refused").to_string();
+        assert!(why.contains("attention_with_sinks"), "{why}");
+
         // A mask without single keys, and with its exact rows in front, is written down as before there was a choice.
         let plain = serde_json::to_string(&AttentionMask::sol_block_sparse(300, 1.0)).unwrap();
         assert!(!plain.contains("extra") && !plain.contains("end"), "{plain}");

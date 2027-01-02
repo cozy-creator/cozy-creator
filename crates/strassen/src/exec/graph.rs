@@ -1262,7 +1262,8 @@ pub enum AttentionMask {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sink_q_tokens: Option<usize>,
         tau: CanonicalF32,
-        /// So many single keys outside the chosen blocks are exact as well for each block of queries: a multiple of 64 up to 256.
+        /// Up to so many single keys outside the chosen blocks are exact as well, a multiple of 64 up to 256. Two neighbouring blocks
+        /// of queries share them.
         #[serde(default, skip_serializing_if = "is_zero")]
         extra_tokens: usize,
         /// The exact rows are the last ones instead of the first. The rows before them, queries and keys, end together.

@@ -807,7 +807,8 @@ STRASSEN_EXPORT int ck_block_sparse_attention_workspace_bytes(
 // - Split prefix (`q_start_row > 0, sink_q_tokens == 0`): skips `[0, q_start_row)` queries while
 //   keeping key blocks `[0, ceil(sink_k_tokens / 64))` always exact.
 //
-// `extra_tokens` (a multiple of 64 up to 256): so many single keys outside the chosen blocks are exact as well for each query block.
+// `extra_tokens` (a multiple of 64 up to 256): up to so many single keys outside the chosen blocks are exact as well. Two neighbouring
+// query blocks share them: those that score highest for the mean of both, outside the blocks that either of them chose.
 //
 // With fewer key heads or a bias, the query heads of each key head run together, over keys that lie there once. `key_bias`, if
 // there is one, is added to the scores: FP32 `[batch, heads, seq_k]` by its two strides. Sol-Attn heeds it for exact keys only, so

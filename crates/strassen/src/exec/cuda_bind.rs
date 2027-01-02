@@ -270,9 +270,13 @@ fn four_streams(x: &TensorDesc) -> bool {
     x.shape[1] == 4 && x.shape[2].is_multiple_of(2) && x.dtype == DType::Bf16
 }
 
-/// What Sol-Attn takes beyond its blocks: single keys in 64s up to 256, in heads of 128.
-fn sol_fits(p: &AttentionParams) -> bool {
-    matches!(p.mask, AttentionMask::SolBlockSparse { extra_tokens, .. } if p.head_dim == 128 && extra_tokens <= 256 && extra_tokens.is_multiple_of(64))
+/// What Sol-Attn takes beyond its blocks: single keys in 64s up to 256, in heads of 128, and a place among the keys for every query.
+fn sol_fits(p: &AttentionParams, queries: usize, keys: usize) -> bool {
+    let AttentionMask::SolBlockSparse { sink_tokens, sink_q_tokens, extra_tokens, exact_at_end, .. } = p.mask else { return false };
+    let (sink_q, sink_k) = (sink_q_tokens.unwrap_or(sink_tokens), sink_tokens);
+    // At the end, the rows before the exact ones end together, so the exact keys may outnumber the exact queries only by what's left over.
+    let placed = !exact_at_end || sink_q <= queries && sink_k <= keys && (sink_q..=sink_q + keys.saturating_sub(queries)).contains(&sink_k);
+    queries <= keys && placed && p.head_dim == 128 && extra_tokens <= 256 && extra_tokens.is_multiple_of(64)
 }
 
 /// From one batch's and one head's biases to the next's, in numbers; 0 where they share them.
@@ -996,8 +1000,8 @@ fn check_operands(
                     },
                 )?;
             }
-            let [b, _, h, hd] = bshd(ins[0], "q")?;
-            let [kb, _, kh, khd] = bshd(ins[1], "k")?;
+            let [b, sq, h, hd] = bshd(ins[0], "q")?;
+            let [kb, sk, kh, khd] = bshd(ins[1], "k")?;
             same(ins[1], ins[2], "v vs k")?;
             same(ins[0], outs[0], "attention output vs q")?;
             ensure(ins[1].dtype == ins[0].dtype, || {
@@ -1080,8 +1084,8 @@ fn check_operands(
                 )?;
             }
             if p.needs_more_than_sol() {
-                ensure(sol_fits(p) && !node.sequence_parallel && !node.sequence_partitioned && node.ulysses_meta.is_none(), || {
-                    format!("{kernel_id} takes single keys in 64s up to 256, shared key heads and exact rows at the end at head_dim 128, on one card, got {p:?}")
+                ensure(sol_fits(p, sq, sk) && !node.sequence_parallel && !node.sequence_partitioned && node.ulysses_meta.is_none(), || {
+                    format!("{kernel_id} takes single keys in 64s up to 256, shared key heads and exact rows at the end at head_dim 128, on one card, and no more queries than keys; got {sq} queries, {sk} keys, {p:?}")
                 })?;
             }
             if node.sequence_parallel && ulysses_rank.is_distributed() {
@@ -1153,10 +1157,10 @@ fn check_operands(
                 let bias = extra.bias_input.filter(|(_, kind)| *kind == crate::exec::graph::AttnBiasKind::Key).and_then(|(at, _)| ins.get(at));
                 let fits = bias.is_some_and(|bias| bias.dtype == DType::F32 && key_bias_strides(&bias.shape, b, h, sk).is_some());
                 ensure(fits, || format!("{kernel_id} needs one F32 bias for each key, for all heads or for each"))?;
-                let mask = if sparse { matches!(p.mask, AttentionMask::SolBlockSparse { block_size: 64, .. }) && sol_fits(p) } else { p.mask == AttentionMask::Dense };
+                let mask = if sparse { matches!(p.mask, AttentionMask::SolBlockSparse { block_size: 64, .. }) && sol_fits(p, sq, sk) } else { p.mask == AttentionMask::Dense };
                 ensure(
                     mask && extra.key_len_input.is_none() && extra.q_segments.is_empty() && extra.k_segments.is_empty(),
-                    || format!("{kernel_id} doesn't take {p:?} or hide a key from a query"),
+                    || format!("{kernel_id} doesn't take {p:?} for {sq} queries and {sk} keys, or hide a key from a query"),
                 )?;
                 ensure(!node.sequence_parallel && !node.sequence_partitioned && node.ulysses_meta.is_none(), || format!("{kernel_id} runs on one card"))?;
             }
@@ -2929,11 +2933,18 @@ mod tests {
         };
         let kernel = |bias| kernel_for(AttentionMask::Dense, bias);
         // The sparse kernel takes the same, and single keys in 64s up to 256.
-        for (extra_tokens, fits) in [(0, true), (64, true), (256, true), (100, false), (320, false)] {
-            let mask = AttentionMask::SolBlockSparse { block_size: 64, sink_tokens: 128, sink_q_tokens: Some(0), tau: CanonicalF32::new(1.0), extra_tokens, exact_at_end: extra_tokens == 64 };
+        let sparse = |extra_tokens, exact_at_end, sink_tokens, sink_q_tokens| {
+            let mask = AttentionMask::SolBlockSparse { block_size: 64, sink_tokens, sink_q_tokens, tau: CanonicalF32::new(1.0), extra_tokens, exact_at_end };
             let (id, bound) = kernel_for(mask, f32_desc(&[1, 64, 1, 301]));
             assert_eq!(id, "cuda_backend::int8_block_sparse_attention_key_bias");
-            assert_eq!(bound.is_ok(), fits, "{extra_tokens} single keys: {bound:?}");
+            bound.is_ok()
+        };
+        for (extra_tokens, fits) in [(0, true), (64, true), (256, true), (100, false), (320, false)] {
+            assert_eq!(sparse(extra_tokens, false, 128, None), fits, "{extra_tokens} single keys");
+        }
+        // 300 queries over 301 keys with the exact ones at the end: one key may be left over, no query, and there can't be more than all.
+        for (keys, queries, fits) in [(41, Some(40), true), (40, Some(40), true), (40, None, true), (42, Some(40), false), (39, Some(40), false), (302, Some(301), false)] {
+            assert_eq!(sparse(0, true, keys, queries), fits, "{keys} exact keys, {queries:?} exact queries at the end");
         }
         for shape in [vec![301], vec![1, 64, 1, 301], vec![1, 1, 301]] {
             let (id, bound) = kernel(f32_desc(&shape));
