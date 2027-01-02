@@ -234,7 +234,7 @@ impl PromptBindState {
     }
 
     /// An H3 six-section rewrite in which each chosen character's `<Subject N>` line is Cozy's own and names that character's chosen sheets
-    /// alone (`cl-1851`). N is the rewrite's: its scene is told with it. `Ok(Err)`, with what to say: it can't be used, as it isn't clear
+    /// alone (`cl-1851`). N is the rewrite's: its scene is told with it. One it names nowhere gets a line too. `Ok(Err)`, with what to say: it can't be used, as it isn't clear
     /// who is who in it, or a face alone shares a `retention_analysis:` line and would be given somebody's clothes.
     pub(super) fn ground_six_section_rewrite(
         &self,
@@ -316,7 +316,7 @@ impl PromptBindState {
             return Ok(Ok(text));
         }
         let people = chosen.iter().map(|(_, (face, body))| face.iter().chain(body).cloned().collect()).collect::<Vec<Vec<_>>>();
-        let Some(numbers) = six_section::numbers(&text, &people) else {
+        let Some(numbers) = six_section::numbers_for_all(&text, &people) else {
             return Ok(Err(WHO_IS_WHO));
         };
         let mut definitions = Vec::new();
