@@ -487,7 +487,7 @@
    },
    "/write/0/spec/payload/tools/functions/9": {
     "name": "plan_timeline",
-    "description": "Plans a film on a Timeline: makes and changes its shots, and says in which order they play, together with the person's own videos and pictures. Use it for a film, an ad, a trailer, several shots or one long one, and to change a Timeline. Read the guide film first. It renders nothing.\n\nA shot is a video box of its own, made from its own words alone: whoever or whatever a box shows is written as `<Name>` in every shot.\n\nWhat it has `in_other_rows` lies over or under the film and stays as the person put it.\n\nOnly what you give changes. If they say how long the film is to be, the clips add up to that.\n",
+    "description": "Plans a film on a Timeline: makes and changes its shots, and with `changes` puts them and the person's own videos and pictures in order. Use it for a film, an ad, a trailer, several shots or one long one, and to change a Timeline. Read the guide film first. It renders nothing.\n\nA shot is a video box of its own, made from its own words alone: whoever or whatever a box shows is written as `<Name>` in every shot.\n\nWhat it has `in_other_rows` lies over or under the film and stays as the person put it.\n\nOnly what you give changes: to add, move or take out a clip, name that one alone. If they say how long the film is to be, the clips add up to that.\n",
     "parameters": {
      "type": "object",
      "required": [
@@ -555,19 +555,38 @@
         }
        }
       },
-      "film": {
+      "changes": {
        "type": "array",
-       "description": "All clips of the film in their order, without those in_other_rows, which stay as they are. Left out: they stay, and new shots go to the end",
+       "description": "What changes in which clips the film shows, done in this order. All it doesn't name stay as they are. New shots go to the end by themselves",
        "items": {
         "type": "object",
         "required": [
-         "clip"
+         "clip",
+         "do"
         ],
         "additionalProperties": false,
         "properties": {
          "clip": {
           "type": "string",
           "description": "The name of a shot, or of any video or picture"
+         },
+         "do": {
+          "type": "string",
+          "enum": [
+           "put_in",
+           "take_out",
+           "move",
+           "change"
+          ],
+          "description": "change: how long it plays, or which part of it"
+         },
+         "after": {
+          "type": "string",
+          "description": "With put_in or move: the clip it then comes after, or start. Left out: the end"
+         },
+         "nth": {
+          "type": "integer",
+          "description": "Which one, if the film shows it more than once: 2 for the second"
          },
          "from_s": {
           "type": "number",
