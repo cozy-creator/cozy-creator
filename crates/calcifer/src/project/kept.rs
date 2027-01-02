@@ -274,7 +274,7 @@ pub(crate) fn shots_before(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize)
 /// full text that was planned.
 pub(super) fn seen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> bool {
     let after = |said: &String| graph::mention(said).filter(looks_back).and_then(|_| doc.mentioned(i, said));
-    doc.effective_mentions_of(i).iter().filter_map(after).any(|(j, number)| take(doc, lock, stand, j, number).is_some_and(|(_, version)| version.notes().is_some()))
+    doc.effective_mentions_of(i).iter().filter_map(after).any(|(j, number)| take(doc, lock, stand, j, number).is_some_and(|(_, version)| version.notes().is_some_and(|notes| !notes.trim().is_empty())))
 }
 
 /// The takes that box `i` comes after, to be looked over before it's written out.

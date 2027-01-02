@@ -2130,7 +2130,12 @@ pub(crate) fn compile_project_bundle(
         pinned_references,
         &empty_kinds,
     );
-    bundle.shots_before = call.own.and_then(|i| crate::project::shots_before(call.doc, call.lock, call.stand, i));
+    bundle.shots_before = call.own.and_then(|i| {
+        let notes = crate::project::shots_before(call.doc, call.lock, call.stand, i)?;
+        // What the assistant planned for it isn't thrown away: only what the notes say otherwise changes.
+        let planned = call.doc.planned(i).map(|planned| format!("\n\nThe full text that was planned for this shot before they were made. Keep all of it that still holds: {planned}"));
+        Some(notes + &planned.unwrap_or_default())
+    });
     Ok(Some((bundle, canon)))
 }
 

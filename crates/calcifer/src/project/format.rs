@@ -1465,6 +1465,12 @@ impl Doc {
         Some(format!("{PLANNED}{}", &digest(&json!([own, shown, set, asset.tool, asset.made, asset.rewriter]))[..BASIS_PART]))
     }
 
+    /// The full text that the assistant planned for asset `i`, while the words it was planned from stand.
+    pub(crate) fn planned(&self, i: usize) -> Option<&str> {
+        let planned = self.assets[i].shown_enhanced_effective().filter(|text| text.by() == WrittenBy::Assistant)?;
+        (planned.basis == self.planned_basis(i)).then(|| planned.prompt_non_empty()).flatten()
+    }
+
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
     pub(crate) fn authoring_fields(&self, i: usize) -> Map<String, Value> {
         let asset = &self.assets[i];
