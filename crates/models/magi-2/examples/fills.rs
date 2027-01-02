@@ -125,14 +125,28 @@ fn main() {
             let mut parts: Vec<_> = top.2.iter().collect();
             parts.sort_by_key(|part| std::cmp::Reverse(part.1));
             for (what, bytes) in parts { println!("   {:8.0} MiB {:7.0} B a row  {what}", mib(*bytes), *bytes as f64 / rows as f64); }
-            if way == "as it is" {
-                // One layer with experts, every moment whose width differs by more than 3 % from the last one shown.
-                let mut last = 0.0;
-                for (at, held, _) in all.iter().filter(|(at, ..)| { let n = &graph.nodes[*at].name; n.contains("block.layers.3.") || n.contains("block.merges.3.") || n.contains(&format!("block.heads.{}.", 3 * c.experts.heads)) }) {
-                    let held = mib(*held);
-                    if (held - last).abs() > 0.03 * held { println!("   LAYER {held:8.0} MiB  {} {:?}", graph.nodes[*at].name, graph.nodes[*at].op.tag()); last = held; }
+            // The widest moment of each place: the ends, the outer layers, and a layer with experts, branch by branch.
+            let of_place = |name: &str| -> String {
+                let number = |after: &str| name.split(after).nth(1).and_then(|rest| rest.split('.').next()).and_then(|n| n.parse::<usize>().ok());
+                match (number("block.layers."), name) {
+                    (Some(layer), _) if !c.has_experts(layer) => format!("outer layers: {}", if name.contains("attention") { "attention" } else if name.contains(".mlp") { "mlp" } else { "streams" }),
+                    (Some(_), _) => format!("layers with experts: {}", if name.contains("attention") { "attention" } else if name.contains(".mlp") { "mlp beside the experts" } else { "streams" }),
+                    (_, name) if name.contains("block.heads") => "experts".into(),
+                    (_, name) if name.contains("block.merges") => "merging the experts".into(),
+                    (_, name) if name.contains("pre_adapter") => "the beginning".into(),
+                    (_, name) if name.contains("post_adapter") => "the end".into(),
+                    _ => "between".into(),
                 }
+            };
+            let mut places: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+            for (at, held, _) in &all { let place = places.entry(of_place(&graph.nodes[*at].name)).or_default(); if *held > place.1 { *place = (*at, *held); } }
+            for (place, (at, held)) in places {
+                println!("   PLACE {:8.0} MiB  {place}, at {} ({:?})", mib(held), graph.nodes[at].name, graph.nodes[at].op.tag());
+                let mut parts: Vec<_> = all[at].2.iter().filter(|part| *part.1 > held / 50).collect();
+                parts.sort_by_key(|part| std::cmp::Reverse(part.1));
+                for (what, bytes) in parts { println!("            {:8.0} MiB {:7.0} B a row  {what}", mib(*bytes), *bytes as f64 / rows as f64); }
             }
+            if way == "as it is" { let blocks: Vec<u64> = graph.blocks.iter().map(|b| b.weight_bytes).collect(); println!("   blocks: {}, largest {:.0} MiB, all {:.0} MiB", blocks.len(), mib(*blocks.iter().max().unwrap()), mib(blocks.iter().sum())); }
         }
     }
 }
