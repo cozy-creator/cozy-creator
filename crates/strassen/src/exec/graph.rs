@@ -3982,6 +3982,7 @@ impl OpGraph {
                 node.precision.allowed_operand_quant = OperandQuantMask::FULL;
             }
         }
+        self.fingerprint = self.compute_fingerprint();
     }
 
     /// Clone this graph bound to `rank_cfg` and recompute its structural fingerprint.
