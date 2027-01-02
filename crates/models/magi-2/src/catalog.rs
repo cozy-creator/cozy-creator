@@ -58,7 +58,7 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
     parallel_degrees: &[1],
     canvas: None,
     prompting: PromptingSpec {
-        form: Some(PromptForm::Words),
+        form: Some(PromptForm::Json { keys: &["global_layer", "dynamic_layer"], with_media: &[] }),
         edit_first: false,
         capabilities: &["t2v"],
         styles: &["cinematic", "realistic"],
@@ -66,7 +66,7 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
         recommended: Some(RecommendedDefaultsSpec { cfg: None, steps: None, megapixels: None, aspect_ratios: &["16:9", "9:16", "1:1", "4:3"] }),
         native_rewriter: None,
     },
-    prompt_guide: None,
+    prompt_guide: Some(include_str!("../PROMPT_GUIDE.md")),
     recipes: &[],
     retired_fields: &[RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." }],
     capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
