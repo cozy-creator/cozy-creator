@@ -136,8 +136,13 @@ pub struct TextEncode<'a> {
     pub pad_to: Option<u32>,
     pub max_tokens: Option<u32>,
     pub overflow: Overflow,
+<<<<<<< HEAD
     /// Characters that are read one by one, whatever the tokenizer would join them to.
     pub alone: &'static [(char, char)],
+=======
+    /// See [`with_inputs_whole`](Self::with_inputs_whole).
+    pub inputs_whole: bool,
+>>>>>>> feat/cr-805-inputs-whole
 }
 
 impl<'a> TextEncode<'a> {
@@ -160,7 +165,11 @@ impl<'a> TextEncode<'a> {
             pad_to: None,
             max_tokens: None,
             overflow: Overflow::Truncate,
+<<<<<<< HEAD
             alone: &[],
+=======
+            inputs_whole: false,
+>>>>>>> feat/cr-805-inputs-whole
         }
     }
 
@@ -180,7 +189,11 @@ impl<'a> TextEncode<'a> {
             pad_to: None,
             max_tokens: None,
             overflow: Overflow::Truncate,
+<<<<<<< HEAD
             alone: &[],
+=======
+            inputs_whole: false,
+>>>>>>> feat/cr-805-inputs-whole
         }
     }
 
@@ -230,6 +243,7 @@ impl<'a> TextEncode<'a> {
         self
     }
 
+<<<<<<< HEAD
     /// Every character of these ranges is split off by itself before the tokenizer's own rule, as an extra `Split(…, "isolated")` in
     /// front of a Hugging Face pre-tokenizer does.
     pub fn with_chars_alone(mut self, ranges: &'static [(char, char)]) -> Self {
@@ -251,6 +265,15 @@ impl<'a> TextEncode<'a> {
         })
     }
 
+=======
+    /// A checkpoint in one of ggml's formats multiplies without rounding what goes in, by weights unpacked on the card. It's slower than
+    /// ggml's own product and nearer to the model in 16 bits. Other formats aren't touched.
+    pub fn with_inputs_whole(mut self) -> Self {
+        self.inputs_whole = true;
+        self
+    }
+
+>>>>>>> feat/cr-805-inputs-whole
     /// Exact ordered content digests of all attached reference media items.
     /// Swapping `media[0]` and `media[1]` changes both `reference_digests()` and
     /// `conditioning_digest(...)` (`cr-444` Spec #2).
@@ -336,6 +359,9 @@ impl<'a> TextEncode<'a> {
         h.update(&self.pad_to.unwrap_or(0).to_le_bytes());
         h.update(&self.max_tokens.unwrap_or(0).to_le_bytes());
         h.update(&[self.overflow as u8]);
+        if self.inputs_whole {
+            h.update(b"inputs whole");
+        }
         h.finish()
     }
 }

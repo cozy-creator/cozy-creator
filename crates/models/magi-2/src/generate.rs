@@ -63,7 +63,9 @@ fn asked(text: &str, taps: Taps) -> TextEncode<'_> {
 
 /// For examples/words.rs: after each of these blocks, one behind the other.
 pub async fn words(req: &mut Request<'_>, text: &str, after: &[u32]) -> Result<Vec<f32>> {
-    let read = req.encode_text(TEXT_ENCODER, &asked(text, Taps::layers(after.iter().copied(), LayerPack::Stack))).await?.hidden;
+    let spec = asked(text, Taps::layers(after.iter().copied(), LayerPack::Stack));
+    let spec = if std::env::var_os("WHOLE").is_some() { spec.with_inputs_whole() } else { spec };
+    let read = req.encode_text(TEXT_ENCODER, &spec).await?.hidden;
     req.readback(&read).await?.to_f32()
 }
 

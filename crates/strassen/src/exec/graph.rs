@@ -3974,6 +3974,16 @@ pub struct OpGraph {
 }
 
 impl OpGraph {
+    /// Products over ggml weights take their inputs as they are. ggml's own rounds them to 8 bits, 32 numbers at a time, and where one
+    /// number is many times its neighbours that costs most of theirs (cr-805).
+    pub fn keep_inputs_whole(&mut self) {
+        for node in &mut self.nodes {
+            if matches!(&node.op, OpKind::Linear { weight, .. } if weight.encoding.is_ggml()) {
+                node.precision.allowed_operand_quant = OperandQuantMask::FULL;
+            }
+        }
+    }
+
     /// Clone this graph bound to `rank_cfg` and recompute its structural fingerprint.
     pub fn with_ulysses_rank(&self, rank_cfg: UlyssesRankConfig) -> Result<Self, GraphError> {
         if rank_cfg.world_size == 0 || rank_cfg.rank >= rank_cfg.world_size {

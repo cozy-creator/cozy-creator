@@ -126,9 +126,12 @@ fn every_plan_of_an_encoder_makes_the_same_bits_on_a_card() {
         return;
     };
     let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, steps: 1 };
-    for (quantized, norms, rows) in kinds() {
+    for ((quantized, norms, rows), whole) in kinds().flat_map(|kind| [(kind, false), (kind, true)]) {
         let store = weights(quantized, norms);
-        let graph = encoder(rows, &store);
+        let mut graph = encoder(rows, &store);
+        if whole {
+            graph.keep_inputs_whole();
+        }
         let x = numbers(rows * WIDTH, 3).into_iter().flat_map(|number| f32_to_bf16_bits(number).to_le_bytes()).collect();
         let places = (0..rows as i32).flat_map(i32::to_le_bytes).collect();
         let inputs = BTreeMap::from([(graph.inputs[0], x), (graph.inputs[1], places), (graph.inputs[2], (rows as i64).to_le_bytes().to_vec())]);
@@ -143,8 +146,56 @@ fn every_plan_of_an_encoder_makes_the_same_bits_on_a_card() {
             for plan in ladder.plans().unwrap() {
                 let made = backend().execute_plan_with_graph_capture(&graph, plan, &inputs).unwrap().outputs[&graph.outputs[0]].clone();
                 let mode = plan.residency_mode;
-                assert!(*first.get_or_insert_with(|| made.clone()) == made, "{quantized}, norms in {norms}, {rows} rows: {mode:?} makes other bits, graphs {enable_cuda_graphs}");
+                assert!(*first.get_or_insert_with(|| made.clone()) == made, "{quantized}, norms in {norms}, {rows} rows, inputs whole {whole}: {mode:?} makes other bits, graphs {enable_cuda_graphs}");
             }
         }
+    }
+}
+
+/// One input number of 200 beside numbers below 1. Rounded together to 8 bits, those become 0 or 1.6.
+#[cfg(feature = "cuda")]
+#[test]
+fn inputs_that_stay_whole_lose_nothing_beside_a_large_one() {
+    use super::{LiveBackendConfig, LiveExecBackend, WeightByteSource, cr444_runtime_safety_tests::CUDA_LIVE_TEST_LOCK, dequantize_ggml_row_f32_pub};
+    use crate::exec::planner::HardwareBudget;
+    use std::collections::BTreeMap;
+    const TO: usize = 96;
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(engine) = crate::Engine::cuda(crate::EngineConfig::default()) else {
+        eprintln!("[skip] inputs_that_stay_whole_lose_nothing_beside_a_large_one: no CUDA GPU");
+        return;
+    };
+    let packed: Vec<u8> = (0..TO * WIDTH / 32).flat_map(|block| {
+        // A scale of 1/64, and no weight for the large number.
+        let numbers = (0..32).map(move |n| if n == 7 { 0 } else { ((block * 37 + n * 11) % 255) as u8 });
+        0x2400_u16.to_le_bytes().into_iter().chain(numbers)
+    }).collect();
+    let mut w = vec![0.0; TO * WIDTH];
+    w.chunks_exact_mut(WIDTH).zip(packed.chunks_exact(WIDTH / 32 * 34)).for_each(|(row, raw)| dequantize_ggml_row_f32_pub(WeightEncoding::GgmlQ8_0, raw, WIDTH, row).unwrap());
+    let store = Arc::new(CheckpointWeightStore::new());
+    store.insert_bytes("model", "w.weight", vec![TO, WIDTH], WeightEncoding::GgmlQ8_0, packed).unwrap();
+    for rows in [1, 5, 40] {
+        let x: Vec<f32> = (0..rows * WIDTH).map(|n| if n % 32 == 7 { 200.0 } else { ((n * 29 % 64) as f32 - 32.0) / 64.0 }).collect();
+        let fed: Vec<u8> = x.iter().flat_map(|x| f32_to_bf16_bits(*x).to_le_bytes()).collect();
+        let off = |whole: bool| {
+            let mut graph = Net::record(&[("x", TensorDesc::contiguous(vec![rows, WIDTH], DType::Bf16))], store.as_ref(), |net, x| net.linear("w", x[0], TO)).unwrap();
+            if whole {
+                graph.keep_inputs_whole();
+            }
+            let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig::default());
+            backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+            let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
+            let plan = crate::author::pipeline::compile_plan_for(&graph, &backend, &budget).unwrap().primary().unwrap().clone();
+            let made = backend.execute_plan_with_graph_capture(&graph, &plan, &BTreeMap::from([(graph.inputs[0], fed.clone())])).unwrap().outputs[&graph.outputs[0]].clone();
+            let (mut wrong, mut size) = (0.0_f64, 0.0_f64);
+            for (n, got) in made.chunks_exact(2).enumerate() {
+                let want: f64 = x[n / TO * WIDTH..][..WIDTH].iter().zip(&w[n % TO * WIDTH..][..WIDTH]).map(|(x, w)| f64::from(*x) * f64::from(*w)).sum();
+                wrong += (f64::from(bf16_bits_to_f32(u16::from_le_bytes([got[0], got[1]]))) - want).powi(2);
+                size += want * want;
+            }
+            (wrong / size).sqrt()
+        };
+        let (whole, rounded) = (off(true), off(false));
+        assert!(whole < 0.005 && rounded > 0.1, "{rows} rows: {whole} off with whole inputs, {rounded} with rounded ones");
     }
 }
