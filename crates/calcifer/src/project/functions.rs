@@ -324,6 +324,8 @@ pub(super) struct Known {
     pub edits: Vec<String>,
     /// How long which Timeline is to be, in seconds, as the calls done for this message had it, the newest first.
     pub lengths: Vec<(String, f64)>,
+    /// The boxes its calls read or wrote, as each left them, the newest first.
+    pub saw: Vec<Saw>,
 }
 
 /// Where a call is made, and who makes it.
@@ -557,8 +559,9 @@ impl Doing {
                 Then::Plan(work) => {
                     work.write(project)?;
                     // The film is what a person looks at; its shots are in it.
-                    let id = folder.reading_boxes(|written| written.get(&work.name).map(|held| held.id.clone()))?;
-                    did.made = id.into_iter().map(|box_id| Made { box_id, name: work.name.clone(), takes: vec![] }).collect();
+                    let film = folder.reading_boxes(|written| written.get(&work.name).map(|held| (held.id.clone(), held.etag())))?;
+                    did.made = film.iter().map(|(box_id, _)| Made { box_id: box_id.clone(), name: work.name.clone(), takes: vec![] }).collect();
+                    did.saw = film.map(|(id, etag)| Saw { name: work.name.clone(), id, etag, rev: None });
                 }
                 Then::Keep { name, number, called, found, sought } => kept::keep(folder, name, *number, called, found, sought)?,
                 Then::Delete { name, id, etag } => {
@@ -1670,6 +1673,14 @@ async fn plan_timeline(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         By::Chat(_, known) => &known.lengths[..],
         By::Client(_) => &[],
     };
+    // Shown a film that its person has changed only after its own call, a model takes their changes for damage it did, and mends it: it sees the film first.
+    if let (By::Chat(_, known), Ok((name, id, etag))) = (&at.by, boxed(at.project, args.name("name")?))
+        && known.saw.iter().find(|saw| saw.id == id).is_some_and(|saw| saw.etag != etag)
+    {
+        let mut read = Box::pin(read_box(at, &Args { of: "read_box", given: Map::from_iter([("name".to_owned(), json!(name))]) })).await?;
+        read.did.output = format!("{name} changed since you read it, so nothing was done yet. This is what it is now:\n{}", read.did.output);
+        return Ok(read);
+    }
     let work = timeline_plan::work(at.api, at.project, &args.given, lengths).await?;
     let did = Did { output: work.output.clone(), said: work.said.clone(), ..Did::default() };
     Ok(Doing { did, asks: None, then: Then::Plan(Box::new(work)) })

@@ -2835,6 +2835,7 @@ fn a_plan_that_is_too_long_hears_of_the_gaps() {
             held.set("tracks", tracks);
             Ok(())
         }).unwrap();
+        chat.does("How long is it?", &[("read_box", json!({"name": "Storm"}))]).await;
         let did = chat.does("Twelve seconds", &[("plan_timeline", json!({"name": "Storm", "length_s": 12}))]).await;
         assert!(!did[0].failed && did[0].output.contains("The film lasts 16.0 seconds and not 12: Quay 6.0, a gap of 4.0, Crane 6.0."), "{}", did[0].output);
         chat.api.down().await.unwrap();
@@ -2856,10 +2857,8 @@ fn a_plan_leaves_the_other_rows_alone() {
             Ok(())
         }).unwrap();
         let plan = |more: Value| ("plan_timeline", [json!({"name": "Storm"}), more].iter().flat_map(|part| part.as_object().unwrap().clone()).collect::<Map<_, _>>().into());
-        let did = chat.does("The crane first", &[
-            ("read_box", json!({"name": "Storm"})),
-            plan(json!({"length_s": 12, "changes": [{"clip": "Crane", "do": "move", "after": "start"}, {"clip": "Seal", "do": "put_in"}]})),
-        ]).await;
+        let mut did = chat.does("What's in it?", &[("read_box", json!({"name": "Storm"}))]).await;
+        did.extend(chat.does("The crane first", &[plan(json!({"length_s": 12, "changes": [{"clip": "Crane", "do": "move", "after": "start"}, {"clip": "Seal", "do": "put_in"}]}))]).await);
         assert!(did.iter().all(|did| !did.failed), "{did:?}");
         let read: Value = serde_json::from_str(did[0].output.split("\n---\n").next().unwrap()).unwrap();
         assert_eq!((&read["length_s"], &read["film"]), (&json!(12.0), &json!([{"clip": "Quay", "to_s": 6.0}, {"clip": "Crane", "to_s": 6.0}])), "{read}");
@@ -2902,7 +2901,14 @@ fn a_plan_changes_only_the_clips_it_names() {
         tracks[0]["clips"][1]["framing"] = json!("fit");
         chat.edits("Storm", json!({"fields": {"tracks": tracks}})).await;
 
-        let did = chat.does("One more", &[plan(json!({"shots": [shot("Ae", "Wind.", 6.0)], "changes": [{"clip": "Ae", "do": "put_in", "after": "Aa"}]}))]).await;
+        // Its film has changed since this chat saw it last: nothing is done yet, and the answer is the film as it stands. After that it's only its own calls that changed it.
+        let one_more = plan(json!({"shots": [shot("Ae", "Wind.", 6.0)], "changes": [{"clip": "Ae", "do": "put_in", "after": "Aa"}]}));
+        // Two at once are both written without having seen it.
+        let did = chat.does("One more", &[one_more.clone(), one_more.clone()]).await;
+        assert!(did[1].output.starts_with("Storm changed since you read it"), "{did:?}");
+        assert!(!did[0].failed && did[0].said == "Read Storm" && did[0].output.starts_with("Storm changed since you read it, so nothing was done yet. This is what it is now:\n{"), "{did:?}");
+        assert!(did[0].output.contains(r#""film":[{"clip":"Aa","to_s":6.0},{"clip":"Ab","to_s":6.0}]"#) && names(&chat) == "Aa Ab" && chat.field("Ae", "tool").is_null(), "{did:?}");
+        let did = chat.does("Go on", &[one_more]).await;
         assert!(!did[0].failed && names(&chat) == "Aa Ae Ab", "{did:?}");
         let did = chat.does("Ac back at the beginning", &[change(json!({"clip": "Ac", "do": "put_in", "after": "start"})), change(json!({"clip": "Ad", "do": "move", "after": "Aa"}))]).await;
         assert!(names(&chat) == "Ac Aa Ae Ab" && did[0].said == "Changed Storm: put in Ac" && did[1].output.contains("Ad isn't in the film."), "{did:?}");
@@ -2975,8 +2981,8 @@ fn a_film_changed_in_part_keeps_the_rest() {
 
         let (quay, crane) = (json!({"video": "<Quay>", "out": 144}), json!({"video": "<Crane>", "out": 144}));
         let plan = |changes: Value| ("plan_timeline", json!({"name": "Storm", "changes": changes}));
+        chat.does("What's in it?", &[("read_box", json!({"name": "Storm"}))]).await;
         let did = chat.does("Put the quay first, and show take 2 of the fox", &[
-            ("read_box", json!({"name": "Storm"})),
             plan(json!([{"clip": "Quay", "do": "move", "after": "start"}])),
             plan(json!([{"clip": "shot_1.2", "do": "change"}])),
         ]).await;
@@ -3240,6 +3246,7 @@ fn a_shot_says_how_it_follows() {
         let mut tracks = chat.field("Trimmed", "tracks");
         tracks[0]["clips"].as_array_mut().unwrap().truncate(6);
         chat.edits("Trimmed", json!({"fields": {"tracks": tracks}})).await;
+        chat.does("What's left?", &[("read_box", json!({"name": "Trimmed"}))]).await;
         let more = chat.does("One more shot", &[("plan_timeline", json!({"name": "Trimmed", "shots": [made("Ai", "A door.", json!({"seconds": 8, "follows": "new_place"}))]}))]).await;
         assert!(!more[0].failed && more[0].output.contains("\"length_s\":98.0") && !more[0].output.contains("The film lasts"), "{more:?}");
         // Given in other words with its full text, a shot has both, and still begins where it did. Without one, that's said, as the old one is for other words.

@@ -561,7 +561,9 @@ fn learned(project: &Project, name: &str, answer: &str) -> Result<(Known, BTreeS
         let since = line.iter().position(|(_, turn)| turn.asks()).map_or(line.len(), |at| at + 1);
         let mut planned: Vec<&Called> = line[..since].iter().rev().flat_map(|(_, turn)| turn.own().filter(|call| call.name == "plan_timeline" && turn.did.contains_key(&call.id))).collect();
         planned.reverse();
-        let known = Known { edits, lengths: planned.into_iter().filter_map(|call| timeline_plan::asked_length(&given(call))).collect() };
+        // What's read by an answer's own calls it hasn't seen as it makes the next one of them; what they write it knows.
+        let saw = line.iter().enumerate().flat_map(|(at, (_, turn))| turn.own().filter_map(|call| turn.did.get(&call.id)?.saw.clone()).filter(|saw| at > 0 || saw.rev.is_none()).collect::<Vec<_>>().into_iter().rev()).collect();
+        let known = Known { edits, lengths: planned.into_iter().filter_map(|call| timeline_plan::asked_length(&given(call))).collect(), saw };
         let refused = line[..since].iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))));
         // What they stopped is a no as well.
         let stopped = line[..since].iter().filter(|(_, turn)| !turn.asks()).flat_map(|(_, turn)| turn.stopped.iter().map(|made| ("render".to_owned(), name_key(&made.name))));
