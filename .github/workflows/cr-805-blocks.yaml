@@ -2,7 +2,7 @@ name: cr-805-blocks
 # Lives on this check branch only: the maker's text encoder with the real 27B over whole captions, in 32 bits, in 16, and with 8-bit weights.
 on:
   push:
-    branches: [check/cr-805-blocks]
+    branches: [check/cr-805-blocks-in]
 permissions:
   contents: read
 jobs:
@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      matrix: { how: ["32", "16", "8", "8-16"] }
+      matrix: { how: ["8-in", "32-in", "8-16-in"] }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - run: |
