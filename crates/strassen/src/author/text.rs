@@ -136,6 +136,10 @@ pub struct TextEncode<'a> {
     pub pad_to: Option<u32>,
     pub max_tokens: Option<u32>,
     pub overflow: Overflow,
+    /// Characters that are read one by one, whatever the tokenizer would join them to.
+    pub alone: &'static [(char, char)],
+    /// See [`with_inputs_whole`](Self::with_inputs_whole).
+    pub inputs_whole: bool,
 }
 
 impl<'a> TextEncode<'a> {
@@ -158,6 +162,8 @@ impl<'a> TextEncode<'a> {
             pad_to: None,
             max_tokens: None,
             overflow: Overflow::Truncate,
+            alone: &[],
+            inputs_whole: false,
         }
     }
 
@@ -177,6 +183,8 @@ impl<'a> TextEncode<'a> {
             pad_to: None,
             max_tokens: None,
             overflow: Overflow::Truncate,
+            alone: &[],
+            inputs_whole: false,
         }
     }
 
@@ -226,6 +234,34 @@ impl<'a> TextEncode<'a> {
         self
     }
 
+    /// Every character of these ranges is split off by itself before the tokenizer's own rule, as an extra `Split(…, "isolated")` in
+    /// front of a Hugging Face pre-tokenizer does.
+    pub fn with_chars_alone(mut self, ranges: &'static [(char, char)]) -> Self {
+        self.alone = ranges;
+        self
+    }
+
+    /// `text` in the pieces that the tokenizer reads apart.
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = &'a str> {
+        let alone = self.alone;
+        let is_alone = move |c: char| alone.iter().any(|(from, to)| (*from..=*to).contains(&c));
+        let mut rest = self.text;
+        std::iter::from_fn(move || {
+            let first = rest.chars().next()?;
+            let end = if is_alone(first) { first.len_utf8() } else { rest.find(is_alone).unwrap_or(rest.len()) };
+            let (piece, after) = rest.split_at(end);
+            rest = after;
+            Some(piece)
+        })
+    }
+
+    /// A checkpoint in one of ggml's formats multiplies without rounding what goes in: nearer to the model in 16 bits than ggml's own
+    /// product. The card needs room to unpack the largest matrix. Other formats aren't touched.
+    pub fn with_inputs_whole(mut self) -> Self {
+        self.inputs_whole = true;
+        self
+    }
+
     /// Exact ordered content digests of all attached reference media items.
     /// Swapping `media[0]` and `media[1]` changes both `reference_digests()` and
     /// `conditioning_digest(...)` (`cr-444` Spec #2).
@@ -245,6 +281,9 @@ impl<'a> TextEncode<'a> {
         h.update(backend_id.as_bytes());
         h.update(&(self.text.len() as u64).to_le_bytes());
         h.update(self.text.as_bytes());
+        for (from, to) in self.alone {
+            h.update(&[u32::from(*from).to_le_bytes(), u32::from(*to).to_le_bytes()].concat());
+        }
         h.update(&(self.media.len() as u64).to_le_bytes());
         for (idx, item) in self.media.iter().enumerate() {
             h.update(&(idx as u64).to_le_bytes());
@@ -308,6 +347,9 @@ impl<'a> TextEncode<'a> {
         h.update(&self.pad_to.unwrap_or(0).to_le_bytes());
         h.update(&self.max_tokens.unwrap_or(0).to_le_bytes());
         h.update(&[self.overflow as u8]);
+        if self.inputs_whole {
+            h.update(b"inputs whole");
+        }
         h.finish()
     }
 }
@@ -452,5 +494,19 @@ pub trait TextEncoderRole: Send + Sync {
             .iter()
             .map(|s| self.encode(role, s, artifacts))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_named_characters_are_read_by_themselves() {
+        static MODEL: Lm = Lm { forward: |_, _, _, _| unreachable!("nothing is computed"), media: None, draft: None, chat_dialect: None };
+        let pieces = |spec: TextEncode<'static>| spec.pieces().collect::<Vec<_>>();
+        assert_eq!(pieces(TextEncode::raw(&MODEL, "At 10 he runs.")), ["At 10 he runs."]);
+        let alone = TextEncode::raw(&MODEL, "At 10 é runs").with_chars_alone(&[('0', '9'), ('é', 'é')]);
+        assert_eq!(pieces(alone), ["At ", "1", "0", " ", "é", " runs"]);
     }
 }

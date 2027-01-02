@@ -121,8 +121,7 @@ where
             build_raw_tokens_with_media(role, spec.model, &tok, cfg_json.as_ref(), spec)?
         }
         Template::Raw => {
-            let mut raw_ids =
-                tok.encode_with_special_parsing(spec.text, spec.special.parse_special);
+            let mut raw_ids: Vec<u32> = spec.pieces().flat_map(|piece| tok.encode_with_special_parsing(piece, spec.special.parse_special)).collect();
             if spec.special.add_special {
                 let sp = tok.special_tokens();
                 if sp.add_bos_default
@@ -421,7 +420,12 @@ where
         },
     );
     let graph = match graph_res {
-        Ok(g) => g,
+        Ok(mut g) => {
+            if spec.inputs_whole {
+                g.keep_inputs_whole();
+            }
+            g
+        }
         Err(e) => {
             if let Some(em) = encoded_media {
                 em.release_all(host);
