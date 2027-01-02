@@ -900,31 +900,30 @@ pub(crate) mod tests {
         crate::exec::heads::CUT_FROM.set(None);
     }
 
-    /// The streams are there once, and each part's rows go over theirs.
+    /// What an MLP makes on the way is most of what this step needs, until its attention, which stays whole, needs more.
     #[test]
-    fn a_sequence_in_parts_needs_little_beside_its_streams() {
+    fn a_sequence_that_does_not_fit_goes_in_the_fewest_parts() {
         crate::exec::heads::CUT_FROM.set(Some(6));
-        let kinds = [1600, 300, 100];
-        let (graph, _) = sequence_graph(DType::Bf16, kinds);
+        let (graph, _) = sequence_graph(DType::Bf16, [1600, 300, 100]);
         let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, steps: 1 };
-        let plans = |graph: &OpGraph, policy| compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0));
-        let needs = |room: u64| crate::exec::finer::plans_that_fit(&graph, room, None, false, |graph, pieces| {
-            plans(graph, PlanSearchPolicy { tight: pieces.is_some(), over_operands: pieces.is_some(), ..PlanSearchPolicy::default() })
-        }).unwrap().0;
-        let whole = needs(u64::MAX).least_bytes().unwrap();
-        assert_eq!(needs(whole).least_bytes().unwrap(), whole, "what fits stays whole");
-        let finer = needs(whole - 1);
-        assert!(finer.least_bytes().unwrap() < whole);
-        for parts in [2, 4, 8] {
+        let plans = |graph: &OpGraph, tight| {
+            let policy = PlanSearchPolicy { tight, over_operands: tight, ..PlanSearchPolicy::default() };
+            compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0))
+        };
+        let needs = |room: u64| {
+            let (ladder, right_for) = crate::exec::finer::plans_that_fit(&graph, room, None, false, |graph, pieces| plans(graph, pieces.is_some())).unwrap();
+            assert!(right_for.holds(room, None) && !right_for.holds(right_for.from.saturating_sub(1), None));
+            ladder.least_bytes().unwrap()
+        };
+        let in_parts = [2, 4].map(|parts| {
             let cut = rows_in_parts(&graph, parts).unwrap();
-            let plan = plans(&cut, PlanSearchPolicy { tight: true, over_operands: true, ..PlanSearchPolicy::default() }).unwrap().primary().unwrap().clone();
-            verify_schedule(&cut, &plan).unwrap();
-            let over = cut.nodes.iter().filter(|node| matches!(node.op, OpKind::WriteSlice { .. }));
-            for node in over {
-                let place = |value: &ValId| plan.arena.value_slices[value].offset;
-                assert_eq!(place(&node.inputs[0]), place(&node.outputs[0]), "{} is there twice", node.name);
-            }
-        }
+            let ladder = plans(&cut, true).unwrap();
+            verify_schedule(&cut, ladder.primary().unwrap()).unwrap();
+            ladder.least_bytes().unwrap()
+        });
+        let whole = plans(&graph, false).unwrap().least_bytes().unwrap();
+        assert!(in_parts[0] < whole * 2 / 3 && in_parts[1] < in_parts[0], "{whole}, in 2 and 4 parts {in_parts:?}");
+        assert_eq!([whole, whole - 1, in_parts[0] - 1].map(needs), [whole, in_parts[0], in_parts[1]]);
         crate::exec::heads::CUT_FROM.set(None);
     }
 
