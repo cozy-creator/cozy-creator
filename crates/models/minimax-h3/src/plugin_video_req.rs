@@ -2691,13 +2691,13 @@ mod tests {
         assert!(!sound.effective_prompt.contains("fully_preserved"), "{}", sound.effective_prompt);
         // Its words may call the clip the guide video too, as a box that names it twice does.
         assert!(sound.effective_prompt.contains("<Video 1>: partially_preserved - the room."), "{}", sound.effective_prompt);
-        // A request may name the clip among its references too: H3 gets it once, and both names mean it.
-        let twice = json!({"plate": "plate_vid", "edit": "motion_transfer", "prompt": {"text": "<Hero> dances like the woman in <Street>, and the guide video's room stays.", "references": [
-            {"key": "Street", "type": "video", "file": "plate_vid"}, {"key": "Hero", "type": "image", "file": "eve_face"}]}});
+        // A request may name the clip among its references too: H3 gets it once, and both names mean it. Another clip is one of its own.
+        let twice = json!({"plate": "plate_vid", "edit": "motion_transfer", "prompt": {"text": "<Hero> dances like the woman in <Street>, the guide video's room stays, and it rains as in <Rain>.", "references": [
+            {"key": "Hero", "type": "image", "file": "eve_face"}, {"key": "Street", "type": "video", "file": "plate_vid"}, {"key": "Rain", "type": "video", "file": "rain_vid"}]}});
         let MinimaxH3PreparedRequest::Standard(twice) = prepare_edit_request(&EditInput::from_wire_value(twice).unwrap(), (None, None)).unwrap() else { panic!("expected Standard") };
-        assert_eq!(twice.references.iter().map(|r| r.kind).collect::<Vec<_>>(), [RefKind::Image, RefKind::Video]);
-        for told in ["<Street> is the video reference in <Video 1>.", "<Video 1> is the source video to edit.", "the woman in <Street>, and <Video 1>'s room stays"] {
-            assert!(twice.effective_prompt.contains(told) && !twice.effective_prompt.contains("<Video 2>"), "{}", twice.effective_prompt);
+        assert_eq!(twice.references.iter().map(|r| (r.kind, r.is_edit)).collect::<Vec<_>>(), [(RefKind::Image, false), (RefKind::Video, true), (RefKind::Video, false)]);
+        for told in ["<Street> is the video reference in <Video 1>.", "<Video 1> is the source video to edit.", "<Rain> is the video reference in <Video 2>.", "the woman in <Street>, <Video 1>'s room stays"] {
+            assert!(twice.effective_prompt.contains(told) && !twice.effective_prompt.contains("<Video 3>"), "{told}: {}", twice.effective_prompt);
         }
 
         let mut edit = edit_q1_silent;
