@@ -7,14 +7,14 @@ use std::time::Instant;
 
 use magi_2::model::{Branch, transformer};
 use magi_2::{TransformerConfig, config::Make, positions::Rows};
-use strassen::author::pipeline::RequestSpec;
-use strassen::author::{AuthorSession, CheckpointWeightStore};
+
+use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, RequestSpec};
 use strassen::engine::EngineConfig;
 use strassen::exec::cuda_backend::CHANGE;
 use strassen::exec::graph::{OpGraph, OpKind, ValId};
 use strassen::exec::{ExecInput, ExecOutputBinding};
 use strassen::prelude::*;
-use strassen::{Engine, HardwareBudget, OperationId};
+use strassen::{Engine, HardwareBudget};
 
 type Held = BTreeMap<String, (Vec<usize>, Vec<u8>)>;
 
