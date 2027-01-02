@@ -1004,7 +1004,7 @@ pub(crate) fn primary_prompt_field(callable: &Callable) -> Option<&str> {
 }
 
 impl Call<'_> {
-    /// `text` with what its box comes after spelled out (`kept::with_frames`). None: it comes after nothing.
+    /// `text` without what's said for its writer alone, or isn't kept yet (`kept::with_frames`). None: it has nothing of that.
     fn with_frames(&self, text: &str) -> Option<String> {
         match super::kept::with_frames(self.doc, self.lock, self.stand, self.own, text) {
             Cow::Owned(text) => Some(text),

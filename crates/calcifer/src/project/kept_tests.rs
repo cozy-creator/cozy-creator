@@ -175,14 +175,14 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
         // By its model's name alone as well, as the page and the assistant say it.
-        for (name, tool, prompt) in [("Quay", "minimax-h3/generate", "A quay at dawn."), ("Pier", "minimax-h3", "<after:Quay> She walks along a pier."), ("Boat", "minimax-h3/generate", "<after:Quay> A boat puts out.")] {
+        for (name, tool, prompt) in [("Quay", "minimax-h3/generate", "A quay at dawn."), ("Pier", "minimax-h3", "<after:Quay> <Quay.as_it_ended> <Quay.at_its_best> She walks along a pier."), ("Boat", "minimax-h3/generate", "<after:Quay> A boat puts out.")] {
             film.asks(Method::POST, "assets", json!({"name": name, "exact": true, "kind": "video", "tool": tool, "fields": {"prompt": prompt}})).await;
         }
         let files = |sent: &Value| sent["prompt"]["references"].as_array().map(|all| all.iter().map(|one| one["file"].clone()).collect::<Vec<_>>()).unwrap_or_default();
         // Nothing of Quay is there: it's made without, and its model is told nothing of it.
         renders(&film, "Pier").await;
         let alone = film.sent(1).await;
-        assert!(files(&alone).is_empty() && !alone["prompt"].to_string().contains("after:"), "{alone}");
+        assert!(files(&alone).is_empty() && !alone["prompt"].to_string().contains("Quay"), "{alone}");
         film.makes(1).await;
         film.is_over().await;
 
@@ -213,18 +213,12 @@ fn a_shot_after_a_cut_is_written_from_what_the_one_before_showed() {
         assert!(told(&film, "Pier").unwrap().starts_with("Quay (the shot before the cut): <Ines> stands at the left end") && !sent.to_string().contains("red scarf"), "{sent}");
         film.makes(5).await;
         film.is_over().await;
-        // One that begins on a picture of its own gets no frame, which would pull it back. Its writer has the notes all the same.
-        film.asks(Method::PATCH, "assets/Pier", json!({"fields": {"prompt": "<first-frame:Dawn> <after:Quay> She walks along a pier."}})).await;
-        {
-            let (doc, lock) = (super::Doc::load(&film.project.folder).unwrap(), film.project.folder.lock().unwrap());
-            let (stand, pier) = (doc.stand(&lock), doc.find("Pier").unwrap());
-            assert_eq!(super::kept::with_frames(&doc, &lock, &stand, Some(pier), "<first-frame:Dawn> <after:Quay> She walks."), "<first-frame:Dawn> She walks.");
-        }
-        assert!(told(&film, "Pier").is_some());
-        film.asks(Method::PATCH, "assets/Pier", json!({"fields": {"prompt": "<after:Quay> She walks along a pier."}})).await;
-        // Another shot after it: nobody looks again.
+        // Told once what it comes after, however often that's named. One that names no frame gets none, and its writer has the notes all the same.
+        assert!(told(&film, "Pier").unwrap().matches("Quay (").count() == 1 && told(&film, "Boat").is_some());
+        // Nobody looks again.
         renders(&film, "Boat").await;
-        assert_eq!(files(&film.sent(6).await), both);
+        let boat = film.sent(6).await;
+        assert!(files(&boat).is_empty() && !boat["prompt"].to_string().contains("Quay"), "{boat}");
         film.makes(6).await;
         film.is_over().await;
 

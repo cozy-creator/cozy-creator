@@ -22,8 +22,8 @@ use crate::{api::Api, placement, vlm};
 
 /// The key of its file in a take's metadata of it.
 const PICTURE: &str = "picture";
-/// The first of the two that `<after:Quay>` is sent as: the last whole frame of Quay's take that shows everybody, kept with it under this name, beside notes of what the
-/// take really showed (cl-1952). The shot after the cut is written from both.
+/// The last whole frame of a take that shows everybody, kept with it under this name once a shot comes after it, beside notes of what the take really showed
+/// (cl-1952). That shot is written from the notes, and gets the frame if its words name it, `<Quay.as_it_ended>`: where its camera opens up, it comes back to it.
 pub(super) const ENDED: &str = "as_it_ended";
 /// And the frame that shows the thing that matters at its best: with it, its design stayed (3.83 of 4, 2.33 without).
 pub(super) const BEST: &str = "at_its_best";
@@ -43,20 +43,20 @@ const ASKS: &str = "You keep the continuity notes of a film. The next shot is ma
     so that it could be drawn again, and where it is at the end. Ground, sea, walls and furniture belong to the place. Others: how many people without a name, where, what they do. \
     As it ends: who and what is where in the last picture, in two sentences.";
 
-/// `text` with each `<after:Quay>` spelled out as the frames kept of Quay's take, `<Quay.as_it_ended> <Quay.at_its_best>`. Where nothing is kept yet, as
-/// Quay isn't made or nobody has looked, it's gone; and where the shot begins on a picture of its own, which those frames would pull it away from.
+/// Whether `read` looks back at an earlier shot's take: `<after:Quay>`, or a frame kept as it was looked over. Neither is needed: without that take, or
+/// such a frame in it, the shot is made without.
+pub(super) fn looks_back(read: &graph::Mention) -> bool {
+    read.comes_after() || matches!(read.part, Some(ENDED | BEST))
+}
+
+/// `text` as it's sent: without `<after:Quay>`, which only its writer needs, and without a frame that isn't kept yet, as Quay isn't made or nobody has looked.
 pub(crate) fn with_frames<'t>(doc: &Doc, lock: &Lock, stand: &[Standing], own: Option<usize>, text: &'t str) -> Cow<'t, str> {
-    let after: Vec<&str> = graph::mentions(text).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| read.comes_after())).collect();
-    let begun = graph::mentions(text).into_iter().filter_map(graph::mention).any(|read| read.slot_key().as_deref() == Some("first_frame"));
-    after.into_iter().fold(Cow::Borrowed(text), |text, inner| {
-        let of = own.and_then(|i| doc.mentioned(i, inner)).and_then(|(j, number)| Some((&doc.assets[j].name, number, take(doc, lock, stand, j, number)?.1)));
-        let frames = of.into_iter().flat_map(|(name, number, version)| {
-            let number = number.map_or_else(String::new, |number| format!(".{number}"));
-            [ENDED, BEST].into_iter().filter(|called| !begun && version.picture(called).is_some()).map(move |called| format!("<{name}{number}.{called}> "))
-        }).collect::<String>();
-        let said = format!("<{inner}>");
-        Cow::Owned(text.replace(&format!("{said} "), &frames).replace(&said, frames.trim_end()))
-    })
+    let there = |inner: &str| {
+        let (part, (j, number)) = (graph::mention(inner)?.part?, doc.mentioned(own?, inner)?);
+        picture(doc, lock, stand, j, number, part)
+    };
+    let gone = graph::mentions(text).into_iter().filter(|inner| graph::mention(inner).is_some_and(|read| looks_back(&read)) && there(inner).is_none());
+    gone.fold(Cow::Borrowed(text), |text, inner| Cow::Owned(text.replace(&format!("<{inner}> "), "").replace(&format!("<{inner}>"), "")))
 }
 
 /// What was asked of the film, as `FRAME_FINDER` is.
@@ -207,7 +207,7 @@ pub(super) struct Owed {
 
 /// The one that `said`, a mention of box `i`'s, means, if it's owed.
 fn owes(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize, said: &str) -> Option<Owed> {
-    let called = graph::mention(said)?.part?;
+    let called = graph::mention(said).filter(|read| !looks_back(read))?.part?;
     let (j, number) = doc.mentioned(i, said)?;
     let (held, version) = take(doc, lock, stand, j, number)?;
     if version.files.contains_key(called) || version.picture(called).is_some() { return None }
@@ -216,7 +216,7 @@ fn owes(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize, said: &str) -> Opt
 
 /// Whether what `said` means isn't there yet, but is looked for before box `i` is made.
 pub(super) fn comes(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize, said: &str) -> bool {
-    owes(doc, lock, stand, i, said).is_some()
+    graph::mention(said).is_some_and(|read| looks_back(&read)) || owes(doc, lock, stand, i, said).is_some()
 }
 
 /// What box `i` is owed.
@@ -249,8 +249,8 @@ pub(super) struct Before {
 /// How a shot hangs on the one that `said` names: after a cut, going on from it, or beginning on its last picture. None: it only shows it.
 fn hangs(said: &str) -> Option<&'static str> {
     let read = graph::mention(said)?;
+    if looks_back(&read) { return Some("the shot before the cut") }
     match read.slot_key()?.as_str() {
-        graph::AFTER => Some("the shot before the cut"),
         "pickup" => Some("this shot goes on from it without a cut"),
         "first_frame" if read.span.is_some() => Some("this shot begins on its last picture"),
         _ => None,
@@ -259,8 +259,11 @@ fn hangs(said: &str) -> Option<&'static str> {
 
 /// What the shots that box `i` comes after really showed, each under its name. None: it comes after none, or nobody has looked.
 pub(crate) fn shots_before(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Option<String> {
+    let mut told = vec![];
     let notes = doc.effective_mentions_of(i).iter().filter_map(|said| {
         let (hangs, (j, number)) = (hangs(said)?, doc.mentioned(i, said)?);
+        if told.contains(&(j, number)) { return None }
+        told.push((j, number));
         let notes = take(doc, lock, stand, j, number)?.1.notes().filter(|notes| !notes.trim().is_empty())?;
         Some(format!("{} ({hangs}): {}", doc.assets[j].name, notes.trim()))
     }).collect::<Vec<_>>();
@@ -270,7 +273,7 @@ pub(crate) fn shots_before(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize)
 /// Whether somebody has looked over a take that box `i` comes after, by a cut. What goes on from a take carries its last frames with it, and keeps the
 /// full text that was planned.
 pub(super) fn seen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> bool {
-    let after = |said: &String| graph::mention(said).filter(|read| read.comes_after()).and_then(|_| doc.mentioned(i, said));
+    let after = |said: &String| graph::mention(said).filter(looks_back).and_then(|_| doc.mentioned(i, said));
     doc.effective_mentions_of(i).iter().filter_map(after).any(|(j, number)| take(doc, lock, stand, j, number).is_some_and(|(_, version)| version.notes().is_some()))
 }
 
@@ -280,7 +283,7 @@ pub(super) fn unseen(doc: &Doc, lock: &Lock, stand: &[Standing], i: usize) -> Ve
     for said in doc.effective_mentions_of(i) {
         let Some(read) = hangs(&said).and_then(|_| graph::mention(&said)) else { continue };
         // What's planned in full for a shot that goes on is sent as it stands.
-        if !read.comes_after() && stand.get(i).is_some_and(|now| now.enhanced) { continue }
+        if !looks_back(&read) && stand.get(i).is_some_and(|now| now.enhanced) { continue }
         let Some((j, number)) = doc.mentioned(i, &said) else { continue };
         let Some((held, version)) = take(doc, lock, stand, j, number) else { continue };
         let Some(film) = version.files.get("video").filter(|_| version.notes().is_none()) else { continue };
